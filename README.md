@@ -33,6 +33,23 @@ and iOS, and a web app), each in its own private workspace.
 | **Automation** | Playwright specs (web) and Maestro flows (mobile) generated and maintained by the agent, deterministic once approved |
 | **Safety** | Dry run by default on every write · preview tokens that expire when anything changes · bugs are proposals until approved · destructive-command guard · redaction of secrets in evidence |
 
+## Used on real projects
+
+Each project is a private workspace next to the framework; none of its data is here. What the real use covered:
+
+- **A mobile app (Android, and iOS on a simulator)** whose requirements are read from Azure DevOps: the agent analyses each
+  PBI, plans batches, drives the app and records one result per case with the observed build; Maestro flows automate the
+  approved cases on an Android emulator; results go to an Excel workbook only after a dry run and an approved preview token;
+  bugs are created in Azure DevOps through a write guard, unassigned, one reviewed batch at a time.
+- **A second mobile app with payments (Stripe test mode)**: Maestro flows for paid-event creation and ticket purchase, with
+  the business rules nobody had defined kept as `Question` instead of invented, and a final report for the team.
+- **A web app**: Playwright specs (locators discovered with the Playwright CLI), manual scripted sessions where a person must
+  log in, real bank statements kept outside the repository, and a shared status page for the dev team.
+
+What the real use taught me, and what changed in the framework because of it: media evidence stays out of git, with hashes in
+a manifest; the Maestro files that echo environment values are redacted after every run; iOS support was narrowed to a
+simulator after a physical-device path proved unreliable; and a "doubt becomes a `Question`" rule replaced guessing.
+
 ## What it shows
 
 - **Designing guardrails for an AI agent**, not just prompting it: written contracts per skill (`SKILL.md`), a preflight
