@@ -27,8 +27,8 @@ and iOS, and a web app), each in its own private workspace.
 
 | | |
 |---|---|
-| **Scope** | 9 skills · ~45 scripts · tracker adapters for Excel, Jira + Xray, Azure DevOps and Linear · a standalone website audit engine (`qa-audit`) |
-| **Size** | ~74,000 lines of Python · 2,100+ automated tests (unit, integration, an Excel golden) · ~430 commits over 10 weeks |
+| **Scope** | 9 skills · 44 scripts · tracker adapters for Excel, Jira + Xray, Azure DevOps and Linear · a standalone website audit engine (`qa-audit`) |
+| **Size** | ~74,000 lines of Python · 2,150+ automated tests (unit, integration, an Excel golden) · ~430 commits in the development history over 10 weeks (this copy is one snapshot commit) |
 | **Quality gates** | GitHub Actions (lint, secret scan, golden, full suite on Linux with LibreOffice, clean install, Chromium audit, on-demand Playwright e2e) · pre-commit hooks that block secrets and client names |
 | **Automation** | Playwright specs (web) and Maestro flows (mobile) generated and maintained by the agent, deterministic once approved |
 | **Safety** | Dry run by default on every write · preview tokens that expire when anything changes · bugs are proposals until approved · destructive-command guard · redaction of secrets in evidence |
@@ -49,6 +49,15 @@ Each project is a private workspace next to the framework; none of its data is h
 What the real use taught me, and what changed in the framework because of it: media evidence stays out of git, with hashes in
 a manifest; the Maestro files that echo environment values are redacted after every run; iOS support was narrowed to a
 simulator after a physical-device path proved unreliable; and a "doubt becomes a `Question`" rule replaced guessing.
+
+## Status and limits
+
+Proof of concept, final state of this snapshot on 27 November 2026: CI green (lint, secret scan, Excel golden, the whole unit
+suite, the audit engine on Chromium). Not verified, and said so: the Jira + Xray writes and the other Azure DevOps writes were
+tested with fakes only; Linear is read only; Windows is not checked; whether an agent follows a skill in a real session was
+evaluated in three minimal rounds, one run per scenario; iOS is supported only on a simulator, and the Maestro start on the
+iOS simulator used failed, so no iOS result is claimed. Details: [docs/tracker-validation.md](docs/tracker-validation.md),
+[docs/ci.md](docs/ci.md), [docs/skills-evals.md](docs/skills-evals.md).
 
 ## What it shows
 
