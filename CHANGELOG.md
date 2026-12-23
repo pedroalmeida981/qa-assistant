@@ -5,6 +5,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions of th
 
 ## Unreleased
 
+### Changed (documentation, 2026-12-23)
+- `README.md` rewritten as a showcase of the whole project: the problem and its rules, diagrams, a demo with its real output, the
+  nine skills, `qa-audit` with a report image (`docs/assets/`), and what is and is not verified.
+
 ### Fixed / Changed (audit and hardening of the whole framework, 2026-12-23)
 Every script, adapter and the engine were read in full: 229 defects, and 24 more from two adversarial reviews of the fixes. What a user notices, by area
 (plan, phase 23):
