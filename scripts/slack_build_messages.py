@@ -35,6 +35,20 @@ def clean(text: str) -> str:
     return EMAIL.sub("[email]", text).replace("&amp;", "&").strip()
 
 
+def split_metadata(lines: list[str]) -> tuple[list[str], list[re.Match]]:
+    """(the message's own lines, the connector's Reactions/Thread/Files lines). The connector writes its lines after the
+    text, before the attachments or at the very end; the same word higher up belongs to the text ("Files: 1.0.0 (38)")."""
+    cut = next((i for i, line in enumerate(lines) if line.startswith("Attachment:")), len(lines))
+    body, meta = [], []
+    for part in (lines[:cut], lines[cut:]):
+        end = len(part)
+        while end and (not part[end - 1].strip() or META.match(part[end - 1])):
+            end -= 1
+        body += part[:end]
+        meta += [m for m in map(META.match, part[end:]) if m]
+    return body, meta
+
+
 def parse(raw: str, channel: str, workspace_domain: str | None = None) -> tuple[list[dict], list[dict]]:
     """Returns (messages, skipped). `skipped` lists the blocks that had no exact TS."""
     blocks, cur = [], None
@@ -50,23 +64,22 @@ def parse(raw: str, channel: str, workspace_domain: str | None = None) -> tuple[
         if t and cur["ts"] is None:
             cur["ts"] = t.group(1)
             continue
-        m = META.match(line)
-        if m:
-            if m.group(1) == "Thread":
-                n = re.match(r"(\d+) repl", m.group(2))
-                cur["replies"] = int(n.group(1)) if n else 0
-            elif m.group(1) == "Files":
-                cur["files"] += 1
-            continue
         cur["body"].append(line)
     messages, skipped = [], []
     for b in blocks:
         if not b["ts"]:
             skipped.append({"when": b["when"], "reason": "no exact Message TS: not usable as an identifier"})
             continue
+        body, meta = split_metadata(b["body"])
+        for m in meta:
+            if m.group(1) == "Thread":
+                n = re.match(r"(\d+) repl", m.group(2))
+                b["replies"] = int(n.group(1)) if n else 0
+            elif m.group(1) == "Files":
+                b["files"] += 1
         link = (f"https://{workspace_domain}.slack.com/archives/{channel}/p{b['ts'].replace('.', '')}"
                 if workspace_domain else None)
-        messages.append({"text": clean("\n".join(b["body"])), "channel": channel, "ts": b["ts"],
+        messages.append({"text": clean("\n".join(body)), "channel": channel, "ts": b["ts"],
                          "author": "bot" if b["uid"].startswith("B") else "member", "link": link,
                          "sent_at": b["when"], "thread_replies": b["replies"], "files": b["files"]})
     return messages, skipped

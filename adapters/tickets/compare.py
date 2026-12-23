@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 
-from .model import COMPLETE, PARTIAL
+from .model import COMPLETE, PARTIAL, ticket_key
 
 TEXT_FIELDS = ("description", "acceptance_criteria", "title")
 LISTED_FIELDS = ("relation", "attachment", "link")      # in the history, for who changed them; compared as lists
@@ -27,15 +27,28 @@ IMPACT = {"state": ("state-changed", "confirm-build-before-retest"), "reason": (
           "custom": ("project-field-changed", "read-the-ticket")}
 
 
+# how the texts are read and redacted; a reference without it was read before 23.12.2026, and the same ticket gives another text
+READER = 2
+
+
 def _same(a, b) -> bool:
     return " ".join(str(a or "").split()) == " ".join(str(b or "").split())
 
 
+def shared_key(component: str, kind: str, item: str, after) -> str:
+    """The key without the ticket, as every record had it until 23.12.2026: two tickets could share one."""
+    return hashlib.sha256(f"{component}|{kind}|{item}|{after}".encode()).hexdigest()[:16]
+
+
+def own_key(ticket: str, change: dict) -> str:
+    """The key of a change of this ticket (its `ticket_key`), different from the same change in another ticket."""
+    return shared_key(f"{ticket}|{change['component']}", change["kind"], change["item"], change["after"])
+
+
 def _change(component: str, kind: str, item: str, before, after, impact_key: str, detected_at: str, source: str,
             author=None, changed_at=None, from_partial: bool = False) -> dict:
-    digest = hashlib.sha256(f"{component}|{kind}|{item}|{after}".encode()).hexdigest()[:16]
     impact, action = IMPACT[impact_key]
-    return {"key": digest, "component": component, "kind": kind, "item": item, "before": before, "after": after,
+    return {"key": shared_key(component, kind, item, after), "component": component, "kind": kind, "item": item, "before": before, "after": after,
             "author": author, "changed_at": changed_at, "detected_at": detected_at, "source": source,
             "impact": impact, "action": action, "from_partial": from_partial}
 
@@ -57,12 +70,33 @@ def _not_comparable(old: dict, new: dict) -> set:
         for key in ("unavailable", "partial"):
             if isinstance(doc.get(key), dict):
                 out |= set(doc[key])
+    if "read_anew" not in old:      # a reference that read these fields another way: its text is not the old value
+        out |= set(new.get("read_anew") or [])
     return out
 
 
-def _fields(old: dict, new: dict, history: list, at: str, url: str) -> list[dict]:
+def _read_another_way(ref_comps: dict, snap: dict, history_compared: bool) -> set | None:
+    """The texts of a reference of an older reader that the source shows did not move, so a difference is the reader's:
+    None = all of them (the ticket is at the same revision), or a set of fields. Empty: nothing shows it, compare."""
+    ref = ref_comps.get("fields") or {}
+    if not ref or ref.get("reader"):
+        return set()
+    if ref.get("source_revision") and str(ref["source_revision"]) == str(snap.get("source_revision")):
+        return None
+    if not history_compared or snap["ref"]["service"] not in ("jira", "azure-devops"):
+        return set()
+    known = {h["id"] for h in ref_comps["history"]["data"] or []}
+    moved = {c.get("field") for h in snap["components"]["history"] or [] if h["id"] not in known for c in h.get("changes") or []}
+    return {"description"} - moved
+
+
+def _fields(old: dict, new: dict, history: list, at: str, url: str, unmoved: set | None = frozenset()) -> list[dict]:
     out = []
     skip = _not_comparable(old, new)
+    if unmoved is None:
+        skip |= {*TEXT_FIELDS, *(f"custom.{k}" for doc in (old, new) for k in doc.get("custom") or {})}
+    else:
+        skip |= unmoved
     for name in COMPARED_FIELDS:
         if name in skip:
             continue
@@ -137,7 +171,17 @@ def _listed(component: str, impact_key: str, old: list, new: list, identity, com
     return out
 
 
-def _transient(old_history: list, new_history: list, reported: set, at: str, url: str) -> list[dict]:
+def _round_trip(moves: list, value) -> list:
+    """The moves from the first time a field left the value it has now, when it came back to it; [] when it did not. A
+    single move the fields' comparison already reported, in a check that could not read the history, is no round trip."""
+    if _same(moves[-1][1].get("to"), value):
+        for i, (_entry, c) in enumerate(moves):
+            if _same(c.get("from"), value):
+                return moves[i:]
+    return moves if _same(moves[0][1].get("from"), moves[-1][1].get("to")) else []
+
+
+def _transient(old_history: list, new_history: list, reported: set, fields: dict, at: str, url: str) -> list[dict]:
     """A field that moved and came back since the reference: the fields' comparison cannot see it."""
     known = {h["id"] for h in old_history or []}
     fresh: dict[str, list] = {}
@@ -147,7 +191,11 @@ def _transient(old_history: list, new_history: list, reported: set, at: str, url
                 if c.get("field") not in reported and c.get("field") not in TEXT_FIELDS + LISTED_FIELDS:
                     fresh.setdefault(c["field"], []).append((entry, c))
     out = []
-    for field, moves in fresh.items():
+    for field, all_moves in fresh.items():
+        custom = field.removeprefix("custom.")
+        moves = _round_trip(all_moves, (fields.get("custom") or {}).get(custom) if custom != field else fields.get(field))
+        if not moves:
+            continue
         path = " -> ".join([str(moves[0][1].get("from") or "")] + [str(m[1].get("to") or "") for m in moves])
         last = moves[-1][0]
         impact = field if field in IMPACT else "custom"
@@ -178,10 +226,17 @@ def compare_ticket(reference: dict | None, snap: dict, at: str) -> dict:
     def data(name):
         return ref_comps[name]["data"]
 
+    unmoved = _read_another_way(ref_comps, snap, comparison["history"] == "compared")
+
+    def is_unmoved(link):
+        origin = str(link.get("origin") or "")
+        return origin in unmoved if unmoved is not None else origin in TEXT_FIELDS or origin.startswith("comment:")
+
     if comparison["fields"] == "compared":
-        changes += _fields(data("fields"), comps["fields"], history_read, at, url)
+        changes += _fields(data("fields"), comps["fields"], history_read, at, url, unmoved)
     if comparison["comments"] in ("compared", "partial"):
-        changes += _comments(data("comments"), comps["comments"], comparison["comments"] == "compared", at, url)
+        found = _comments(data("comments"), comps["comments"], comparison["comments"] == "compared", at, url)
+        changes += [c for c in found if unmoved is not None or c["kind"] != "edited"]
     def rel_id(r):
         return f"{r['kind']}:{r['target']}"
 
@@ -193,12 +248,15 @@ def compare_ticket(reference: dict | None, snap: dict, at: str) -> dict:
                            lambda a: str(a.get("id") or a.get("url")), comparison["attachments"] == "compared", at, url,
                            lambda a: a.get("name") or a.get("url"), history_read)
     if comparison["links"] in ("compared", "partial"):
-        changes += _listed("links", "link", data("links"), comps["links"], lambda x: x["url"],
+        old_links, new_links = ([x for x in links if not is_unmoved(x)] for links in (data("links"), comps["links"]))
+        changes += _listed("links", "link", old_links, new_links, lambda x: x["url"],
                            comparison["links"] == "compared", at, url, lambda x: x["url"], history_read)
     if comparison["history"] in ("compared", "partial") and comparison["fields"] == "compared":
         reported = {c["item"] for c in changes if c["component"] == "fields"}
-        changes += _transient(data("history"), history_read, reported, at, url)
+        changes += _transient(data("history"), history_read, reported, comps["fields"], at, url)
 
+    for change in changes:
+        change["key"] = own_key(ticket_key(snap["ref"]), change)
     values = set(comparison.values())
     if not ref_comps and values <= {"first", "not_compared"}:
         conclusion = "first" if "first" in values else "not-concluded"

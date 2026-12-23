@@ -39,6 +39,9 @@ specification is (a private location only by the NAME of its .env variable);
 without it nothing of this is checked or shown. Read only; never changes anything. Problems
 prevent calling the onboarding done; warnings are shown to the user.
 
+A value of the wrong type is a problem, never a crash: one broken project.yaml
+must not stop the list of projects (workspace_select.py).
+
 Exit codes: 0 no problems (there may be warnings) · 1 problems (or, with
 --strict, a missing tool) · 2 no project.yaml or usage
 """
@@ -55,7 +58,8 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from urllib.parse import urlsplit
+import unicodedata
+from urllib.parse import SplitResult, urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
@@ -80,16 +84,60 @@ TRACKERS = ("excel", "azure-devops", "jira", "linear")
 # (16.11.2026) needs a Linear source in tickets: and has no write adapter (methodology 4.2)
 
 
+PRODUCTION = {"prod", "production", "producao", "produccion"}
+
+
+def split_url(url) -> SplitResult:
+    """urlsplit that answers an empty URL for one that cannot be read (`https://[shop`), instead of an exception."""
+    try:
+        return urlsplit(str(url or "").strip())
+    except ValueError:
+        return SplitResult("", "", "", "", "")
+
+
 def environment_of(url: str, environments: dict) -> str | None:
-    """Name of the declared environment that contains the URL (same scheme and host, path below)."""
-    u = urlsplit(str(url))
+    """Name of the declared environment that contains the URL (same scheme and host, path below). With one environment
+    inside another (`/prod` under the test site), the longest path decides, whatever the order they are written in."""
+    u = split_url(url)
+    found, depth = None, -1
     for name, base in environments.items():
-        b = urlsplit(str(base or ""))
+        b = split_url(base)
         if b.netloc and (u.scheme, u.netloc.lower()) == (b.scheme, b.netloc.lower()):
             path = b.path.rstrip("/")
-            if not path or u.path == path or u.path.startswith(path + "/"):
-                return name
-    return None
+            if len(path) > depth and (not path or u.path == path or u.path.startswith(path + "/")):
+                found, depth = name, len(path)
+    return found
+
+
+def is_production(name) -> bool:
+    """Whether an environment's name says production: `prod` or `production` as a whole word (`prod-eu`, `ShopProd`).
+    A pre or non before it says the contrary (`preprod`, `pre-prod`, `non-prod`), and `product` is another word."""
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(name))
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).lower()
+    words = re.findall(r"[a-z]+", text)
+    return any(w in PRODUCTION and (i == 0 or words[i - 1] not in ("pre", "non", "not")) for i, w in enumerate(words))
+
+
+def usable(proj: dict) -> tuple[dict, list[str]]:
+    """(project.yaml without the values of a wrong type that the checks go into, a problem for each): `modules` as a
+    list of texts, and the sections of the modules as maps."""
+    out, problems = dict(proj), []
+    modules = proj.get("modules") or []
+    if not isinstance(modules, list) or not all(isinstance(m, str) for m in modules):
+        problems.append(f"modules must be a list of names (methodology 4.1), e.g. [{', '.join(list(MODULES)[:2])}]")
+        modules = [m for m in modules if isinstance(m, str)] if isinstance(modules, list) else []
+    out["modules"] = modules
+    for section in sorted({s for s, _ in MODULES.values() if s}):
+        value = proj.get(section)
+        if value is not None and not isinstance(value, dict):
+            problems.append(f"{section}: must be a map (methodology 4.1)")
+            out[section] = {}
+    a = out.get("accessibility") or {}
+    for key, kind, what in (("login", dict, "a map"), ("pages", list, "a list")):
+        if a.get(key) is not None and not isinstance(a[key], kind):
+            problems.append(f"accessibility.{key} must be {what} (technique-accessibility.md)")
+            out["accessibility"] = a = {**a, key: None}
+    return out, problems
 
 
 def module_urls(proj: dict, modules: list) -> list[tuple[str, str]]:
@@ -122,9 +170,8 @@ def portable_checks(workspace: str, proj: dict) -> tuple[list[str], list[str]]:
     problems, warnings = [], []
     if not wg.inside_repository(workspace):
         return problems, warnings
-    if wg.env_tracked(workspace):
-        problems.append(".env is tracked by git: `git rm --cached .env` (and change the credentials if it was "
-                        "ever pushed)")
+    problems += [f"{name} is tracked by git: `git rm --cached {name}` (and change the credentials if it was ever pushed)"
+                 for name in wg.secrets_tracked(workspace)]
     if not wg.own_repository(workspace):
         return problems, warnings
     missing = wg.missing_example_variables(workspace, proj)
@@ -141,11 +188,12 @@ def portable_checks(workspace: str, proj: dict) -> tuple[list[str], list[str]]:
         warnings.append("the workspace's git has no remote: it cannot be continued on another computer "
                         "(workspace_git.py <workspace> remote --create OWNER/NAME, private)")
         return problems, warnings
+    vis, why = wg.visibility(url)
+    url = wg.shown(url)         # a credential in the URL stays out of every message
     pending = wg.unpushed(workspace)
     if pending:
         warnings.append(f"{len(pending)} commit(s) not pushed to {url} (push only with the user's approval: "
                         "workspace_git.py <workspace> push)")
-    vis, why = wg.visibility(url)
     if vis == "PUBLIC":
         problems.append(f"the workspace's remote {url} is PUBLIC: it holds the project's data; make it private")
     elif vis == "INTERNAL":
@@ -248,7 +296,7 @@ def web_section(proj: dict) -> tuple[list[str], list[str]]:
     if not isinstance(web, dict):
         return ["web: must be a map {driver, cli_version} (technique-browser.md §16)"], []
     problems, warnings = [], []
-    extra = sorted(set(web) - {"driver", "cli_version"})
+    extra = sorted(str(k) for k in set(web) - {"driver", "cli_version"})
     if extra:
         warnings.append(f"web: unknown key(s) {extra} (known: ['cli_version', 'driver'])")
     driver = web.get("driver", "mcp")
@@ -276,7 +324,7 @@ def ci_section(workspace: str, proj: dict) -> tuple[list[str], list[str]]:
         return ["ci: must be a map (technique-mobile.md §11.5)"], []
     problems, warnings = [], []
     known = {"runner", "timeout_minutes", "max_turns", "secrets", "login"}
-    extra = sorted(set(ci) - known)
+    extra = sorted(str(k) for k in set(ci) - known)
     if extra:
         warnings.append(f"ci: unknown key(s) {extra} (known: {sorted(known)})")
     if "mobile" not in (proj.get("modules") or []):
@@ -354,11 +402,17 @@ def mcp_warnings(workspace: str) -> list[str]:
     try:
         with open(path, encoding="utf-8-sig") as f:
             servers = (json.load(f) or {}).get("mcpServers") or {}
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, AttributeError) as e:
         return [f".mcp.json unreadable: {e}"]
+    if not isinstance(servers, dict):
+        return [".mcp.json: mcpServers must be a map {name: {command, args}}"]
     warnings = []
     for name, srv in servers.items():
-        args = [str(a) for a in (srv or {}).get("args") or []]
+        args = (srv.get("args") or []) if isinstance(srv, dict) else None
+        if not isinstance(args, list):
+            warnings.append(f".mcp.json ({name}): expected {{command, args: [...]}}")
+            continue
+        args = [str(a) for a in args]
         package = next((a for a in args if a.startswith("@playwright/mcp")), None)
         if package is None:
             continue
@@ -383,9 +437,9 @@ def history_protected(workspace: str) -> bool:
         try:
             with open(path, encoding="utf-8-sig") as f:
                 deny = ((json.load(f) or {}).get("permissions") or {}).get("deny") or []
-        except (ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError):
             continue
-        if any(HISTORY_RULE.match(str(r).strip()) for r in deny):
+        if isinstance(deny, list) and any(HISTORY_RULE.match(str(r).strip()) for r in deny):
             return True
     return False
 
@@ -397,7 +451,7 @@ def rebuild_rule_warnings(workspace: str) -> list[str]:
     try:
         with open(path, encoding="utf-8-sig") as f:
             text = f.read()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     if "rebuild_workbook" not in text or os.path.exists(os.path.join(workspace, "rebuild_workbook.py")):
         return []
@@ -487,7 +541,8 @@ def linear_tracker_problems(proj: dict) -> tuple[list[str], list[str]]:
 def base_problems(proj: dict) -> tuple[list[str], list[str]]:
     """What project.yaml alone says: the fields, environments, tracker, tickets and modules. No other file is opened
     and no tool or service is asked, so a list of projects can use it (technique-workspaces.md section 4)."""
-    problems, warnings = [], []
+    warnings: list[str] = []
+    proj, problems = usable(proj)
 
     for field in ("project", "tracker", "bug_format"):
         if not proj.get(field):
@@ -499,7 +554,7 @@ def base_problems(proj: dict) -> tuple[list[str], list[str]]:
         problems.append("'environments' must be a map name -> URL")
         environments = {}
     for name, url in environments.items():
-        parts = urlsplit(str(url or "").strip())
+        parts = split_url(url)
         if not str(url or "").strip():
             problems.append(f"environment '{name}' without a URL")
         elif parts.scheme not in ("http", "https") or not parts.netloc:
@@ -553,12 +608,12 @@ def base_problems(proj: dict) -> tuple[list[str], list[str]]:
                 for v in platforms.values()):
             problems.append("report: expected {platforms: {<platform>: [<batch name pattern>, ...]}}")
         elif set(report) - {"platforms"}:
-            warnings.append(f"report: unknown key(s) {sorted(set(report) - {'platforms'})} (known: ['platforms'])")
+            warnings.append(f"report: unknown key(s) {sorted(str(k) for k in set(report) - {'platforms'})} (known: ['platforms'])")
 
     import output
     problems += output.validate(proj.get("output"))         # what the scripts print (scripts/output.py)
 
-    modules = proj.get("modules") or []
+    modules = proj["modules"]
     if not modules:
         problems.append("'modules' is empty: choose from the list in methodology 4.1")
     outside = [m for m in modules if m not in MODULES]
@@ -581,7 +636,7 @@ def base_problems(proj: dict) -> tuple[list[str], list[str]]:
         env = environment_of(url, environments)
         if env is None:
             problems.append(f"{url_field} ({url}) outside the environments declared in 'environments'")
-        elif "prod" in str(env).lower():
+        elif is_production(env):
             problems.append(f"{url_field} ({url}) points to the environment '{env}' (production?)")
 
     p, w = mobile_target(proj)
@@ -596,14 +651,16 @@ def base_problems(proj: dict) -> tuple[list[str], list[str]]:
 def other_workbooks_problems(workspace: str, proj: dict) -> list[str]:
     """The workbooks of `excel.workbooks` that do not open with the configuration: nothing could be applied to them, and
     the reports would say `unknown` for every batch of theirs."""
+    import build_dashboard
+
     from adapters.excel import ConfigError, ExcelAdapter
     from adapters.excel.base import workbook_patterns
     out = []
     for key, file, _patterns in workbook_patterns(proj.get("excel") or {}):
         try:
             ExcelAdapter.from_project(workspace, file=file).load()
-        except (ConfigError, OSError, KeyError, ValueError) as e:
-            out.append(f"excel.workbooks.{key} ({file}): {e}")
+        except (ConfigError, *build_dashboard.UNREADABLE) as e:
+            out.append(f"excel.workbooks.{key} ({file}): {e or type(e).__name__}")
     return out
 
 
@@ -611,9 +668,10 @@ def validate(workspace: str) -> tuple[list[str], list[str]]:
     from common import duplicate_keys, env_inline_comments, read_project
     proj = read_project(workspace)
     problems, warnings = base_problems(proj)
+    proj = usable(proj)[0]
     problems += [f"project.yaml: the key {k} is written twice and only the last one counts: join the two blocks"
                  for k in duplicate_keys(workspace)]
-    modules = proj.get("modules") or []
+    modules = proj["modules"]
     p, w = ci_section(workspace, proj)
     problems += p
     warnings += w
@@ -634,12 +692,14 @@ def validate(workspace: str) -> tuple[list[str], list[str]]:
 
     if proj.get("tracker") == "excel":
         warnings += rebuild_rule_warnings(workspace)
+        import build_dashboard
+
         from adapters.excel import ConfigError, ExcelAdapter
         try:
             ad = ExcelAdapter.from_project(workspace)
             ad.load()
-        except (ConfigError, FileNotFoundError, KeyError) as e:
-            problems.append(f"excel: {e}")
+        except (ConfigError, *build_dashboard.UNREADABLE) as e:
+            problems.append(f"excel: {e or type(e).__name__}")
         else:
             problems += other_workbooks_problems(workspace, proj)
             cc = ad.cross_check()
@@ -650,13 +710,13 @@ def validate(workspace: str) -> tuple[list[str], list[str]]:
                 warnings.append(f"excel.cases.fields does not map {' nor '.join(unmapped)}: add-cases cannot find "
                                 "duplicates without the title, and the runs read these "
                                 "columns only when their header is recognised (technique-excel.md 4.1)")
-            import build_dashboard
+            dashboard = proj.get("dashboard")
             try:
-                types = build_dashboard.status_types(list(ad.cfg["cases"]["statuses"]), proj.get("dashboard"))
+                types = build_dashboard.status_types(list(ad.cfg["cases"]["statuses"]), dashboard)
                 build_dashboard.check_not_run(types, ad.cfg)
             except ValueError as e:
                 problems.append(f"dashboard: {e}")
-            if not (proj.get("dashboard") or {}).get("states"):
+            if not dashboard or (isinstance(dashboard, dict) and not dashboard.get("states")):
                 warnings.append("dashboard.states is empty: the dashboard treats the 1st status as pending and the "
                                 "others as neutral")
     return problems, warnings
@@ -769,9 +829,9 @@ def playwright_browsers() -> set[str] | None:
 
 
 def skills_state() -> dict[str, str]:
-    """scripts/sync_skills.py's comparison (read only) of .claude/skills/ with the global copy."""
+    """scripts/sync_skills.py's comparison (read only) of .claude/skills/ with the global copy and its record."""
     import sync_skills
-    return sync_skills.compare(sync_skills.SOURCE, sync_skills.TARGET)
+    return sync_skills.compare(sync_skills.SOURCE, sync_skills.TARGET, sync_skills.read_record(sync_skills.TARGET))
 
 
 def required_python() -> tuple[int, ...]:
@@ -827,9 +887,10 @@ def environment(workspace: str, proj: dict, ci: bool = False) -> list[tuple[bool
     ok, detail = env_check(workspace, proj, ci)
     add((ok, ".env", detail))
     try:
+        import sync_skills
         state = skills_state()
-        pending = [n for n, st in state.items() if st != "same"]
-        add((not pending, "skills", f"{len(state)} skill(s) in sync with the global copy" if not pending else
+        pending = sync_skills.pending(state)        # its own rule: a link or the user's own skill is never pending
+        add((not pending, "skills", f"{sync_skills.in_sync(state)} with the global copy" if not pending else
              f"{len(pending)} skill(s) differ from the global copy ({', '.join(pending)}): "
              "python scripts/sync_skills.py --apply"))
     except OSError as e:
@@ -972,7 +1033,12 @@ def main(argv=None) -> int:
                 if os.path.isfile(os.path.join(a.workspace, "projeto.yaml")) else "")
         print(f"ERROR: no project.yaml in {a.workspace}{hint}", file=sys.stderr)
         return 2
-    problems, warnings = validate(a.workspace)
+    from common import ProjectError, read_project
+    try:
+        problems, warnings = validate(a.workspace)
+    except ProjectError as e:       # nothing else can be checked
+        print(f"PROBLEM: {e}\n1 problem(s), 0 warning(s)")
+        return 1
     for p in problems:
         print(f"PROBLEM: {p}")
     for w in warnings:
@@ -980,8 +1046,7 @@ def main(argv=None) -> int:
     print(f"{len(problems)} problem(s), {len(warnings)} warning(s)")
     if not a.environment:
         return 1 if problems else 0
-    from common import read_project
-    checks = environment(a.workspace, read_project(a.workspace), a.ci)
+    checks = environment(a.workspace, usable(read_project(a.workspace))[0], a.ci)
     for ok, tool, detail in checks:
         print(f"[{'ok' if ok else 'missing'}] {tool}: {detail}")
     missing = sum(1 for ok, _, _ in checks if not ok)

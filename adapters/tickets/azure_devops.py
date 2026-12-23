@@ -10,7 +10,7 @@ import urllib.parse
 
 from adapters.azure_devops.api import WIQL_TOP, AdoApi, comments_version, wiql_string
 from adapters.azure_devops.html import plain
-from adapters.tracker.errors import Conflict, HttpError, InvalidInput, TrackerError
+from adapters.tracker.errors import Conflict, InvalidInput, TrackerError
 
 from .model import (
     COMPLETE,
@@ -34,6 +34,7 @@ from .model import (
 
 COMMENTS_PAGE = 100
 UPDATES_PAGE = 200
+MORE_UPDATES = 1000       # an update that only moves a link has no revision of its own: there may be more than `rev`
 RELATIONS = {"System.LinkTypes.Hierarchy-Reverse": "parent", "System.LinkTypes.Hierarchy-Forward": "child",
              "System.LinkTypes.Dependency-Reverse": "blocked-by", "System.LinkTypes.Dependency-Forward": "blocks",
              "Microsoft.VSTS.Common.TestedBy-Forward": "tested-by", "Microsoft.VSTS.Common.TestedBy-Reverse": "tests",
@@ -52,16 +53,24 @@ WORK_ITEM_ID = re.compile(r"/workItems/(\d+)", re.IGNORECASE)
 
 
 def _who(value) -> str:
-    return (value.get("displayName") or value.get("uniqueName") or "") if isinstance(value, dict) else str(value or "")
+    if isinstance(value, dict):
+        return value.get("displayName") or value.get("uniqueName") or ""
+    return "" if value is None else str(value)       # 0 and False are values
 
 
 def ticket_url(source, project: str, wid) -> str:
     return f"{source.base_url}/{urllib.parse.quote(project)}/_workitems/edit/{wid}"
 
 
+def _same_organisation(url: str, base_url: str) -> bool:
+    """The host alone does not say it: every organisation of dev.azure.com shares one."""
+    u, base = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base_url)
+    root = urllib.parse.unquote(base.path).rstrip("/").lower() + "/"
+    return u.netloc.lower() == base.netloc.lower() and urllib.parse.unquote(u.path).lower().startswith(root)
+
+
 def _relations(raw: list, base_url: str) -> tuple[list, list, list]:
     relations, attachments, links = [], [], []
-    host = urllib.parse.urlsplit(base_url).netloc.lower()
     for r in raw or []:
         rel, url, attrs = r.get("rel", ""), r.get("url", ""), r.get("attributes") or {}
         if rel == "AttachedFile":
@@ -77,7 +86,7 @@ def _relations(raw: list, base_url: str) -> tuple[list, list, list]:
                           "origin": "relation", "content_read": False})
         else:
             match = WORK_ITEM_ID.search(url)
-            external = urllib.parse.urlsplit(url).netloc.lower() != host or not match
+            external = not match or not _same_organisation(url, base_url)
             relations.append({"kind": RELATIONS.get(rel, "related"), "label": attrs.get("name") or rel,
                               "target": match.group(1) if match else url, "external": external})
     return relations, attachments, links
@@ -149,7 +158,9 @@ def normalize(source, bundle: dict) -> dict:
               "priority": str(f.get("Microsoft.VSTS.Common.Priority") or ""), "sprint": f.get("System.IterationPath") or "",
               "area": f.get("System.AreaPath") or "",
               "custom": {k: plain(f.get(v)) if isinstance(f.get(v), str) else _who(f.get(v))
-                         for k, v in configured.items()}}
+                         for k, v in configured.items()},
+              # 0 and False were read as nothing until 23.12.2026: the first check after it reports no change there
+              "read_anew": sorted(f"custom.{k}" for k, v in configured.items() if f.get(v) in (0, False))}
     relations, attachments, links = _relations(wi.get("relations"), source.base_url)
     comments = bundle.get("comments") or part([], NOT_READ, "comments: not provided")
     updates = bundle.get("updates") or part([], NOT_READ, "updates: not provided")
@@ -219,10 +230,11 @@ class AdoSource:
             items = page.get("value") or []
             return items, (skip + len(items) if len(items) == UPDATES_PAGE else None)
 
-        result = read_pages(fetch, limit, "history")
-        if start and result["status"] == COMPLETE:
-            return part(result["items"], PARTIAL, f"history: only the newest {limit} revisions of {rev}")
-        return result
+        result = read_pages(fetch, limit + MORE_UPDATES, "history")
+        cut = len(result["items"]) > limit
+        if (start or cut) and result["status"] == COMPLETE:
+            return part(result["items"][-limit:], PARTIAL, f"history: only the newest {limit} changes (revision {rev})")
+        return {**result, "items": result["items"][-limit:]}
 
     def fetch(self, wid: str) -> dict:
         wid = str(wid)
@@ -262,4 +274,4 @@ class AdoSource:
         return user.get("providerDisplayName") or user.get("customDisplayName") or "?"
 
 
-__all__ = ["AdoSource", "HttpError", "bundle_from_raw", "normalize", "ticket_url"]
+__all__ = ["AdoSource", "bundle_from_raw", "normalize", "ticket_url"]

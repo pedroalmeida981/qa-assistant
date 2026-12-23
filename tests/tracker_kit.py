@@ -84,6 +84,48 @@ class Workspace:
         self.tmp.cleanup()
 
 
+def every_fault(test, build, args, state, yes=("--yes",)):
+    """The safety property of a send, by fault injection: whatever request fails, running the SAME command again ends
+    with the tracker and the record exactly as a send without faults leaves them (nothing twice, nothing missing), and
+    a run that stopped after a write never says that nothing was sent.
+
+    build() -> (workspace, fake); state(workspace, fake) -> what is compared."""
+    from adapters.tracker import cli
+
+    def run(ws, fake, *more):
+        lines = []
+        code = cli.main([ws.path, *args(ws), *more], transport=fake, sleep=lambda s: None, printer=lines.append)
+        return code, "\n".join(lines)
+
+    ws, fake = build()
+    code, out = run(ws, fake, *yes)
+    test.assertEqual(code, 0, out)
+    wanted, total = state(ws, fake), len(fake.requests)
+    test.assertGreater(total, 3)
+    faults = [("fail_at", n) for n in range(1, total + 1)] + [("drop_answer_at", n) for n in range(1, total + 1)] \
+        + [("down_from", n) for n in range(1, total + 1)] \
+        + [("refuse_at", (n, s)) for n in range(1, total + 1) for s in (400, 404, 500)]
+    for kind, value in faults:
+        with test.subTest(fault=kind, at=value):
+            ws, fake = build()
+            setattr(fake, kind, value)
+            code, out = run(ws, fake, *yes)
+            sent = len(fake.writes()) - (1 if code != 0 and kind in ("fail_at", "refuse_at", "down_from") else 0)
+            if code in (2, 4) and kind != "refuse_at":
+                test.fail(f"exit {code}: {out}")
+            if sent > 0 and code != 0:
+                test.assertEqual(code, 3, out)
+                test.assertNotIn("NOTHING SENT", out)
+            setattr(fake, kind, None)
+            if code != 0:
+                code, out = run(ws, fake, *yes)
+                test.assertEqual(code, 0, out)
+            test.assertEqual(state(ws, fake), wanted)
+            before = len(fake.requests)
+            code, out = run(ws, fake, *yes)
+            test.assertEqual((code, len(fake.requests)), (0, before), out)
+
+
 def resolve_response(n_found=None):
     """The fake back-end's resolution (a read sent with POST, like a JQL search)."""
     return {"request": {"method": "POST", "path": "/rest/api/3/search/jql"}, "json": {"issues": n_found or []}}

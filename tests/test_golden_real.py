@@ -184,5 +184,51 @@ class RealGoldenFromBeforeTheTranslation(unittest.TestCase):
         self.assertIn("REAL GOLDEN OK", out.getvalue())
 
 
+@unittest.skipUnless(has_libreoffice(), "needs LibreOffice (runs in the CI's tests job)")
+class RealGoldenOfARealWorkspace(unittest.TestCase):
+    """A project with two workbooks, whose before.xlsx has an earlier batch without stored keys, and an after.xlsx from
+    before the column result_keys: the shape of a workspace that has been in use."""
+
+    def test_the_golden_runs_on_the_workbook_of_its_batch_with_the_earlier_batches_proven(self):
+        def apply_(ws, name):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(apply(ws, f"runs/{name}.json", now=golden_check.datetime.fromisoformat(NOW)), 0, out.getvalue())
+
+        def without_keys(path):
+            wb = openpyxl.load_workbook(path)
+            wb["_qa_batches"].delete_cols([c.value for c in wb["_qa_batches"][1]].index("result_keys") + 1)
+            wb.save(path)
+
+        with tempfile.TemporaryDirectory() as ws:
+            ios = os.path.join(ws, "books", "ios.xlsx")
+            os.makedirs(os.path.dirname(ios))
+            os.makedirs(os.path.join(ws, "runs"))
+            build(ios)
+            excel = {**CFG, "workbooks": {"ios": {"file": "books/ios.xlsx", "batches": ["batch_ios*"]}}}
+            with open(os.path.join(ws, "project.yaml"), "w", encoding="utf-8") as f:
+                yaml.safe_dump({"project": "demo-shop", "excel": excel,
+                                "report": {"platforms": {"android": ["batch_and*"], "ios": ["batch_ios*"]}}}, f)
+            for name, case in (("batch_ios_01", "TC-SHOP-001"), ("batch_ios_02", "TC-SHOP-002")):
+                with open(os.path.join(ws, "runs", f"{name}.json"), "w", encoding="utf-8") as f:
+                    json.dump({"results": [{"tc": case, "status": "Pass", "actual_result": "ok", "ts": f"{NOW[:-2]}00"}]}, f)
+            folder = os.path.join(ws, "golden", "two")
+            os.makedirs(folder)
+            apply_(ws, "batch_ios_01")
+            without_keys(ios)
+            shutil.copy(ios, os.path.join(folder, "before.xlsx"))
+            apply_(ws, "batch_ios_02")
+            shutil.copy(ios, os.path.join(folder, "after.xlsx"))
+            without_keys(ios)
+            ad = ExcelAdapter.from_project(ws, file="books/ios.xlsx")
+            self.assertTrue(ad.recalc()["ok"])
+            shutil.copy(ios, os.path.join(folder, "after.xlsx"))
+            shutil.copy(os.path.join(ws, "runs", "batch_ios_02.json"), folder)
+            with open(os.path.join(folder, "golden.yaml"), "w", encoding="utf-8") as f:
+                f.write(f"now: '{NOW}'\n")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = golden_check.main_real(folder)
+        self.assertEqual(rc, 0, out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

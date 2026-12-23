@@ -5,6 +5,84 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions of th
 
 ## Unreleased
 
+### Fixed / Changed (audit and hardening of the whole framework, 2026-12-23)
+Every script, adapter and the engine were read in full: 229 defects, and 24 more from two adversarial reviews of the fixes. What a user notices, by area
+(plan, phase 23):
+
+**Every command**
+- A `project.yaml` that is not UTF-8, not valid YAML or not a map gives a message with its line and column and the documented exit
+  code, never a traceback (`common.ProjectError`). Broken plans, maps, bundles, cases files and workbooks do the same.
+- The writer lock reads a process's start time in UTC and one language, so two sessions with other settings never take a live lock
+  from each other. A folder that cannot be written is said at once.
+
+**Run records**
+- New refusals: a run decision for another platform than the batch's; a misspelt `policy:` (a typing error switched the gate off in
+  silence); a change to a recorded batch while its own workbook or its plan cannot be read; `--bug` together with `--new-defect`; a
+  batch name that differs from another only in case.
+- `ac_coverage.py` never says "complete" when a run log cannot be read; exit 2 for input it cannot use.
+- `spec_guard.py`: exit 2 for a `--base` that does not exist (it compared with nothing); it also lists deleted and renamed files,
+  changes inside an assertion of several lines, commented-out assertions and `timeout: 0`.
+- `resolve --into` keeps the end time, the proof and the marks of the evidence.
+- The report names the run logs it could not read (`audit` exits 1) and the results without a date under `--since`; `--platform`
+  limits the audit and its exit code; `>99%` and `<1%` instead of a rounded 100% or 0%.
+
+**Excel**
+- What somebody observed is written as text: `= 3 items` is no longer a formula.
+- New refusals, with nothing written (exit 4): `.xlsm` (a write removed its macros), a workbook open in Excel or LibreOffice, a row
+  under the table that is not empty, a repeated header that the configuration uses, a text longer than a cell, merged cells.
+- A column prepared for the rows to come (formulas, numbers, a default value, unticked boxes) does not count as a row in use.
+- Every preview says what the save cannot keep (shapes, slicers, newer validations, partly formatted text...).
+- A link stays a link, permissions are kept, and a workbook changed since it was read is never replaced.
+- `both`: all workbooks are checked before the first is saved. A repeat after exit 3 only recalculates. `reconcile` recalculates
+  (`--no-recalc` skips it). `annotate` gains `--platform` and `--workbook`, `add_columns` gains `--workbook`.
+
+**Trackers and the Azure DevOps guard (1.3.0: a running guard needs a restart)**
+- A send that stopped in the middle continues without repeating comments, links, test cases or the read back, and says `PARTIAL`
+  (exit 3). One send at a time per workspace. Two different `bug_status` for one bug are refused.
+- Only text files (redacted) and, by policy, images and videos are uploaded; `.har`, `.zip`, `.pdf` and others are listed to attach by
+  hand.
+- A redirect is never followed: it carried the credentials to the other address. A web page instead of data is exit 3.
+- A query that is cut or is not flat is refused, not read as complete.
+- The guard refuses a comment that carries a credential, looks for a comment or a link whose answer was lost, and accepts
+  `file_sha256` when attaching.
+
+**Tickets**
+- A refused query is exit 2 and a query over links exit 4. A listing over the limit is partial, and the tickets it left are read
+  first next time. The same change in two tickets has two keys (old memories still resolve).
+- Jira select, user and list fields are read as text: the first check after this update takes them as the new reference and reports
+  no change there. A text that only reads differently now (redaction, `<`, dates) is not reported as a change of the ticket. More forms of credentials are redacted, fewer ordinary sentences.
+
+**Mobile and the remote run**
+- `device.py send` says `uncertain` when it cannot prove what happened. `clear --field` always sends the whole number of deletions.
+- `remote_login.py` survives GitHub errors and always tries to delete the comment and close the issue.
+- The remote job is red when the agent failed; Maestro's logs and the agent's result are redacted before they leave the runner.
+  Workspaces with the copied workflows need `workspace_ci.py install` again.
+- `build_candidates.py`: "code 38" alone is no longer a build.
+
+**Guards, API and the Playwright CLI**
+- `guard_destructive.py` reads the command as the shell does: deletions behind wrappers, `find -exec`, heredocs and script files are
+  seen, and a text that only mentions `rm -rf` passes. When an interpreter gets code the guard cannot read (`$(...)`, a variable,
+  a filter), a deletion anywhere in the command is refused. `check_denylist.py` opens nested archives and reads UTF-16.
+- `api_request.py`: a redirect is the response; the evidence is always written once the request was sent. When a
+  `--save-secret` value cannot be read, the body is not shown. Percent-encoded secrets are redacted.
+- `pw_cli.py`: one session per workspace (`qa-<project>-<id>`): two projects shared a browser and its login. Each workspace logs in
+  once more.
+
+**Workspaces and skills**
+- `sync_skills.py` removes a retired skill only when its file is unchanged. `workspace_git.py push` refuses when commits to send
+  hold `.env` or `.api-session.env`, and hides credentials in addresses.
+- `preprod`, `pre-prod`, `non-prod` and `product-qa` are test environments; the most specific name wins.
+- `migrate_workspace.py` refuses two project files, a tree with changes, or a repository it cannot read.
+
+**The engine (`qa-audit`)**
+- Exit 4 now means "the audit could not be completed": the browser, an internal error, or a module that failed on every page (it
+  passed as clean before). Exit 1 wins when problems were found.
+- `robots.txt` follows RFC 9309 (wildcards, the longest rule), so some audits visit other pages. Redirects never leave the site.
+- Credentials are redacted in every field, file name, address and log line; an address with a password is refused (exit 2).
+- WebKit on macOS: the keyboard walk reaches links and buttons (Tab alone skips them there).
+- Downloads are not broken links; a page that shadows its own properties no longer stops the crawl.
+- Accessibility: a page where the check failed, or a route after `#`, is NOT AUDITED, no longer "0 violations".
+
 ### Fixed (name of the review file, 2026-12-18)
 - `rules.md` §19 now says what `<batch>` in `runs/<batch>_review.md` is: the batch's name without `batch_` (the log `runs/batch_X.json`
   has its review in `runs/X_review.md`, the only name the gate reads). Scenario 28, round 8: one run wrote `runs/batch_X_review.md` first

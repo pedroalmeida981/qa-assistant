@@ -5,6 +5,21 @@ from __future__ import annotations
 import os
 
 
+def write_text(path: str, text: str, encoding: str = "utf-8") -> None:
+    """Write a report in one step: a failure never leaves half a file. Page text can hold half an emoji (a site that
+    cuts a string in the middle of one), which UTF-8 cannot encode: it becomes U+FFFD."""
+    data = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").encode(encoding)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def metric_value(m: dict) -> str:
     """A metric value for people: 'n/a' when the engine cannot measure it, never a guess."""
     v = m.get("value")

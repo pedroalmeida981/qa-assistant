@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from qa_audit.modules.visual import compare
 from qa_audit.modules.visual.module import MODULE
@@ -64,7 +65,8 @@ class Compare(unittest.TestCase):
 class Baselines(unittest.TestCase):
     def test_paths_are_safe_and_per_host_engine_viewport(self):
         p = compare.baseline_path("/b", "http://127.0.0.1:8000/shop/item?id=3&x=<y>", "chromium", "mobile")
-        self.assertEqual(os.path.normpath(p), os.path.normpath("/b/127.0.0.1_8000/chromium/mobile/shop-item_id-3-x-y.png"))
+        # the readable name plus a short hash of the exact path and query: "-" stands for several characters
+        self.assertRegex(p.replace("\\", "/"), r"/b/127\.0\.0\.1_8000/chromium/mobile/shop-item_id-3-x-y-[0-9a-f]{8}\.png$")
         self.assertTrue(compare.baseline_path("/b", "https://shop.example/", "firefox", "desktop")
                         .replace("\\", "/").endswith("shop.example/firefox/desktop/index.png"))
 
@@ -97,6 +99,91 @@ class Configuration(unittest.TestCase):
         self.assertEqual(MODULE.validate_config(cfg), [])
         bad = {"viewports": [{"name": "x", "width": "wide"}], "max_diff_ratio": 2, "tolerance": 300}
         self.assertEqual(len(MODULE.validate_config(bad)), 3)
+
+
+class PageKeys(unittest.TestCase):
+    def test_different_pages_never_share_a_baseline(self):
+        long = "/" + "a" * 130
+        for one, two in (("/shop/shoes", "/shop-shoes"), ("/a?b=1", "/a_b-1"), (long + "1", long + "2"),
+                         ("/", "/index"), ("/a", "/a/"), ("/About", "/about"), ("/x?a=1&b=2", "/x?a=1-b=2")):
+            with self.subTest(one=one, two=two):
+                a, b = (compare.page_key("https://shop.example" + p) for p in (one, two))
+                self.assertNotEqual(a.lower(), b.lower())          # also on a file system that ignores case
+
+    def test_a_simple_name_is_kept(self):
+        for path, key in (("/", "index"), ("/about.html", "about.html"), ("/shop-shoes", "shop-shoes")):
+            self.assertEqual(compare.page_key("https://shop.example" + path), key)
+
+
+class OldNames(unittest.TestCase):
+    """Baselines made before the names carried a hash (docs/qa-audit.md §19): used once, never guessed."""
+
+    URL = "https://shop.example/shop/shoes"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.new = compare.baseline_path(self.root, self.URL, "chromium", "desktop")
+        self.old = os.path.join(os.path.dirname(self.new), "shop-shoes.png")
+        os.makedirs(os.path.dirname(self.new))
+        with open(self.old, "wb") as f:
+            f.write(b"old")
+
+    def adopt(self, *known):
+        return compare.adopt_old_baseline(self.root, self.URL, "chromium", "desktop", known)
+
+    def test_found_and_renamed(self):
+        self.assertEqual(self.adopt(self.URL, "https://shop.example/other"), "renamed")
+        self.assertTrue(os.path.isfile(self.new) and not os.path.exists(self.old))
+        self.assertEqual(self.adopt(), "")                               # nothing left to do
+
+    def test_left_alone_when_another_known_page_could_own_it(self):
+        self.assertEqual(self.adopt("https://shop.example/shop-shoes"), "ambiguous")
+        self.assertTrue(os.path.isfile(self.old) and not os.path.exists(self.new))
+
+    def test_never_replaces_a_baseline_with_the_new_name(self):
+        with open(self.new, "wb") as f:
+            f.write(b"new")
+        self.assertEqual(self.adopt(), "")
+        with open(self.new, "rb") as f:
+            self.assertEqual(f.read(), b"new")
+
+
+class Storage(unittest.TestCase):
+    def test_home_is_expanded(self):
+        self.assertEqual(compare.root("~/shots"), os.path.join(os.path.expanduser("~"), "shots"))
+
+    def test_a_copy_that_fails_keeps_the_previous_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            current, baseline = os.path.join(tmp, "c.png"), os.path.join(tmp, "b", "x.png")
+            with open(current, "wb") as f:
+                f.write(b"one")
+            compare.save_baseline(current, baseline)
+            with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                compare.save_baseline(current, baseline)
+            with open(baseline, "rb") as f:
+                self.assertEqual(f.read(), b"one")
+            self.assertEqual(os.listdir(os.path.dirname(baseline)), ["x.png"])
+
+    @unittest.skipIf(Image is None, "Pillow not installed (pip install -e .[visual])")
+    def test_an_unreadable_baseline_is_named_with_the_way_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good, bad = os.path.join(tmp, "good.png"), os.path.join(tmp, "bad.png")
+            Image.new("RGB", (50, 50)).save(good)
+            with open(good, "rb") as f, open(bad, "wb") as g:
+                g.write(f.read()[:40])
+            with self.assertRaisesRegex(compare.BaselineUnreadable, r"bad\.png.*--update-baseline"):
+                compare.compare(bad, good, 16)
+
+
+class MaskConfiguration(unittest.TestCase):
+    def test_mask_must_be_a_list_of_selectors(self):
+        base = {**MODULE.default_config()}
+        for bad in ({"mask": "#clock"}, {"mask": [1]}, {"max_height": "tall"}, {"baseline_dir": 5}):
+            with self.subTest(bad=bad):
+                self.assertEqual(len(MODULE.validate_config({**base, **bad})), 1)
+        self.assertEqual(MODULE.validate_config({**base, "mask": None}), [])
 
 
 if __name__ == "__main__":

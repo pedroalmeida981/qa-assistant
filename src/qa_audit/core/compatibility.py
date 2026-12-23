@@ -62,8 +62,10 @@ def compare(runs: dict[str, object]) -> list[Finding]:
                                    "The server answered this page differently depending on the browser."))
 
     # findings: the same (module, check, page, element) in some engines only, on pages every engine audited
-    everywhere = {url for url, by in pages.items()
-                  if len(by) == len(engines) and all(p.audited for p in by.values())}
+    # (a finding carries the page's final address, which a redirect makes different from the requested one)
+    everywhere = {_page_url(address) for url, by in pages.items()
+                  if len(by) == len(engines) and all(p.audited for p in by.values())
+                  for address in (url, *(getattr(p, "final_url", "") or url for p in by.values()))}
     seen: dict[tuple, dict[str, object]] = {}
     for e in engines:
         for f in runs[e].findings:

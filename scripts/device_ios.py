@@ -23,7 +23,6 @@ CLEAR_KEYS = 250                 # backspaces of `clear`
 SYSTEM_DIALOGS: tuple[str, ...] = ()
 EDGE_X = 2                       # points from the left edge where the back swipe starts
 WDA_HELP = "start WebDriverAgent and `iproxy 8100 8100`: technique-mobile.md §1.5"
-ELEMENT_KEYS = ("ELEMENT", "element-6066-11e4-a52e-4f735466cecf")
 TEXT_FIELDS = ("TextField", "TextView", "SearchField", "SecureTextField")
 
 

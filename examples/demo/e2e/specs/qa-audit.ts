@@ -16,7 +16,7 @@
 import type { Page, TestInfo } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export type Severity = "none" | "critical" | "high" | "medium" | "low" | "info";
 
@@ -50,12 +50,15 @@ export async function auditState(page: Page, testInfo: TestInfo, name: string, o
   const r = spawnSync(process.env.QA_AUDIT_CMD ?? "qa-audit", args, { encoding: "utf-8", timeout: 120_000 });
   if (r.error) throw new Error(`qa-audit did not run (${r.error.message}); installed? see QA_AUDIT_CMD`);
   const folder = existsSync(output) ? readdirSync(output).find((d) => d.startsWith(`check_`)) : undefined;
-  if (folder) {
-    for (const f of ["check.md", "check.json"]) {
-      await testInfo.attach(`qa-audit ${name} (${f})`, { path: join(output, folder, f) });
+  // a check that could not be completed (exit 4) leaves only its log: attach what exists, then say what happened
+  for (const f of folder ? ["check.md", "check.json", join("logs", "run.log")] : []) {
+    const path = join(output, folder!, f);
+    if ((f.startsWith("check.") || r.status === 4) && existsSync(path)) {
+      await testInfo.attach(`qa-audit ${name} (${basename(f)})`, { path });
     }
   }
-  if (r.status === 1) {
+  // exit 1 without a report is a launcher that failed (e.g. a broken installation), not problems on the page
+  if (r.status === 1 && folder && existsSync(join(output, folder, "check.json"))) {
     throw new Error(`qa-audit: problems from "${options.failOn}" up in the state ${name}: ${r.stdout.trim()}`);
   }
   if (r.status !== 0) {

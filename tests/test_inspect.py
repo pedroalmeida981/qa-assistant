@@ -5,6 +5,8 @@ the relations between the sheets, with no predefined names.
 python -m unittest discover -s tests   (from the root of qa-assistant)
 """
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -12,12 +14,15 @@ import unittest
 import warnings
 
 import openpyxl
+from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from adapters.excel.base import _CONTROL_HEADERS
 from adapters.excel.inspect import common_token_prefix, propose
+from adapters.excel.inspect import main as inspect_main
 
 STATUSES = ["To run", "Passed", "Failed"]
 
@@ -49,7 +54,7 @@ def workbook(path, defects, view, title_in_view=True):
     wb.save(path)
 
 
-class Inspect(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.tmp.name, "plan.xlsx")
@@ -57,6 +62,8 @@ class Inspect(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+
+class Inspect(Fixture):
     def test_cases_detected_by_the_validation_list(self):
         defs = [("D-1", "Open", "TC-SHOP-001"), ("D-2", "Closed", "TC-SHOP-002"),
                 ("D-3", "Open", "TC-SHOP-003")]
@@ -161,6 +168,79 @@ class TokenPrefix(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             common_token_prefix(["TC-SHOP-001", "TC-SHOP-002"])
+
+
+class SheetsAsPeopleKeepThem(Fixture):
+    """Common shapes of a real workbook that broke the inspection or were lost from its proposal (audit of 23.12.2026)."""
+
+    def book(self, change):
+        defs = [("D-1", "Open", "TC-SHOP-001"), ("D-2", "Closed", "TC-SHOP-002"), ("D-3", "Open", "TC-SHOP-003")]
+        workbook(self.path, defs, [d for d in defs if d[1] == "Open"])
+        wb = openpyxl.load_workbook(self.path)
+        change(wb)
+        wb.save(self.path)
+        return propose(self.path)
+
+    def validation(self, formula, name=None):
+        def change(wb):
+            ws = wb.create_sheet("Lists")
+            for r, status in enumerate(STATUSES, 1):
+                ws.cell(r, 1).value = status
+            if name:
+                wb.defined_names[name] = DefinedName(name, attr_text="Lists!$A$1:$A$3")
+            shop = wb["Shop"]
+            shop.data_validations.dataValidation = []
+            dv = DataValidation(type="list", formula1=formula)
+            dv.add("C2:C200")
+            shop.add_data_validation(dv)
+        return self.book(change)
+
+    def test_lists_of_a_whole_column_and_a_defined_name_are_read(self):
+        for formula, name in (("Lists!$A:$A", None), ("'Lists'!$A$1:$A$3", None), ("Statuses", "Statuses")):
+            with self.subTest(formula=formula):
+                self.assertEqual(self.validation(formula, name)[0]["cases"]["statuses"], STATUSES)
+
+    def test_a_list_that_cannot_be_read_is_said(self):
+        for formula in ("OFFSET(Lists!$A$1,0,0,3,1)", "[1]Lists!$A$1:$A$3", "Missing"):
+            with self.subTest(formula=formula):
+                notes = self.validation(formula)[1]
+                self.assertTrue(any("could not be read" in n and formula in n for n in notes), notes)
+
+    def test_two_sheets_with_one_prefix_are_both_in_the_proposal(self):
+        def change(wb):
+            ws = wb.create_sheet("Cart")
+            ws.append(["ID", "Title", "State"])
+            for i in range(50, 56):
+                ws.append([f"TC-SHOP-{i:03d}", f"Case {i}", STATUSES[i % 3]])
+        cfg, notes = self.book(change)
+        self.assertEqual(sorted(cfg["cases"]["sheets"].values()), ["Cart", "Shop"])
+        self.assertTrue(any(n.startswith("WARNING") and "same prefix 'TC-SHOP-'" in n for n in notes), notes)
+
+    def test_a_sheet_with_a_repeated_id_is_named_with_it(self):
+        _, notes = self.book(lambda wb: wb["Shop"].__setitem__("A3", "TC-SHOP-001"))
+        self.assertTrue(any("'Shop'" in n and "repeated values (TC-SHOP-001)" in n for n in notes), notes)
+
+    def test_a_module_column_is_not_proposed_as_a_field_the_adapter_refuses(self):
+        cfg, _ = self.book(lambda wb: wb["Shop"].__setitem__("E1", "Module"))
+        self.assertNotIn("module", cfg["cases"].get("fields", {}))
+
+    def test_a_file_that_is_not_a_workbook_is_said(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.xlsx")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("not a workbook")
+            for given in (path, d, path + ".missing"):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(inspect_main([given]), 2)
+                self.assertIn("cannot be read as a workbook", err.getvalue())
+
+    def test_a_control_sheet_of_an_earlier_version_with_another_name_is_recognised(self):
+        def change(wb):
+            ws = wb.create_sheet("_history")
+            ws.append(_CONTROL_HEADERS[:6])
+            ws.append(["a-1", "2026-11-08", "[x]", 1, "", "batch_a"])
+        self.assertIn("sheet '_history': the adapter's batch control -- ignored", self.book(change)[1])
 
 
 if __name__ == "__main__":

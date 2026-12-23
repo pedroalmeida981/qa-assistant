@@ -9,7 +9,7 @@ from __future__ import annotations
 OK = 0            # sent and read back; or nothing to send
 NOT_APPROVED = 1  # dry run with something to send: repeat with --yes after the user approves
 CONFLICT = 2      # cross-check / conflict with the tracker: nothing written
-UNAVAILABLE = 3   # network, authentication, rate limit or server error: a send may be partial
+UNAVAILABLE = 3   # network, authentication, rate limit, server error or workspace busy: a send may be partial
 INVALID = 4       # invalid batch, input or configuration: nothing resolved nor sent
 READ_BACK = 5     # sent, but the read back does not match what was sent
 
@@ -52,12 +52,20 @@ class Unavailable(TrackerError):
     code = UNAVAILABLE
 
 
+class BadAnswer(Unavailable, ValueError):
+    """A 2xx whose body is not the JSON expected, e.g. a sign-in page (exit 3)."""
+
+
 class AuthFailed(Unavailable):
-    """A second 401, or a 403 (exit 3). The message never has the token."""
+    """A second 401, a 403 or a redirect (exit 3). The message never has the token."""
 
 
 class RateLimited(Unavailable):
     """429 after the retries, or on a request that is not retried (exit 3)."""
+
+
+class PartialSend(Unavailable):
+    """The tracker refused a request after others of the same send were confirmed (exit 3): never "nothing sent"."""
 
 
 class UncertainWrite(Unavailable):

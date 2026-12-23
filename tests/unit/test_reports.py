@@ -6,8 +6,9 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
-from qa_audit.reports import csv_report, html_report, md_report, write_all
+from qa_audit.reports import csv_report, html_report, md_report, write_all, write_text
 
 from .helpers import HOSTILE, fake_result
 
@@ -84,6 +85,39 @@ class Reports(unittest.TestCase):
             paths = write_all(r, ["html", "md"])
             with open(paths["html"], encoding="utf-8") as f:
                 self.assertIn("No findings.", f.read())
+
+
+class HostileText(unittest.TestCase):
+    def test_half_an_emoji_in_page_text_loses_no_report(self):
+        # document.title = "Sale 😀".slice(0, 6): a lone surrogate, which UTF-8 cannot encode
+        with tempfile.TemporaryDirectory() as tmp:
+            r = fake_result(tmp)
+            r.pages[0].title = r.findings[0].title = "Sale \ud83d"
+            r.metrics[0]["url"] = "https://shop.example/\ud83d"
+            paths = write_all(r, ["html", "json", "csv", "md"])
+            for fmt, path in paths.items():
+                with self.subTest(format=fmt), open(path, encoding="utf-8-sig") as f:
+                    self.assertIn("Sale \ufffd", f.read())
+            with open(paths["json"], encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["pages"][0]["title"], "Sale \ufffd")
+            self.assertEqual([n for n in os.listdir(tmp) if "tmp" in n], [])
+
+    def test_a_failed_write_never_leaves_half_a_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "results.json")
+            write_text(path, "complete")
+            with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                write_text(path, "half")
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "complete")
+            self.assertEqual(os.listdir(tmp), ["results.json"])
+
+    def test_screenshot_links_are_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = html_report.render(fake_result(tmp))
+        self.assertIn('alt="screenshot"></a>', h)
+        self.assertNotIn("/a>\"", h)
+        self.assertEqual(h.count("<a "), h.count("</a>"))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,10 @@ exports/. Closing a session (applying batches, updating context.md) is /checkpoi
 DevOps (each run log against tracker/sent/<batch>.json; exit 3 or 5 of a send is an open inconsistency) and the
 summary format of methodology section 16.3 stay the references of the report.
 
+A WARNING of the report belongs in the summary you give: a run log that cannot be read (its results are in no total;
+repair the file, never leave it out in silence), results without ts left out by `--since`, batches with no known platform
+left out by `--platform`. With `--platform`, the open items, the evidence and the exit code are of that platform only.
+
 ## B. Dashboard (Excel only) (from /dashboard)
 
 1. <qa> and <qa>/scripts/build_dashboard.py are what the preflight confirmed.

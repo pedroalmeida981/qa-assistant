@@ -4,6 +4,7 @@ python -m unittest discover -s tests   (from the root of qa-assistant)
 """
 
 import glob
+import hashlib
 import json
 import os
 import sys
@@ -910,6 +911,520 @@ class Configuration(Base):
         self.assertIn("DS_ADO_PAT: set", output)
         self.assertIn("Ana Tester", output)
         self.assertNotIn("fake-pat-value-123", output)
+
+
+class ScopeMembership(Base):
+    """Who is in a scope, who left it and what was not read (sections 3.2 and 6)."""
+
+    def small(self, n=2):
+        self.write_project({**self.tickets, "limits": {"max_items": n}})
+
+    def scope(self, fake, now, name="mine", *more):
+        return self.run_cli(fake, "collect", "--scope", name, *more, "--now", now)
+
+    def test_a_member_over_the_limit_is_never_hidden_behind_not_expanded(self):
+        self.small()
+        fake = FakeAdo()
+        for i in (1, 2, 3):
+            fake.add(i)
+        fake.relate(1, "System.LinkTypes.Related", 3)      # 3 is also listed as a relation of 1, not expanded
+        fake.wiql_ids = [1, 2, 3]
+        self.assertEqual(self.scope(fake, T1), 1)
+        check = self.last_check()
+        self.assertEqual(check["outcome"], "partial")
+        self.assertEqual([(o["id"], o["reason"]) for o in check["omitted"]], [("3", "max-items")])
+
+    def test_another_iteration_does_not_keep_the_tickets_of_the_last_one(self):
+        fake = FakeAdo()
+        for i in (1, 2, 9):
+            fake.add(i)
+        fake.wiql_ids = [1, 2]
+        self.scope(fake, T1, "current-sprint")
+        fake.iterations, fake.wiql_ids = [{"path": "Demo Shop\\Sprint 6"}], [9]
+        self.scope(fake, T2, "current-sprint")
+        check = self.last_check()
+        self.assertEqual(check["scope"]["comparison"], "query-changed")
+        self.assertEqual([t["ref"]["id"] for t in check["tickets"]], ["9"])
+
+    def test_a_ticket_brought_by_the_expansion_is_not_a_member(self):
+        fake = FakeAdo()
+        fake.add(1), fake.add(50)
+        fake.link_family(50, 1)
+        fake.wiql_ids = [1]
+        self.scope(fake, T1, "mine", "--expand")
+        check = self.last_check()
+        self.assertTrue(self.memory_doc(check, 1)["scopes"]["boards/mine"]["member"])
+        self.assertEqual(self.memory_doc(check, 50)["scopes"], {})
+
+    def test_who_left_beyond_the_limit_is_reported_once_it_is_read(self):
+        self.small()
+        fake = FakeAdo()
+        for i in (1, 2, 3, 4):
+            fake.add(i)
+        fake.wiql_ids = [1, 2]
+        self.scope(fake, T1)
+        fake.wiql_ids = [3, 4]
+        self.assertEqual(self.scope(fake, T2), 1)
+        self.assertEqual(self.last_check()["scope"]["left"], ["1", "2"])
+        self.scope(fake, T3)
+        check = self.last_check()
+        self.assertIn(("scope", "left-scope", "mine"), self.changes(check, 1))
+        self.assertIn(("scope", "left-scope", "mine"), self.changes(check, 2))
+        self.assertFalse(self.memory_doc(check, 1)["scopes"]["boards/mine"]["member"])
+        fake.wiql_ids = [3]
+        self.scope(fake, "2026-11-04T10:00:00")
+        self.scope(fake, "2026-11-05T10:00:00")
+        self.assertEqual(self.last_check()["scope"]["left"], [], "a ticket already reported as left is not left again")
+
+    def test_a_query_over_links_is_refused_and_nobody_left(self):
+        fake = FakeAdo()
+        fake.add(1)
+        fake.wiql_ids = [1]
+        self.scope(fake, T1)
+        before = self.snapshot_of_files()
+
+        def tree(req):
+            if "/wiql" in req.path:
+                return Response(200, {}, json.dumps({"queryType": "tree", "workItemRelations": [
+                    {"rel": None, "target": {"id": 1}}]}).encode())
+            return fake(req)
+
+        self.assertEqual(self.scope(tree, T2), 4)
+        self.assertIn("not a flat query", "\n".join(self.lines))
+        self.assertEqual(self.snapshot_of_files(), before)
+
+    def test_scope_names_that_slugify_alike_keep_their_own_members(self):
+        self.write_project({"sources": {"boards": BOARDS}, "scopes": {
+            "QA A": {"source": "boards", "query": "q one"}, "qa-a": {"source": "boards", "query": "q two"}}})
+        fake = FakeAdo()
+        fake.add(1), fake.add(2)
+        for now in (T1, T2):
+            for name, ids in (("QA A", [1]), ("qa-a", [2])):
+                fake.wiql_ids = ids
+                self.scope(fake, now, name)
+                if now == T2:
+                    self.assertEqual(self.last_check()["scope"]["comparison"], "compared", name)
+
+    def test_a_scope_file_of_before_is_still_the_reference(self):
+        fake = FakeAdo()
+        fake.add(1)
+        fake.wiql_ids = [1]
+        self.scope(fake, T1)
+        self.assertEqual(os.listdir(os.path.join(self.ws, "memory", "scopes")), ["boards__mine.json"])
+        self.scope(fake, T2)
+        self.assertEqual(self.last_check()["scope"]["comparison"], "compared")
+
+
+class RefusedQueries(Base):
+    tickets: ClassVar[dict] = {"sources": {"issues": ISSUES}, "scopes": {"open": {"source": "issues", "query": "project = DS"}}}
+
+    def test_a_refused_jql_is_exit_2_and_records_nothing(self):
+        fake = FakeJira()
+        fake.faults.rules["search/jql"] = 400
+        self.assertEqual(self.run_cli(fake, "collect", "--scope", "open", "--now", T1), 2)
+        self.assertIn("refused the JQL", "\n".join(self.lines))
+        self.assertEqual(glob.glob(os.path.join(self.ws, "memory", "checks", "*")), [])
+
+    def test_why_a_listing_failed_is_shown_and_in_the_record(self):
+        fake = FakeJira()
+        fake.faults.rules["search/jql"] = 403
+        self.assertEqual(self.run_cli(fake, "collect", "--scope", "open", "--now", T1), 3)
+        self.assertIn("forbidden", "\n".join(self.lines))
+        with open(os.path.join(self.ws, "memory", "checks", self.last_check()["id"] + ".md"), encoding="utf-8") as f:
+            self.assertIn("forbidden", f.read())
+
+    def test_every_page_is_followed_while_there_is_a_token(self):
+        fake = FakeJira()
+        for n in (1, 2):
+            fake.add(f"DS-{n}")
+
+        def paged(req):
+            if "search/jql" in req.path:
+                last = req.json().get("nextPageToken") == "p2"
+                doc = {"issues": [{"key": "DS-2"}]} if last else {"issues": [{"key": "DS-1"}], "nextPageToken": "p2"}
+                return Response(200, {}, json.dumps(doc).encode())
+            return fake(req)
+
+        self.assertEqual(self.run_cli(paged, "collect", "--scope", "open", "--now", T1), 0)
+        self.assertEqual({t["ref"]["id"] for t in self.last_check()["tickets"]}, {"DS-1", "DS-2"})
+
+
+class ContextMarkers(Base):
+    NOTES = "## Decisions\nMY NOTES\n"
+
+    def after_two_checks(self, text):
+        path = os.path.join(self.ws, "context.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        fake = FakeAdo()
+        fake.add(1)
+        self.collect(fake, "1")
+        fake.set(1, System__State="Doing")
+        self.collect(fake, "1", now=T2)
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_marker_without_its_pair_loses_and_repeats_nothing(self):
+        start, end = memory.BLOCK_START, memory.BLOCK_END
+        for name, text in (("start alone", f"# C\n\n{start}\nold\n\n{self.NOTES}"), ("end alone", f"# C\n{end}\n{self.NOTES}"),
+                           ("end before start", f"# C\n{end}\n{self.NOTES}{start}\n")):
+            with self.subTest(name):
+                out = self.after_two_checks(text)
+                self.assertEqual(out.count("MY NOTES"), 1)
+                self.assertEqual(out.count(memory.BLOCK_TITLE), 1)
+                self.assertTrue(out.startswith(text), "every byte outside the block stays")
+
+    def test_a_context_that_is_not_utf8_stops_before_the_first_write(self):
+        raw = "# Decisões\nMY NOTES\n".encode("cp1252")
+        with open(os.path.join(self.ws, "context.md"), "wb") as f:
+            f.write(raw)
+        fake = FakeAdo()
+        fake.add(1)
+        self.assertEqual(self.collect(fake, "1"), 4)
+        self.assertIn("context.md", self.lines[0])
+        self.assertIn("UTF-8", self.lines[0])
+        self.assertEqual(self.snapshot_of_files(), {})
+        with open(os.path.join(self.ws, "context.md"), "rb") as f:
+            self.assertEqual(f.read(), raw)
+
+
+class ChangeKeys(Base):
+    def two_alike(self):
+        fake = FakeAdo()
+        fake.add(1), fake.add(2)
+        self.collect(fake, "1", "2")
+        fake.set(1, by="Ana Tester", System__State="Done")
+        fake.set(2, by="Rui Tester", System__State="Done")
+        self.collect(fake, "1", "2", now=T2)
+        return self.last_check()
+
+    def prompt(self, key):
+        return {"tickets": {}, "verification_prompt": {
+            "tickets": ["1"], "objective": "o", "scope": {"in": ["a"]}, "changes": [{"key": key}], "preconditions": [],
+            "environment": {"value": "test", "source": "p"}, "build": {"value": "1", "source": "p"}, "blockers": [],
+            "skills": ["/run-tests"], "evidence": ["e"], "done_criteria": ["d"]}}
+
+    def rendered(self, check, key):
+        self.assertEqual(self.run_cli(None, "analysis", check["id"], self.analysis_file(self.prompt(key))), 0)
+        with open(os.path.join(self.ws, "memory", "checks", f"{check['id']}.analysis.md"), encoding="utf-8") as f:
+            return f.read().split("Changes to verify")[1].split("Requirements")[0]
+
+    def test_the_same_change_in_two_tickets_has_two_keys(self):
+        check = self.two_alike()
+        keys = [self.ticket(check, i)["changes"][0]["key"] for i in (1, 2)]
+        self.assertNotEqual(*keys)
+        text = self.rendered(check, keys[0])
+        self.assertIn("Ana Tester", text)
+        self.assertNotIn("Rui Tester", text)
+
+    def test_a_record_of_before_with_one_key_for_two_tickets_gives_the_prompts_own(self):
+        check = self.two_alike()
+        for t in check["tickets"]:
+            t["changes"][0]["key"] = "00000000deadbeef"
+        with open(os.path.join(self.ws, "memory", "checks", f"{check['id']}.json"), "w", encoding="utf-8") as f:
+            json.dump(check, f)
+        text = self.rendered(check, "00000000deadbeef")
+        self.assertIn("Ana Tester", text)
+        self.assertNotIn("Rui Tester", text)
+
+    def test_a_memory_of_before_reports_no_old_change_as_new(self):
+        """Its keys had no ticket: what was seen in a partial read is still known, and nothing else moves."""
+        fake = FakeAdo()
+        fake.add(1)
+        self.collect(fake, "1")
+        for n in (1, 2, 3):
+            fake.comment(1, n, f"<p>text {n}</p>")
+
+        def broken(req):
+            if "/comments" in req.path and "continuationToken=2" in req.url:
+                return Response(500, {}, b"{}")
+            return fake(req)
+
+        self.assertEqual(self.run_cli(broken, "collect", "1", "--now", T2), 1)
+        path = memory.ticket_path(self.ws, self.ticket(self.last_check(), 1)["ref"])
+        doc = memory.read_json(path)
+        self.assertEqual(len(doc["seen_partial_changes"]), 2)
+        old = {hashlib.sha256(f"comments|added|{n}|text {n}".encode()).hexdigest()[:16]: doc["last_checked_at"] for n in (1, 2)}
+        doc["seen_partial_changes"] = old
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        self.collect(fake, "1", now=T3)
+        changes = self.changes(self.last_check(), 1)
+        self.assertEqual({k[2]: bool(c.get("previously_detected")) for k, c in changes.items()},
+                         {"1": True, "2": True, "3": False})
+        self.collect(fake, "1", now="2026-11-04T10:00:00")
+        self.assertEqual(self.last_check()["conclusion"], "no-changes")
+
+
+class ReferenceOfAnOlderReader(Base):
+    """The texts are read and redacted another way since 23.12.2026: that difference is not a change of the ticket."""
+    def older(self, fake):
+        fake.add(1, System__Description="<p>List&lt;String&gt; and Basic functionality</p>")
+        self.collect(fake, "1")
+        path = memory.ticket_path(self.ws, self.ticket(self.last_check(), 1)["ref"])
+        doc = memory.read_json(path)
+        for component in doc["components"].values():
+            del component["reader"]
+        doc["components"]["fields"]["data"]["description"] = "List and \u00abredacted\u00bb functionality"
+        doc["components"]["links"]["data"] = [{"url": "https://example.com/old", "kind": "other", "label": "", "origin": "description",
+                                               "content_read": False}]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+
+    def test_the_same_revision_reports_nothing(self):
+        fake = FakeAdo()
+        self.older(fake)
+        self.collect(fake, "1", now=T2)
+        self.assertEqual(self.changes(self.last_check(), 1), {})
+        self.assertEqual(self.memory_doc(self.last_check(), 1)["components"]["fields"]["reader"], 2)
+
+    def test_another_field_moved_and_the_history_says_the_text_did_not(self):
+        fake = FakeAdo()
+        self.older(fake)
+        fake.set(1, System__State="Doing")
+        self.collect(fake, "1", now=T2)
+        self.assertEqual([k[2] for k in self.changes(self.last_check(), 1)], ["state"])
+
+    def test_a_text_that_really_moved_is_a_change(self):
+        fake = FakeAdo()
+        self.older(fake)
+        fake.set(1, System__Description="<p>Another rule</p>")
+        self.collect(fake, "1", now=T2)
+        self.assertIn(("fields", "changed", "description"), self.changes(self.last_check(), 1))
+
+
+class JiraFieldShapes(Base):
+    FIELDS: ClassVar[dict] = {"risk": "customfield_1", "teams": "customfield_2", "points": "customfield_3", "owner": "customfield_4",
+              "area": "customfield_5", "billable": "customfield_6", "notes": "customfield_7"}
+    tickets: ClassVar[dict] = {"sources": {"issues": {**ISSUES, "fields": {**FIELDS, "acceptance_criteria": "customfield_9"}}}}
+
+    def fake(self):
+        fake = FakeJira()
+        doc = {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "a note"}]}]}
+        fake.add("DS-1", customfield_1={"self": "x", "value": "High", "id": "1"},
+                 customfield_2=[{"value": "Web", "id": "2"}, {"value": "App", "id": "3"}], customfield_3=0,
+                 customfield_4={"accountId": "z", "displayName": "Ana Tester"},
+                 customfield_5={"value": "Shop", "child": {"value": "Cart"}}, customfield_6=False, customfield_7=doc,
+                 customfield_9=[{"value": "Coupon valid 30 days"}])
+        return fake
+
+    def test_every_shape_is_read_as_what_the_page_shows(self):
+        fake = self.fake()
+        self.collect(fake, "DS-1")
+        data = self.memory_doc(self.last_check(), "DS-1")["components"]["fields"]["data"]
+        self.assertEqual(data["custom"], {"risk": "High", "teams": "Web, App", "points": "0", "owner": "Ana Tester",
+                                          "area": "Shop / Cart", "billable": "False", "notes": "a note"})
+        self.assertEqual(data["acceptance_criteria"], "Coupon valid 30 days")
+
+    def test_a_select_that_moves_is_a_change(self):
+        fake = self.fake()
+        self.collect(fake, "DS-1")
+        fake.issues["DS-1"]["fields"].update(customfield_1={"value": "Low", "id": "4"}, customfield_3=3)
+        self.collect(fake, "DS-1", now=T2)
+        got = {k[2]: (c["before"], c["after"]) for k, c in self.changes(self.last_check(), "DS-1").items()}
+        self.assertEqual(got, {"custom.risk": ("High", "Low"), "custom.points": ("0", "3")})
+
+    def test_a_memory_that_read_them_as_empty_reports_no_change(self):
+        fake = self.fake()
+        self.collect(fake, "DS-1")
+        path = memory.ticket_path(self.ws, self.ticket(self.last_check(), "DS-1")["ref"])
+        doc = memory.read_json(path)
+        data = doc["components"]["fields"]["data"]
+        data["custom"].update(risk="", teams="[{'value': 'Web', 'id': '2'}]", points="", owner="", area="", billable="")
+        data["acceptance_criteria"] = ""
+        del data["read_anew"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        self.collect(fake, "DS-1", now=T2)
+        self.assertEqual(self.changes(self.last_check(), "DS-1"), {})
+
+
+class SameTicketOneMemory(Base):
+    tickets: ClassVar[dict] = {"sources": {"aa": {**ISSUES, "project_key": "AA"}, "bb": {**ISSUES, "project_key": "BB"}}}
+
+    def test_a_key_in_lower_case_is_the_same_ticket(self):
+        config = load(self.ws)
+        self.assertEqual(resolve_ref(config, SITE + "/browse/aa-1"), ("aa", "AA-1"))
+        self.assertEqual(resolve_ref(config, "bb:bb-2"), ("bb", "BB-2"))
+
+    def test_a_link_to_a_site_with_two_sources_goes_to_the_one_of_its_project(self):
+        self.assertEqual(resolve_ref(load(self.ws), SITE + "/browse/BB-1"), ("bb", "BB-1"))
+
+
+class AzureDevOpsDetails(Base):
+    def test_an_item_of_another_organisation_is_external(self):
+        fake = FakeAdo()
+        fake.add(1), fake.add(5, System__Title="An unrelated item with the same number")
+        fake.items["1"]["relations"].append({"rel": "System.LinkTypes.Remote.Related", "attributes": {},
+                                             "url": "https://dev.azure.com/another-org/_apis/wit/workItems/5"})
+        self.collect(fake, "1")
+        check = self.last_check()
+        self.assertEqual([t["ref"]["id"] for t in check["tickets"]], ["1"])
+        self.assertEqual([(o["id"], o["reason"]) for o in check["omitted"]], [("5", "external")])
+
+    def test_the_newest_history_is_kept_when_there_are_more_updates_than_revisions(self):
+        self.write_project({**self.tickets, "limits": {"max_history": 3}})
+        fake = FakeAdo()
+        fake.add(1)
+        for i in range(6):
+            fake.updates["1"].append({"id": i + 1, "rev": 1, "fields": {
+                "System.State": {"oldValue": str(i), "newValue": str(i + 1)}}})
+        self.assertEqual(self.collect(fake, "1"), 1)
+        check = self.last_check()
+        history = self.memory_doc(check, 1)["partial"]["history"]["data"]
+        self.assertEqual([h["changes"][0]["to"] for h in history], ["4", "5", "6"])
+        self.assertIn("newest 3", self.ticket(check, 1)["coverage"]["history"]["detail"])
+
+    def test_zero_and_false_are_values(self):
+        self.write_project({"sources": {"boards": {**BOARDS, "fields": {"effort": "Custom.Effort", "legal": "Custom.Legal",
+                                                                        "none": "Custom.None"}}}})
+        fake = FakeAdo()
+        fake.add(1, Custom__Effort=0, Custom__Legal=False)
+        self.collect(fake, "1")
+        self.assertEqual(self.memory_doc(self.last_check(), 1)["components"]["fields"]["data"]["custom"],
+                         {"effort": "0", "legal": "False", "none": ""})
+
+    def test_a_one_way_change_already_reported_is_not_transient(self):
+        fake = FakeAdo()
+        fake.add(1)
+        fake.set(1, System__Reason="x")
+        self.collect(fake, "1")
+        fake.set(1, System__State="Doing")
+        fake.faults.rules["/updates"] = 500
+        self.collect(fake, "1", now=T2)
+        self.assertIn(("fields", "changed", "state"), self.changes(self.last_check(), 1))
+        fake.faults.rules.clear()
+        self.collect(fake, "1", now=T3)
+        self.assertEqual(self.last_check()["conclusion"], "no-changes")
+
+    def test_a_field_that_moved_and_came_back_after_an_unread_history(self):
+        fake = FakeAdo()
+        fake.add(1)
+        fake.set(1, System__Reason="x")
+        self.collect(fake, "1")
+        fake.set(1, System__State="Doing")
+        fake.faults.rules["/updates"] = 500
+        self.collect(fake, "1", now=T2)
+        fake.faults.rules.clear()
+        fake.set(1, System__State="Done"), fake.set(1, System__State="Doing")
+        self.collect(fake, "1", now=T3)
+        change = self.changes(self.last_check(), 1)[("history", "transient", "state")]
+        self.assertEqual(change["after"], "Doing -> Done -> Doing")
+
+
+class Redaction(Base):
+    WORD = "pass" + "word"
+    VALUE = "hunter" + "22"
+
+    def test_what_is_hidden(self):
+        mixed = "a1B2" * 10
+        for text in (f'{{"{self.WORD}": "{self.VALUE}"}}', f"**{self.WORD.title()}:** {self.VALUE}",
+                     f"`{self.WORD}`: `{self.VALUE}`", f"DB_{self.WORD.upper()}={self.VALUE}",
+                     f"{self.WORD}: {self.VALUE}", f"https://qa:{self.VALUE}@staging.example.com/a",
+                     f"{self.WORD} = '{self.VALUE} and more {self.VALUE}'",
+                     f"key lin_api_{mixed}", f"key lin_oauth_{mixed}", f"key github_pat_{mixed}", f"key glpat-{mixed}",
+                     f"Authorization: Bearer {mixed}", f"bearer {mixed}", "Authorization: Basic " + "abcd" * 4):
+            with self.subTest(text):
+                out = Sanitizer({}).text(text)
+                self.assertIn("redacted", out)
+                for value in (self.VALUE, mixed, "abcd" * 4):
+                    self.assertNotIn(value, out)
+        self.assertEqual(Sanitizer({}).text(f'{{"{self.WORD}": "{self.VALUE}", "user": "qa"}}'),
+                         f'{{"{self.WORD}": «redacted», "user": "qa"}}')
+
+    def test_ordinary_sentences_stay(self):
+        for text in ("Basic functionality works", "Basic authentication is required", "Bearer authentication/authorization",
+                     f"The {self.WORD} is required", f"Reset {self.WORD} link", f"{self.WORD.title()} rules changed",
+                     "Open https://example.com:8080/cart and write to qa@example.com", "Steps: 1. open the cart",
+                     "The token expires after 30 days"):
+            with self.subTest(text):
+                self.assertEqual(Sanitizer({}).text(text), text)
+
+
+class UnusableInput(Base):
+    """Exit 4 with the file and what to do, never a traceback (exit 1 means `partial`)."""
+
+    def write(self, name, text):
+        path = os.path.join(self.ws, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def first(self):
+        fake = FakeAdo()
+        fake.add(1)
+        self.collect(fake, "1")
+        return fake, self.last_check()
+
+    def said(self, code, *texts):
+        self.assertEqual(code, 4, self.lines)
+        for text in texts:
+            self.assertIn(text, "\n".join(self.lines))
+
+    def test_a_project_that_cannot_be_used(self):
+        self.write("project.yaml", "a: [\n")
+        self.said(self.run_cli(None, "sources"), "project.yaml")
+        self.write("project.yaml", "tracker: jira\njira:\n  project_key: DS\n")
+        self.said(self.run_cli(FakeJira(), "collect", "DS-1"), "site", "user_var")
+
+    def test_a_ticket_memory_that_is_not_json(self):
+        fake, check = self.first()
+        path = memory.ticket_path(self.ws, self.ticket(check, 1)["ref"])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("<<<<<<< HEAD\n{")
+        before = self.snapshot_of_files()
+        self.said(self.collect(fake, "1", now=T2), os.path.basename(path), "conflict")
+        self.assertEqual(self.snapshot_of_files(), before)
+        fake.add(2)      # another ticket's check is not stopped by it, and the block says it
+        self.assertEqual(self.collect(fake, "2", now=T3), 0)
+        with open(os.path.join(self.ws, "context.md"), encoding="utf-8") as f:
+            self.assertIn("memory file not readable", f.read())
+
+    def test_an_analysis_of_a_ticket_whose_memory_is_gone(self):
+        _fake, check = self.first()
+        os.remove(memory.ticket_path(self.ws, self.ticket(check, 1)["ref"]))
+        before = self.snapshot_of_files()
+        doc = {"tickets": {"1": {"facts": [{"text": "a", "source": "field:state"}]}}}
+        self.said(self.run_cli(None, "analysis", check["id"], self.analysis_file(doc)), "collect")
+        self.assertEqual(self.snapshot_of_files(), before)
+
+    def test_bundles_of_another_shape(self):
+        good = {"id": "1", "workitem": {"fields": {}}}
+        for name, doc in (("a null ticket", {"source": "boards", "tickets": [None]}),
+                          ("comments as a text", {"source": "boards", "tickets": [{**good, "comments": "x"}]}),
+                          ("a null comment", {"source": "boards", "tickets": [{**good, "comments": {"items": [None], "complete": True}}]}),
+                          ("items as a map", {"source": "boards", "tickets": [{**good, "comments": {"items": {"a": 1}, "complete": True}}]}),
+                          ("a work item as a list", {"source": "boards", "tickets": [{"id": "1", "workitem": [1]}]}),
+                          ("fields as a list", {"source": "boards", "tickets": [{"id": "1", "workitem": {"fields": [1]}}]}),
+                          ("a state as a number", {"source": "boards", "tickets": [{"id": "1", "workitem": {"fields": {"System.State": 3}}}]}),
+                          ("roots as a number", {"source": "boards", "roots": 1, "tickets": [good]}),
+                          ("source as a list", {"source": ["boards"], "tickets": []})):
+            with self.subTest(name):
+                path = self.write("bundle.json", json.dumps(doc))
+                self.said(self.run_cli(None, "ingest", path))
+                self.assertEqual(self.snapshot_of_files(), {})
+
+    def test_sources_online_with_a_sign_in_page(self):
+        code = self.run_cli(lambda r: Response(203, {}, b"<html>sign in</html>"), "sources", "--online")
+        self.assertEqual(code, 3)
+        self.assertIn("web page", self.lines[-1])
+
+    def test_an_analysis_with_other_types(self):
+        _fake, check = self.first()
+        base = ChangeKeys.prompt(None, "x")
+        for name, value in (("existing_cases", 3), ("proposed_cases", "a case"), ("changes", [{"key": ["a"]}])):
+            with self.subTest(name):
+                doc = {**base, "verification_prompt": {**base["verification_prompt"], "changes": [], name: value}}
+                self.said(self.run_cli(None, "analysis", check["id"], self.analysis_file(doc)), name)
+
+    def test_the_same_text_from_a_structured_source_is_kept_with_both(self):
+        fake, check = self.first()
+        for now, source in ((T1, {"field": "state"}), (T2, "field:state"), (T3, {"field": "state"})):
+            doc = {"tickets": {"1": {"facts": [{"text": "a", "source": source}]}}}
+            self.assertEqual(self.run_cli(None, "analysis", check["id"], self.analysis_file(doc)), 0, now)
+        stored = self.memory_doc(check, 1)["analysis"]["facts"]
+        self.assertEqual([f["source"] for f in stored], [[{"field": "state"}, "field:state"]])
+        self.assertIsNotNone(fake)
 
 
 class Skill(unittest.TestCase):

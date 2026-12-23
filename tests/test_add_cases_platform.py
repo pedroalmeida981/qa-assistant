@@ -36,7 +36,7 @@ def case(cid="TC-SHOP-005", title="Remove item from cart", **extra):
     return {"id": cid, "title": title, **extra}
 
 
-class Platform(unittest.TestCase):
+class TwoWorkbooks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = self.tmp.name
@@ -72,6 +72,8 @@ class Platform(unittest.TestCase):
         self.assertTrue(m, out)
         return m.group(2)
 
+
+class Platform(TwoWorkbooks):
     def test_ios_goes_to_its_own_workbook_without_qa_workbook(self):
         f = self.write("c.json", [case(platform="iOS")])
         code, out = self.run_cli(f, "--platform", "ios", "--dry-run")
@@ -163,6 +165,50 @@ class Platform(unittest.TestCase):
         code, out = self.run_cli(self.write("c.json", [case()]), "--platform", "both", "--dry-run")
         self.assertEqual(code, 4, out)
         self.assertIn("more than one workbook", out)
+
+
+class Together(TwoWorkbooks):
+    """--platform both: every workbook is checked before any is written, and what is left can be finished."""
+
+    def break_status(self, file, value="Unknown"):
+        path = os.path.join(self.ws, file)
+        wb = openpyxl.load_workbook(path)
+        old, wb["Shop"]["C2"].value = wb["Shop"]["C2"].value, value
+        wb.save(path)
+        return old
+
+    def test_a_cross_check_problem_in_one_workbook_stops_the_add_to_all(self):
+        f = self.write("c.json", [case(platform="Android e iOS")])
+        old = self.break_status(CFG["file"])
+        code, out = self.run_cli(f, "--platform", "both", "--dry-run")
+        self.assertEqual(code, 2, out)
+        self.assertIn("NO workbook was changed", out)
+        self.break_status(CFG["file"], old)
+        token = self.token(self.run_cli(f, "--platform", "both", "--dry-run")[1])
+        self.break_status(CFG["file"])
+        self.assertIn(self.run_cli(f, "--platform", "both", "--expect", token)[0], (2, 4))
+        for file in (CFG["file"], IOS_FILE):
+            self.assertNotIn("TC-SHOP-005", self.shop_ids(file))
+
+    def test_an_add_that_reached_one_workbook_is_finished_by_the_same_command(self):
+        f = self.write("c.json", [case(platform="Android e iOS")])
+        self.run_cli(f, "--platform", "ios", "--expect", self.token(self.run_cli(f, "--platform", "ios", "--dry-run")[1]))
+        code, out = self.run_cli(f, "--platform", "both", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ios: ios-plan.xlsx · already added", out)
+        code, out = self.run_cli(f, "--platform", "both", "--expect", self.token(out))
+        self.assertEqual(code, 0, out)
+        for file in (CFG["file"], IOS_FILE):
+            self.assertEqual(self.shop_ids(file).count("TC-SHOP-005"), 1)
+        self.assertEqual(self.run_cli(f, "--platform", "both")[0], 0)       # all done: a repeat needs no token
+
+    def test_a_case_of_one_platform_with_its_own_workbook_does_not_enter_the_default_one(self):
+        f = self.write("c.json", [case(platform="iOS")])
+        code, out = self.run_cli(f, "--platform", "both", "--dry-run")
+        self.assertEqual(code, 4, out)
+        self.assertIn("which has a workbook of its own", out)
+        self.assertEqual(cli.platform_problems([case(platform="Android"), case(platform="both"), case(), "x"], "default",
+                                               {"ios"}), [])
 
 
 if __name__ == "__main__":

@@ -40,17 +40,29 @@ import contextlib
 import copy
 import fnmatch
 import hashlib
+import itertools
 import json
+import math
 import os
 import re
+import shutil
+import sys
 import tempfile
+import zipfile
 from collections import Counter
 from datetime import datetime
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, MergedCell
 from openpyxl.formula.translate import Translator
+from openpyxl.utils import get_column_letter, quote_sheetname, range_boundaries
+from openpyxl.utils.exceptions import InvalidFileException
 
+from .package import Changed, digest, locked, put_in_place, refusal, write_warnings
 from .recalc import recalc_safe
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
+from common import ProjectError, read_project, yaml_problem
 
 CONTROL_SHEET_DEFAULT = "_qa_batches"
 WORKBOOK_ENV = "QA_WORKBOOK"   # replaces excel.file for one command (one workbook per platform)
@@ -241,19 +253,6 @@ def workbook_files(proj: dict) -> list[str]:
     return [f for i, f in enumerate(out) if f and f not in out[:i]]
 
 
-def workbook_conflict(excel: dict, batch_id: str, workspace: str, environ=None) -> str | None:
-    """Why $QA_WORKBOOK cannot be used for this batch, or None: when project.yaml declares several workbooks and the
-    batch belongs to another one, the override would write the results in the wrong workbook."""
-    file, source = workbook_for(excel, batch_id, environ)
-    if not source.startswith("$") or not workbook_patterns(excel):
-        return None
-    own, own_source = configured_workbook(excel, batch_id)
-    same = os.path.normcase(os.path.abspath(os.path.join(workspace, file))) == \
-        os.path.normcase(os.path.abspath(os.path.join(workspace, own)))
-    return None if same else (f"${WORKBOOK_ENV}={file} but {batch_id} belongs to {own} ({own_source}): unset "
-                              f"{WORKBOOK_ENV} (the workbook is chosen from project.yaml) or rename the batch")
-
-
 _CONTROL_HEADERS = ["hash", "applied_at", "label", "items", "new_defects", "batch_id", "result_keys"]
 # control sheets written before the translation (plan 8.11) keep their headers: they are workbook data
 _LEGACY_CONTROL_HEADERS = {"aplicado_em": "applied_at", "etiqueta": "label", "itens": "items",
@@ -276,10 +275,21 @@ class InvalidBatch(ValueError):
         super().__init__("invalid batch:\n - " + "\n - ".join(problems))
 
 
+def read_json(path: str):
+    """The content of a JSON file given to a command. A file that is not UTF-8 or not valid JSON raises InvalidBatch
+    (nothing was written) with the place of the problem, never a traceback."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:  # -sig: accepts files saved with a BOM
+            return json.load(f)
+    except UnicodeDecodeError as e:
+        raise InvalidBatch([f"{path} is not UTF-8 text (byte {e.start}): save it as UTF-8"]) from None
+    except json.JSONDecodeError as e:
+        raise InvalidBatch([f"{path} is not valid JSON (line {e.lineno}, column {e.colno}: {e.msg})"]) from None
+
+
 def read_batch(path: str) -> dict:
     """The whole batch file: {"results": [...], "translated_from": <hash>?, ...}."""
-    with open(path, encoding="utf-8-sig") as f:  # -sig: accepts files saved with a BOM
-        data = json.load(f)
+    data = read_json(path)
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         hint = (" (a batch from before the translation: convert the workspace with scripts/migrate_workspace.py)"
                 if isinstance(data, dict) and "resultados" in data else "")
@@ -327,6 +337,70 @@ def result_entry(item: dict) -> str:
     return f"{result_key(item)}:{execution_key(item) or '-'}:{str(item.get('tc', '')).strip()}"
 
 
+MAX_CELL_TEXT = 32767       # Excel's limit, in UTF-16 units; openpyxl cuts a longer text without a word
+
+
+def put_value(cell, value) -> None:
+    """Writes a value that comes from a result, a note, a defect or a case. Text is always written as text: `= 3 items`
+    or `#N/A` is what somebody observed, never a formula or an error of the workbook. Other types keep theirs."""
+    cell.value = value
+    if isinstance(value, str) and cell.data_type != "s":
+        cell.data_type = "s"
+
+
+def value_problem(value) -> str | None:
+    """Why a value cannot be written to a cell as it is, or None. Checked before anything is written."""
+    if isinstance(value, (list, tuple, dict, set)):
+        return f"is a {type(value).__name__}, and a cell takes text, a number, a date or true/false: write it as text"
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"is {value}, which a workbook cannot hold: write it as text"
+    if isinstance(value, str):
+        bad = ILLEGAL_CHARACTERS_RE.search(value)
+        if bad:
+            return (f"has a control character (U+{ord(bad.group()):04X} at position {bad.start() + 1}, e.g. the colours of a "
+                    "terminal log) that a workbook cannot hold: record it again without it")
+        length = len(value.encode("utf-16-le", "surrogatepass")) // 2
+        if length > MAX_CELL_TEXT:
+            return (f"has {length} characters and a cell holds {MAX_CELL_TEXT}: shorten it, and keep the full text in the "
+                    "evidence")
+    return None
+
+
+def _formula_of(cell) -> str:
+    """The text of a formula, also of an array formula. "" for a value."""
+    if cell.data_type != "f":
+        return ""
+    return str(getattr(cell.value, "text", None) or cell.value)
+
+
+def _next_in_column(above, cell) -> bool:
+    """`cell` goes on with the cell over it, as Excel fills a column down: the same formula moved, the same value, or
+    the next number."""
+    if _formula_of(above) or _formula_of(cell):
+        return bool(_formula_of(above) and _formula_of(cell)) and \
+            Translator(_formula_of(above), origin=above.coordinate).translate_formula(cell.coordinate) == _formula_of(cell)
+    a, b = above.value, cell.value
+    if a is None or b is None or isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return a == b or (isinstance(a, int | float) and isinstance(b, int | float) and b == a + 1)
+
+
+def cell_problem(ws, row: int, col: int, value) -> str | None:
+    """Why `value` cannot be written to that cell (named in the text), or None."""
+    where = f"'{ws.title}'!{get_column_letter(col)}{row}"
+    if isinstance(ws._cells.get((row, col)), MergedCell):
+        return f"{where} is inside a merged range: unmerge it in the workbook (each case and defect needs its own cells)"
+    problem = value_problem(value)
+    return f"{where}: the text to write {problem}" if problem else None
+
+
+def rows_with_value(ws, col: int, first: int) -> list[tuple[int, object]]:
+    """(row, value) of the cells of a column that hold something, from row `first`, in order. Reads only the cells that
+    exist: a formatted cell far below the data does not create every row in between."""
+    return sorted(((r, c.value) for (r, k), c in ws._cells.items()
+                   if k == col and r >= first and c.value not in (None, "")), key=lambda x: x[0])
+
+
 def _req(d: dict, key: str, where: str):
     if key not in d or d[key] in (None, "", [], {}):
         raise ConfigError(f"configuration: '{where}{key}' is missing")
@@ -339,9 +413,14 @@ class ExcelAdapter:
     # ------------------------------------------------------------------
 
     def __init__(self, config: dict, base_dir: str | None = None):
-        self.cfg = self._validate(config)
+        try:
+            self.cfg = self._validate(config)
+        except (AttributeError, TypeError) as e:        # a list where a map is expected, a number where text is
+            raise ConfigError(f"configuration: a value of the excel: section has the wrong type ({e}); compare it with "
+                              "docs/project.yaml") from None
         self.base_dir = base_dir or os.getcwd()
         self.wb: openpyxl.Workbook | None = None
+        self._seen: tuple[str, str] | None = None       # (real path, digest) of the workbook load() read
         # instant used in the dates written (label, report date, view summary, applied_at);
         # None = the clock. Fixed, the same sequence of batches always gives the same cells
         # (technique-excel.md section 1, "Date of the application")
@@ -393,8 +472,13 @@ class ExcelAdapter:
     def from_yaml(cls, path: str, section: str | None = None, file: str | None = None) -> ExcelAdapter:
         import yaml
 
-        with open(path, encoding="utf-8-sig") as f:
-            data = yaml.safe_load(f) or {}
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                data = yaml.safe_load(f) or {}
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"{path} is not UTF-8 text (byte {e.start})") from None
+        except yaml.YAMLError as e:
+            raise ConfigError(f"{path} is not valid YAML: {yaml_problem(e)}") from None
         if section:
             if section not in data:
                 raise ConfigError(f"{path}: section '{section}' is missing")
@@ -410,18 +494,15 @@ class ExcelAdapter:
         workbook_for (QA_WORKBOOK, then the `excel.workbooks` entry whose
         patterns match `batch`, then excel.file)."""
         path = os.path.join(workspace, "project.yaml")
-        if not os.path.exists(path):
-            old = os.path.join(workspace, "projeto.yaml")
-            hint = (" (a workspace from before the translation: convert it with scripts/migrate_workspace.py)"
-                    if os.path.exists(old) else "")
-            raise ConfigError(f"{path} does not exist{hint}")
-        import yaml
-
-        with open(path, encoding="utf-8-sig") as f:
-            data = yaml.safe_load(f) or {}
+        try:
+            data = read_project(workspace)
+        except (FileNotFoundError, ProjectError) as e:
+            raise ConfigError(str(e)) from None
         if "excel" not in data:
             raise ConfigError(f"{path}: section 'excel' is missing")
         excel = data["excel"] or {}
+        if not isinstance(excel, dict):
+            raise ConfigError(f"{path}: section 'excel' is not a map of keys")
         file = file or workbook_for(excel, batch)[0]
         if os.path.isabs(str(file or "")):      # $QA_WORKBOOK may be absolute: compared as project.yaml writes it
             inside = os.path.relpath(os.path.realpath(file), os.path.realpath(workspace))
@@ -523,10 +604,35 @@ class ExcelAdapter:
 
     def load(self, path: str | None = None) -> openpyxl.Workbook:
         """Loads keeping formulas (data_only=False) -- what is wanted for
-        EDITING. Calculated values are read in a separate copy."""
-        self.wb = openpyxl.load_workbook(path or self.path, data_only=False)
+        EDITING. Calculated values are read in a separate copy. ConfigError when
+        the file is not a workbook that can be read, or does not match the
+        configuration."""
+        source = path or self.path
+        try:
+            seen = digest(source)           # before reading: a change made meanwhile is seen by save()
+            self.wb = openpyxl.load_workbook(source, data_only=False)
+        except FileNotFoundError:
+            raise
+        except (OSError, KeyError, ValueError, TypeError, EOFError, SyntaxError, zipfile.BadZipFile,
+                InvalidFileException) as e:     # SyntaxError: XML that does not parse
+            raise ConfigError(f"the workbook {source} could not be read ({type(e).__name__}: {e})") from None
+        self._seen = (os.path.realpath(source), seen)
         self._check_layout()
         return self.wb
+
+    def write_problem(self) -> str | None:
+        """Why this workbook cannot be written now (a macro workbook, or open in Excel), or None. Every command that
+        writes asks before it changes anything (technique-excel.md section 1.2)."""
+        return refusal(self.path) or locked(self.path)
+
+    def check_writable(self) -> None:
+        problem = self.write_problem()
+        if problem:
+            raise ConfigError(f"{problem}. Nothing was written.")
+
+    def write_warnings(self) -> list[str]:
+        """What the user must know before approving a write (technique-excel.md section 2.1)."""
+        return write_warnings(self.path)
 
     def _need_wb(self):
         if self.wb is None:
@@ -536,6 +642,13 @@ class ExcelAdapter:
     @staticmethod
     def _headers(ws, row: int) -> dict:
         return {c.value: c.column for c in ws[row] if c.value not in (None, "")}
+
+    @staticmethod
+    def _repeated(ws, row: int, used) -> list[str]:
+        """The headers of `used` that the header row has more than once: which of the columns is meant is not known."""
+        count = Counter(c.value for c in ws[row] if c.value not in (None, ""))
+        return [f"'{ws.title}': the header '{h}' appears {count[h]} times in row {row} and the configuration uses it: "
+                "rename the other column in the workbook" for h in dict.fromkeys(used) if h and count[h] > 1]
 
     def _check_layout(self) -> None:
         """Fails early if the configuration does not match the real workbook."""
@@ -549,6 +662,8 @@ class ExcelAdapter:
                 continue
             h = self._headers(wb[sheet], cases["header_row"])
             field_cols -= set(h)
+            problems += self._repeated(wb[sheet], cases["header_row"],
+                                       [*cases["columns"].values(), *cases["fields"].values()])
             # actual_result / notes are optional sheet by sheet
             for role in ("id", "status"):
                 col = cases["columns"][role]
@@ -562,18 +677,23 @@ class ExcelAdapter:
         else:
             h = self._headers(wb[d["sheet"]], d["header_row"])
             cols = [(k, c) for k, c in d["columns"].items()] + [(k, c) for k, c in d["batch_fields"].items()]
+            problems += self._repeated(wb[d["sheet"]], d["header_row"], [c for _k, c in cols])
             for role, col in cols:
                 if col and col not in h:
                     problems.append(f"'{d['sheet']}': column '{col}' ({role}) missing")
         v = self.cfg.get("active_view")
         if v and v["sheet"] not in wb.sheetnames:
             problems.append(f"active defects view sheet missing: '{v['sheet']}'")
+        elif v:
+            problems += self._repeated(wb[v["sheet"]], v["header_row"], v["columns"])
         r = self.cfg.get("summary")
         if r:
             if r["sheet"] not in wb.sheetnames:
                 problems.append(f"summary sheet missing: '{r['sheet']}'")
             else:
                 h = self._headers(wb[r["sheet"]], r["header_row"])
+                problems += self._repeated(wb[r["sheet"]], r["header_row"], [
+                    r.get("area_column"), r.get("total_column"), r.get("percent_column"), *r["status_columns"].values()])
                 for role in ("area_column", "total_column", "percent_column"):
                     if r.get(role) and r[role] not in h:
                         problems.append(f"'{r['sheet']}': column '{r[role]}' ({role}) missing")
@@ -584,23 +704,29 @@ class ExcelAdapter:
 
     def save(self, path: str | None = None) -> str:
         """Saves to a temporary file next to the target, checks that it opens, then puts it in place: a stop in the
-        middle never leaves a broken workbook (audit 06.11.2026)."""
+        middle never leaves a broken workbook (audit 06.11.2026). A link is followed (the real file is written). The
+        workbook that was read is replaced only if it is still the one that was read: ConfigError when it was changed or
+        opened meanwhile, and for a macro workbook."""
         out = path or self.path
-        folder = os.path.dirname(os.path.abspath(out))
+        if refusal(out):
+            raise ConfigError(f"{refusal(out)}. Nothing was written.")
+        real = os.path.realpath(out)
+        seen = self._seen[1] if self._seen and self._seen[0] == real else None
+        folder = os.path.dirname(real)
         fd, tmp = tempfile.mkstemp(prefix=".~qa-", suffix=os.path.splitext(out)[1] or ".xlsx", dir=folder)
         os.close(fd)
         try:
             self._need_wb().save(tmp)
             openpyxl.load_workbook(tmp, read_only=True).close()
-            for n in range(20):         # Windows: a reader holding the file for a moment
-                try:
-                    os.replace(tmp, out)
-                    break
-                except PermissionError:
-                    if n == 19:
-                        raise
-                    import time
-                    time.sleep(0.05)
+            if not os.path.exists(real) and os.path.exists(self.path):      # a .REVIEWED copy: as readable as the original
+                shutil.copymode(self.path, tmp)
+            written = digest(tmp)
+            try:
+                put_in_place(tmp, out, seen)
+            except Changed as e:
+                raise ConfigError(f"{e}. Nothing was written.") from None
+            if seen is not None:
+                self._seen = (real, written)
         finally:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
@@ -622,7 +748,22 @@ class ExcelAdapter:
 
     def recalc(self, path: str | None = None) -> dict:
         r = self.cfg["recalc"]
-        return recalc_safe(path or self.path, mechanism=r["mechanism"], timeout=r["timeout"])
+        target = path or self.path
+        real = os.path.realpath(target)
+        out = recalc_safe(target, mechanism=r["mechanism"], timeout=r["timeout"])
+        if out["ok"] and self._seen and self._seen[0] == real:
+            self._seen = (real, digest(real))       # our own change, not another program's
+        return out
+
+    def needs_recalc(self) -> bool:
+        """Whether the saved workbook has formulas and none has a calculated value: it was saved and the recalculation
+        did not finish (openpyxl writes formulas without their value)."""
+        formulas = [(ws.title, c.coordinate) for ws in self._need_wb().worksheets for c in ws._cells.values()
+                    if c.data_type == "f"]
+        if not formulas:
+            return False
+        values = openpyxl.load_workbook(self.path, data_only=True)
+        return all(values[sheet][where].value is None for sheet, where in formulas)
 
     # ------------------------------------------------------------------
     # Reading
@@ -640,17 +781,15 @@ class ExcelAdapter:
 
     def _case_rows(self, ws, h):
         cases = self.cfg["cases"]
-        idc = h[cases["columns"]["id"]]
-        for r in range(cases["header_row"] + 1, ws.max_row + 1):
-            v = ws.cell(r, idc).value
-            if v not in (None, ""):
-                yield r, v
+        yield from rows_with_value(ws, h[cases["columns"]["id"]], cases["header_row"] + 1)
 
     def sheet_for_case(self, case_id: str) -> str:
-        for pref, sheet in self.cfg["cases"]["sheets"].items():
-            if str(case_id).startswith(pref):
-                return sheet
-        raise KeyError(f"case ID without a configured prefix: {case_id}")
+        """The sheet of the longest prefix that matches: with `TC-` and `TC-API-`, TC-API-001 is of the second."""
+        sheets = self.cfg["cases"]["sheets"]
+        found = [p for p in sheets if str(case_id).startswith(str(p))]
+        if not found:
+            raise KeyError(f"case ID without a configured prefix: {case_id}")
+        return sheets[max(found, key=lambda p: len(str(p)))]
 
     def progress_summary(self) -> dict:
         """{sheet: {status: n}} -- direct count, not depending on formulas."""
@@ -670,27 +809,11 @@ class ExcelAdapter:
                           for r, _ in self._case_rows(ws, h)]
         return out
 
-    def cases_with_status(self, status: str) -> dict:
-        """{sheet: [row as dict, with '_row']} of the cases in a given status."""
-        st = self.cfg["cases"]["columns"]["status"]
-        out = {}
-        for sheet, ws, h in self._case_sheets():
-            rows = []
-            for r, _ in self._case_rows(ws, h):
-                if ws.cell(r, h[st]).value == status:
-                    row = {name: ws.cell(r, c).value for name, c in h.items()}
-                    row["_row"] = r
-                    rows.append(row)
-            out[sheet] = rows
-        return out
-
     def _defect_rows(self):
         d = self.cfg["defects"]
         ws = self._need_wb()[d["sheet"]]
         h = self._headers(ws, d["header_row"])
-        idc = h[d["columns"]["id"]]
-        rows = [(r, ws.cell(r, idc).value) for r in range(d["header_row"] + 1, ws.max_row + 1)]
-        return ws, h, [(r, v) for r, v in rows if v not in (None, "")]
+        return ws, h, rows_with_value(ws, h[d["columns"]["id"]], d["header_row"] + 1)
 
     def _defect_number(self, defect_id) -> int | None:
         m = self.cfg["defects"]["_id_re"].match(str(defect_id).strip())
@@ -728,6 +851,16 @@ class ExcelAdapter:
         ws.append(_CONTROL_HEADERS)
         return ws
 
+    def _record_write(self, **record) -> None:
+        """One row in the control sheet: a batch, a cases file, notes or columns written now. The keys of a batch of
+        hundreds of results do not fit in a cell: the row is then rebuilt from its run log, as the old rows are."""
+        if value_problem(record.get("result_keys")):
+            record["result_keys"] = None
+        ctl = self._control_ws(create=True)
+        row = ctl.max_row + 1
+        for col, name in enumerate(self._control_names(ctl), 1):
+            put_value(ctl.cell(row, col), record.get(name))
+
     def applied_batches(self) -> list[dict]:
         ws = self._control_ws(create=False)
         if ws is None:
@@ -750,7 +883,7 @@ class ExcelAdapter:
             try:
                 with open(path, encoding="utf-8-sig") as f:
                     data = json.load(f)
-            except (OSError, ValueError):
+            except (OSError, ValueError):       # row_origin says which file could not be read (_unreadable)
                 continue
             if not isinstance(data, dict):
                 continue
@@ -775,6 +908,20 @@ class ExcelAdapter:
         except (OSError, ValueError, AttributeError):
             return None, False
         return [result_entry(r) for r in results], bool(same)
+
+    def _unreadable(self, batch_id: str) -> list[str]:
+        """The files of that name that are there and cannot be read: not the same as "there is no such file"."""
+        out = []
+        for folder in ("runs", "cases", "analysis", ""):
+            path = os.path.join(self.base_dir, folder, f"{batch_id}.json")
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    json.load(f)
+            except (OSError, ValueError) as e:
+                out.append(f"{os.path.relpath(path, self.base_dir)} could not be read ({type(e).__name__})")
+        return out
 
     def row_origin(self, row: dict) -> dict:
         """Where the results of a control row can be known from, and whether that origin is PROVEN (plan Q1, review of
@@ -804,7 +951,9 @@ class ExcelAdapter:
                     "detail": f"runs/{batch_id}.json is not what was applied (its hash is not the one recorded in the row)"}
         if self._no_results_row(row):
             return {"entries": [], "state": "no-results", "detail": None}
-        return {"entries": None, "state": "missing", "detail": f"no runs/{batch_id}.json to rebuild them"}
+        unreadable = self._unreadable(batch_id) if row.get("batch_id") else []
+        return {"entries": None, "state": "missing",
+                "detail": "; ".join(unreadable) or f"no runs/{batch_id}.json to rebuild them"}
 
     def applied_results_index(self) -> dict:
         """What this workbook already applied (plan Q1): {"results": {result key: batch}, "executions": {execution key:
@@ -916,6 +1065,9 @@ class ExcelAdapter:
                 problems.append(f"{where}: status {item['status']!r} outside {statuses}"
                                 + (" -- resolve the Question before applying (methodology 8.5)"
                                    if str(item["status"]).lower().startswith("question") else ""))
+            problem = value_problem(item.get("actual_result"))
+            if problem:
+                problems.append(f"{where}: 'actual_result' {problem}")
             bug = item.get("bug")
             if bug not in (None, "") and str(bug).strip() not in defects:
                 problems.append(f"{where}: bug {bug!r} does not exist in '{d['sheet']}'")
@@ -937,6 +1089,7 @@ class ExcelAdapter:
                 if lost:        # a key with no column was dropped without a word (audit 06.11.2026)
                     problems.append(f"{where}: new_defect key(s) {lost} have no column in excel.defects.batch_fields "
                                     f"(known: {sorted(known)}): map them or rename them, nothing would keep them")
+                problems += [f"{where}: new_defect.{k} {value_problem(v)}" for k, v in new.items() if value_problem(v)]
         dup = sorted(tc for tc, n in seen.items() if tc and n > 1)
         if dup:
             problems.append(f"case repeated in the batch: {dup}")
@@ -996,6 +1149,9 @@ class ExcelAdapter:
         if problems:
             raise InvalidBatch(problems)
 
+        # every cell is worked out and checked first, then all are written: a refusal leaves the workbook as it was
+        writes: list[tuple] = []         # (sheet, row, column, value)
+
         # case -> (ws, headers, row)
         rowmap = {}
         for _sheet, ws, h in self._case_sheets():
@@ -1003,7 +1159,7 @@ class ExcelAdapter:
                 rowmap.setdefault(str(v).strip(), (ws, h, r))
 
         ws_def, h_def, def_rows = self._defect_rows()
-        last_def_row = max([r for r, _ in def_rows] + [d["header_row"]])
+        old_last_row = last_def_row = max([r for r, _ in def_rows] + [d["header_row"]])
         next_num = self.next_defect_number()
         dcol = d["columns"]
         new_ids = []
@@ -1013,13 +1169,13 @@ class ExcelAdapter:
             tc = str(item["tc"]).strip()
             ws, h, r = rowmap[tc]
             old_status = ws.cell(r, h[ccol["status"]]).value
-            ws.cell(r, h[ccol["status"]]).value = item["status"]
+            writes.append((ws, r, h[ccol["status"]], item["status"]))
             has_res = ccol.get("actual_result") in h
             old_result = ws.cell(r, h[ccol["actual_result"]]).value if has_res else None
             if old_result not in (None, "") and str(old_result) != str(item.get("actual_result")):
                 replaced.append(tc)
             if has_res:
-                ws.cell(r, h[ccol["actual_result"]]).value = item.get("actual_result")
+                writes.append((ws, r, h[ccol["actual_result"]], item.get("actual_result")))
 
             new_defect = item.get("new_defect")
             def_id = None
@@ -1040,8 +1196,9 @@ class ExcelAdapter:
                     parts.append(notes["existing_defect"].format(id=str(item["bug"]).strip()))
                 if parts:
                     note = f"{label} " + " ".join(parts)
-                    c = ws.cell(r, h[ccol["notes"]])
-                    c.value = (str(c.value).rstrip() + "\n\n" + note).strip() if c.value else note
+                    old = ws.cell(r, h[ccol["notes"]]).value
+                    writes.append((ws, r, h[ccol["notes"]],
+                                   (str(old).rstrip() + "\n\n" + note).strip() if old else note))
 
             if new_defect:
                 last_def_row += 1
@@ -1050,27 +1207,68 @@ class ExcelAdapter:
                     vals["build"] = run["build"]        # the build of the run, before a project-wide default
                 vals.update(new_defect)
 
-                def put(col, value, row=last_def_row):
-                    if col:
-                        ws_def.cell(row, h_def[col]).value = value
+                row = {dcol["id"]: def_id, dcol.get("case"): vals.get("related_tc", tc)}
+                row.update({col: vals.get(key) for key, col in d["batch_fields"].items()})
+                row.update({dcol.get("severity"): vals.get("severity"),
+                            dcol.get("priority"): vals.get("priority", vals.get("severity")),
+                            dcol["status"]: d["initial_status"], dcol.get("reported_by"): reported_by,
+                            dcol.get("report_date"): self._now().date().isoformat()})
+                row.pop(None, None)         # a role without a column in this project
+                row.pop("", None)
+                cells = {h_def[col]: value for col, value in row.items()}
+                problems += self._row_in_use(ws_def, last_def_row, old_last_row, {h_def[dcol["status"]]: d["initial_status"]})
+                writes += [(ws_def, last_def_row, col, value) for col, value in cells.items()]
 
-                put(dcol["id"], def_id)
-                put(dcol.get("case"), vals.get("related_tc", tc))
-                for key, col in d["batch_fields"].items():
-                    put(col, vals.get(key))
-                put(dcol.get("severity"), vals.get("severity"))
-                put(dcol.get("priority"), vals.get("priority", vals.get("severity")))
-                put(dcol["status"], d["initial_status"])
-                put(dcol.get("reported_by"), reported_by)
-                put(dcol.get("report_date"), self._now().date().isoformat())
+        problems += [p for w in writes if (p := cell_problem(*w))]
+        if problems:
+            raise InvalidBatch(problems)
+        for ws, r, col, value in writes:
+            put_value(ws.cell(r, col), value)
+        self._extend_tables(ws_def, old_last_row, last_def_row)
 
-        ctl = self._control_ws(create=True)
-        record = {"hash": h_batch, "applied_at": self._now().isoformat(timespec="seconds"),
-                  "label": label, "items": len(batch), "new_defects": ", ".join(new_ids),
-                  "batch_id": batch_id,
-                  "result_keys": json.dumps([result_entry(r) for r in batch if isinstance(r, dict)])}
-        ctl.append([record.get(name) for name in self._control_names(ctl)])
+        self._record_write(hash=h_batch, applied_at=self._now().isoformat(timespec="seconds"), label=label,
+                           items=len(batch), new_defects=", ".join(new_ids), batch_id=batch_id,
+                           result_keys=json.dumps([result_entry(r) for r in batch if isinstance(r, dict)]))
         return {"applied": True, "hash": h_batch, "new_defects": new_ids, "replaced_results": replaced}
+
+    @staticmethod
+    def _row_in_use(ws, row: int, last: int, same: dict) -> list[str]:
+        """Why a new row cannot be written on `row` (empty = it can): the row under the last case or defect holds
+        something (a legend, a total, notes). A formatted cell without a value is empty; so are blanks, an unticked box, a
+        cell that already holds the value to write (`same`: {column: value}, e.g. the initial status), and a column
+        prepared for the rows to come: a formula filled down from row `last`, or cells that go on in the same way below."""
+        def goes_on(first: int, col: int, rows: int) -> bool:
+            cells = [ws._cells.get((first + i, col)) for i in range(rows)]
+            return all(a is not None and b is not None and _next_in_column(a, b) for a, b in itertools.pairwise(cells))
+
+        used = []
+        for col in range(1, ws.max_column + 1):
+            cell = ws._cells.get((row, col))
+            if cell is None or cell.value is None or cell.value is False or not str(cell.value).strip() or \
+                    same.get(col) == cell.value:
+                continue
+            above = ws._cells.get((last, col))
+            if above is not None and _formula_of(above) and _next_in_column(above, cell):
+                continue
+            if goes_on(row, col, 2) or (last > 2 and goes_on(last - 1, col, 3)):     # the second: the last prepared row
+                continue
+            text = str(cell.value).replace("\n", " ")
+            used.append(f"{cell.coordinate}: {text[:40] + '...' if len(text) > 40 else text!r}")
+        if not used:
+            return []
+        return [(f"'{ws.title}' row {row} is not empty ({'; '.join(used[:3])}{'; ...' if len(used) > 3 else ''}) and the new "
+                 f"row goes there: in the workbook, move what is under row {last} further down or to another sheet, then "
+                 "run the dry run again")]
+
+    @staticmethod
+    def _extend_tables(ws, last: int, new_last: int) -> None:
+        """An Excel table that ended at the last row grows with the rows added under it, as Excel does by itself."""
+        for table in ws.tables.values():
+            c1, r1, c2, r2 = range_boundaries(table.ref)
+            if r2 == last and new_last > last and not table.totalsRowCount:
+                table.ref = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{new_last}"
+                if table.autoFilter is not None and table.autoFilter.ref:
+                    table.autoFilter.ref = table.ref
 
     # ------------------------------------------------------------------
     # Adding approved cases (technique-excel.md section 4.1)
@@ -1146,9 +1344,21 @@ class ExcelAdapter:
             steps = case.get("steps")
             if steps is not None and not (isinstance(steps, list) and all(isinstance(x, dict) for x in steps)):
                 problems.append(f"{where}: 'steps' must be a list of {{action, data, expected}}")
+            else:
+                texts = {f: self.case_cell_text(f, case.get(f)) for f in CASE_MODEL_FIELDS}
+                problems += [f"{where}: '{f}' {value_problem(v)}" for f, v in texts.items() if value_problem(v)]
         dup = sorted(c for c, n in seen.items() if n > 1)
         if dup:
             problems.append(f"case id repeated in the file: {dup}")
+        if not problems:            # the rows are known only for valid cases
+            sheets = {sheet: (ws, h) for sheet, ws, h in self._case_sheets()}
+            first: dict[str, int] = {}
+            for p in self.plan_cases(cases):
+                ws, h = sheets[p["sheet"]]
+                last = first.setdefault(p["sheet"], p["row"]) - 1
+                cells = {h[col]: value for col, value in p["cells"].items()}
+                problems += self._row_in_use(ws, p["row"], last, {h[ccfg["columns"]["status"]]: ccfg["new_status"]})
+                problems += [x for col, value in cells.items() if (x := cell_problem(ws, p["row"], col, value))]
         return problems
 
     def plan_cases(self, cases: list) -> list[dict]:
@@ -1188,7 +1398,7 @@ class ExcelAdapter:
                 b.font, b.fill, b.border = copy.copy(a.font), copy.copy(a.fill), copy.copy(a.border)
                 b.alignment, b.protection = copy.copy(a.alignment), copy.copy(a.protection)
                 b.number_format = a.number_format
-            if col not in written and isinstance(a.value, str) and a.value.startswith("="):
+            if col not in written and a.data_type == "f" and isinstance(a.value, str):
                 b.value = Translator(a.value, origin=a.coordinate).translate_formula(b.coordinate)
         for dv in ws.data_validations.dataValidation:
             for col in h.values():
@@ -1229,14 +1439,16 @@ class ExcelAdapter:
             if p["row"] - 1 > self.cfg["cases"]["header_row"]:
                 self._copy_row_format(ws, h, p["row"] - 1, p["row"], written)
             for col, value in p["cells"].items():
-                ws.cell(p["row"], h[col]).value = value
+                put_value(ws.cell(p["row"], h[col]), value)
+        for sheet, (ws, _h) in sheets.items():
+            rows = [p["row"] for p in plan if p["sheet"] == sheet]
+            if rows:
+                self._extend_tables(ws, min(rows) - 1, max(rows))
 
         label = label or f"[{self._now().date().isoformat()}]"
-        ctl = self._control_ws(create=True)
-        record = {"hash": h_cases, "applied_at": self._now().isoformat(timespec="seconds"),
-                  "label": label, "items": len(cases), "new_defects": "", "batch_id": batch_id,
-                  "result_keys": "[]"}            # a row of cases: it applies no results
-        ctl.append([record.get(name) for name in self._control_names(ctl)])
+        self._record_write(hash=h_cases, applied_at=self._now().isoformat(timespec="seconds"), label=label,
+                           items=len(cases), new_defects="", batch_id=batch_id,
+                           result_keys="[]")            # a row of cases: it applies no results
         return {"added": True, "hash": h_cases, "cases": plan}
 
     # ------------------------------------------------------------------
@@ -1247,6 +1459,11 @@ class ExcelAdapter:
         """Read only. {"open": [row as dict], "closed": n}: the defects whose
         status is not in closed_statuses, sorted by priority, by `sort_by`
         (defects column, optional) and by the defect's number."""
+        rows, closed = self._open_defect_rows(sort_by)
+        return {"open": [row for _r, row in rows], "closed": closed}
+
+    def _open_defect_rows(self, sort_by: str | None = None) -> tuple[list[tuple[int, dict]], int]:
+        """([(row in the defects sheet, row as dict)] of the open defects, sorted; how many are closed)."""
         d = self.cfg["defects"]
         ws_def, h_def, def_rows = self._defect_rows()
         st_col = h_def[d["columns"]["status"]]
@@ -1257,11 +1474,12 @@ class ExcelAdapter:
             if ws_def.cell(r, st_col).value in closed_set:
                 closed += 1
                 continue
-            rows.append({name: ws_def.cell(r, c).value for name, c in h_def.items()})
+            rows.append((r, {name: ws_def.cell(r, c).value for name, c in h_def.items()}))
 
         prio_col, prios = d["columns"].get("priority"), d["priorities"]
 
-        def key(row):
+        def key(item):
+            row = item[1]
             p = row.get(prio_col) if prio_col else None
             pk = prios.index(p) if p in prios else len(prios)
             n = self._defect_number(row.get(d["columns"]["id"]))
@@ -1269,41 +1487,55 @@ class ExcelAdapter:
             return (pk, sec, n if n is not None else float("inf"))
 
         rows.sort(key=key)
-        return {"open": rows, "closed": closed}
+        return rows, closed
 
     def regenerate_active_defects(self) -> dict:
         """Rebuilds the data rows of the active defects view from the defects
         sheet (without the closed statuses), sorted by priority, by the
         configured secondary criterion and by the defect's number. Keeps what
         is above the first data row and reapplies the style of the original
-        first data row."""
+        first data row (kept on an empty row when no defect is open). A column
+        that is a formula in the defects sheet becomes a reference to that cell:
+        its own formula would read the cells of the view. A merged range in the
+        data rows is undone: it would hide a value."""
         v = self.cfg.get("active_view")
         if not v:
             return {"total_open": None, "reason": "active_view not configured"}
         d = self.cfg["defects"]
-        od = self.open_defects(v.get("sort_by"))
-        rows, closed = od["open"], od["closed"]
+        found, closed = self._open_defect_rows(v.get("sort_by"))
+        rows = [row for _r, row in found]
+        ws_def, h_def, _ = self._defect_rows()
 
         ws = self._need_wb()[v["sheet"]]
         hv = self._headers(ws, v["header_row"])
         first = v["header_row"] + 1
-        styles = None
-        if ws.cell(first, 1).value not in (None, ""):
-            styles = {}
-            for col in hv.values():
-                c = ws.cell(first, col)
+        styles = {}
+        for col in hv.values():
+            c = ws.cell(first, col)
+            if c.has_style:
                 styles[col] = (copy.copy(c.font), copy.copy(c.fill), copy.copy(c.border),
                                copy.copy(c.alignment), c.number_format)
+        for merged in [m for m in ws.merged_cells.ranges if m.max_row >= first]:
+            ws.unmerge_cells(merged.coord)
         if ws.max_row >= first:
             ws.delete_rows(first, ws.max_row - first + 1)
 
-        for i, row in enumerate(rows):
-            target = first + i
+        def dress(c, col):
+            if col in styles:
+                c.font, c.fill, c.border, c.alignment, c.number_format = styles[col]
+
+        for i, (r, row) in enumerate(found):
             for head, col in hv.items():
-                c = ws.cell(target, col)
-                c.value = row.get(v["columns"].get(head, head))
-                if styles:
-                    c.font, c.fill, c.border, c.alignment, c.number_format = styles[col]
+                c, name = ws.cell(first + i, col), v["columns"].get(head, head)
+                source = ws_def.cell(r, h_def[name]) if name in h_def else None
+                if source is not None and source.data_type == "f":
+                    c.value = f"={quote_sheetname(ws_def.title)}!{source.coordinate}"
+                else:
+                    put_value(c, row.get(name))
+                dress(c, col)
+        if not found:
+            for col in styles:
+                dress(ws.cell(first, col), col)
 
         sev_col = d["columns"].get("severity")
         sev = Counter(row.get(sev_col) for row in rows) if sev_col else Counter()
@@ -1436,5 +1668,5 @@ class ExcelAdapter:
         case prefix counts as a reference."""
         if value in (None, ""):
             return []
-        prefixes = tuple(self.cfg["cases"]["sheets"].keys())
+        prefixes = tuple(str(p) for p in self.cfg["cases"]["sheets"])
         return [t for t in re.split(r"[\s,;/]+", str(value)) if t.startswith(prefixes)]

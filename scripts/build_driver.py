@@ -27,6 +27,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import os
 import re
@@ -108,7 +109,7 @@ def find_tools() -> dict:
     for name in ("aapt2", "d8", "zipalign", "apksigner"):
         if not os.path.isfile(tools[name]):
             raise ConfigError(f"{name} missing in {os.path.dirname(tools['aapt2'])}: reinstall the build-tools")
-    for name in ("javac", "keytool", "jar"):
+    for name in ("javac", "keytool"):
         tools[name] = java_tool(name)
         if not tools[name]:
             raise ConfigError(f"{name} not found (JAVA_HOME, PATH): install a JDK 17 or newer")
@@ -128,16 +129,25 @@ def versions() -> tuple[int, int]:
     return int(m.group(1)), int(b.group(1))
 
 
+def owner_only(*paths: str) -> None:
+    """0600 on each file (on Windows chmod changes nothing here: the user's profile folder is what protects them)."""
+    for p in paths:
+        with contextlib.suppress(OSError):
+            os.chmod(p, 0o600)
+
+
 def ensure_key(tools: dict, key_dir: str = KEY_DIR) -> tuple[str, str, bool]:
     """(keystore, password file, created now). The password is random and only ever lives in its file."""
     ks, pw = os.path.join(key_dir, "android-driver.jks"), os.path.join(key_dir, "android-driver.pass")
     if os.path.isfile(ks) and os.path.isfile(pw):
+        owner_only(ks, pw)              # a key made before this rule
         return ks, pw, False
     if os.path.isfile(ks) != os.path.isfile(pw):
         raise ConfigError(f"{ks} and {pw} must exist together: move the one left aside and build again (a new key "
                           "means uninstalling the driver from the device before installing the new APK)")
-    os.makedirs(key_dir, exist_ok=True)
-    with open(pw, "w", encoding="ascii", newline="\n") as f:
+    os.makedirs(key_dir, mode=0o700, exist_ok=True)
+    fd = os.open(pw, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)       # never readable by others, not even at first
+    with open(fd, "w", encoding="ascii", newline="\n") as f:
         f.write(secrets.token_urlsafe(24) + "\n")
     code, out = run([tools["keytool"], "-genkeypair", "-keystore", ks, "-storetype", "PKCS12",
                      "-storepass:file", pw, "-alias", KEY_ALIAS, "-keyalg", "RSA", "-keysize", "2048",
@@ -147,6 +157,7 @@ def ensure_key(tools: dict, key_dir: str = KEY_DIR) -> tuple[str, str, bool]:
             if os.path.isfile(p):
                 os.remove(p)
         raise StepError(f"keytool: {out.strip()[-300:]}")
+    owner_only(ks)
     return ks, pw, True
 
 

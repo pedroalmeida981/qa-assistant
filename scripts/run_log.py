@@ -101,9 +101,12 @@ Writes the session's run log (methodology 7.1; plan 11.2), instead of a helper i
 - A batch already applied is never touched: its name is in the workbook's control sheet (the Excel adapter's
   applied_batches) or it has a record in tracker/sent/ (Jira, Azure DevOps). Appending to it made the adapter refuse
   it ("already applied ... with a DIFFERENT content"); a correction goes to a new batch, whose name is suggested.
+  When the batch's own workbook is missing or cannot be read, that is not known: a recorded batch is not changed (exit
+  2) until the workbook is available. Another platform's workbook that cannot be read is only a warning.
 
 Exit codes: 0 written · 1 refused (the batch was already applied, or another process is writing the workspace: nothing
-was written, run the same command again) · 2 usage or configuration (unknown status, bad JSON, no project.yaml)
+was written, run the same command again) · 2 usage or configuration (unknown status, bad JSON, no project.yaml or one
+that cannot be read, a workbook or a plan that cannot be read)
 """
 
 from __future__ import annotations
@@ -123,17 +126,19 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 import output
 from common import (
     OutsideWorkspace,
+    ProjectError,
     WorkspaceBusy,
     atomic_write,
     defect_priority_problem,
     defect_priority_rule,
+    earlier,
     evidence_local,
     parse_when,
     read_project,
     same_build,
-    ts_key,
     workspace_lock,
     workspace_path,
+    yaml_problem,
 )
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -159,10 +164,20 @@ def batch_id(batch: str) -> str:
 
 
 def run_log_path(workspace: str, batch: str) -> str:
+    """runs/batch_<name>.json. A new name that differs from an existing run log only in case is refused: on macOS and
+    Windows both are one file, and the batch would be looked up as applied under the wrong name."""
+    file = batch_id(batch) + ".json"
     try:
-        return workspace_path(workspace, "runs", batch_id(batch) + ".json")
+        path = workspace_path(workspace, "runs", file)
     except OutsideWorkspace as e:
         raise UsageError(str(e)) from None
+    folder = os.path.join(workspace, "runs")
+    names = os.listdir(folder) if os.path.isdir(folder) else []
+    twin = None if file in names else next((n for n in sorted(names) if n.casefold() == file.casefold()), None)
+    if twin:
+        raise UsageError(f"batch {batch!r}: the workspace already has {twin.removesuffix('.json')}, which differs only in "
+                         "upper and lower case: use that name, or another one for a new batch")
+    return path
 
 
 def check_mode(value: str) -> str:
@@ -221,7 +236,7 @@ def set_mode(workspace: str, batch: str, mode: str) -> tuple[str, str | None, bo
     mode = check_mode(mode)
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     name = batch_id(batch)
     path = run_log_path(workspace, name)
@@ -286,7 +301,7 @@ def check_ended(ended_at: str | None, executed_at: str | None, now: datetime | N
         end = parse_when(ended_at, now)
     except ValueError as e:
         raise UsageError(f"--ended-at: {e}") from None
-    if ts_key(end) < ts_key(executed_at):
+    if earlier(end, executed_at):
         raise UsageError(f"--ended-at {end} is before the start {executed_at}")
     return end
 
@@ -324,7 +339,8 @@ def project_status(proj: dict, meaning: str) -> str:
 
 def applied(workspace: str, proj: dict, name: str) -> str | None:
     """Where the batch `name` was already applied, or None. Excel: the workbook's control sheet (read only);
-    Jira / Azure DevOps: a record in tracker/sent/."""
+    Jira / Azure DevOps: a record in tracker/sent/. UsageError when the batch has a run log and its own workbook (the
+    one the apply would use) is missing or cannot be read: whether it was applied is not known, so it is not changed."""
     tracker = proj.get("tracker")
     if tracker in ("jira", "azure-devops"):
         path = os.path.join(workspace, "tracker", "sent", f"{name}.json")
@@ -333,18 +349,30 @@ def applied(workspace: str, proj: dict, name: str) -> str | None:
         # every workbook the project declares, not only the batch's own: a batch applied anywhere is immutable,
         # whatever its name says now (a renamed pattern, an old override)
         from adapters.excel import ExcelAdapter
-        from adapters.excel.base import workbook_config, workbook_files
+        from adapters.excel.base import route_workbook, workbook_config, workbook_files
+        own, unknown = None, None
+        path = run_log_path(workspace, name)
+        if os.path.isfile(path):
+            run = read_log(path).get("run")
+            own = route_workbook(proj, name, run if isinstance(run, dict) else None, environ={}).file
         for file in workbook_files(proj):
             try:
                 ad = ExcelAdapter(workbook_config(proj.get("excel") or {}, file), base_dir=workspace)
                 ad.load()
             except Exception as e:      # noqa: BLE001 - unreadable: say so, the other workbooks are still read
+                if file == own:
+                    unknown = (f"the workbook {file} cannot be read ({e}), so whether {name} was already applied is not "
+                               "known: nothing was written. Make the workbook available (its path in project.yaml, a "
+                               "synced folder, a file left open) and run the same command again")
+                    continue
                 print(f"warning: the workbook {file} could not be read to check whether {name} was applied ({e})",
                       file=sys.stderr)
                 continue
             hit = next((b for b in ad.applied_batches() if b.get("batch_id") == name), None)
             if hit:
                 return f"applied to the workbook {file} on {hit.get('applied_at')}"
+        if unknown:
+            raise UsageError(unknown)
         return None
     return None
 
@@ -451,7 +479,11 @@ def review_gate(workspace: str, name: str, doc: dict, case: str, status: str, mo
     import spec_guard
     pattern = re.compile(r"(?<![\w-])" + re.escape(case.strip()) + r"(?![\w-])")
     touched = []
-    for rel in spec_guard.changed(workspace, "HEAD"):
+    try:
+        changed = spec_guard.changed(workspace, "HEAD")
+    except spec_guard.UsageError as e:
+        raise UsageError(f"the new and changed specs are not known: {e}") from None
+    for rel in changed:
         try:
             text = spec_guard._read(os.path.join(workspace, rel))
         except OSError:
@@ -466,7 +498,7 @@ def review_gate(workspace: str, name: str, doc: dict, case: str, status: str, mo
         with open(review, encoding="utf-8") as f:
             if pattern.search(f.read()):
                 return None
-    except OSError:
+    except (OSError, ValueError):       # ValueError: not UTF-8; it names nobody
         pass
     return (f"{case.strip()} has a new or changed spec or flow ({', '.join(touched)}) and runs/{short}_review.md does "
             "not name it: the fresh-context review (procedures/rules.md section 19) comes before the result. Record "
@@ -490,7 +522,7 @@ def add(workspace: str, batch: str, case: str, status: str, actual: str, bug: st
     ended_at = check_ended(ended_at, executed_at, now)
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     name = batch_id(batch)
     where = applied(workspace, proj, name)          # early, for a clear answer; checked again under the lock
@@ -505,6 +537,8 @@ def add(workspace: str, batch: str, case: str, status: str, actual: str, bug: st
         status = "Question"         # one spelling, the one the audit and the adapters look for
     elif statuses and status not in statuses:
         raise UsageError(f"status {status!r} is not in the project's vocabulary {statuses} (or Question)")
+    if bug and new_defect is not None:
+        raise UsageError("--bug (an existing bug) and --new-defect (a new one) exclude each other")
     if new_defect is not None and not isinstance(new_defect, dict):
         raise UsageError("--new-defect must hold a JSON object")
     check_defect(proj, new_defect)
@@ -717,7 +751,7 @@ def attach(workspace: str, batch: str, case: str, bug: str | None = None, new_de
         raise UsageError("--new-defect must hold a JSON object")
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     check_defect(proj, new_defect)
     name = batch_id(batch)
@@ -805,7 +839,7 @@ def retime(workspace: str, batch: str, case: str, executed_at: str, executed_sou
     ended_at = check_ended(ended_at, executed_at, now)
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     name = batch_id(batch)
     where = applied(workspace, proj, name)
@@ -834,13 +868,13 @@ def retime(workspace: str, batch: str, case: str, executed_at: str, executed_sou
             # still fit the corrected start. An unknown start cannot keep an end: it goes to the history below.
             kept_end = before.get("ended_at") if known and not ended_at else None
             end = ended_at or kept_end
-            if kept_end and ts_key(kept_end) < ts_key(executed_at):
+            if kept_end and earlier(kept_end, executed_at):
                 raise UsageError(f"the end already recorded ({kept_end}) is before the corrected start "
                                  f"({executed_at}): give --ended-at with the corrected end")
             recorded = before.get("recorded_at")
             if recorded:        # an execution, and its end, cannot come after the moment the result was recorded
                 for label, value in (("--executed-at", executed_at if known else None), ("the end", end)):
-                    if value and ts_key(value) > ts_key(recorded):
+                    if value and earlier(recorded, value):
                         raise UsageError(f"{label} {value} is after the time the result was recorded ({recorded})")
             if known:
                 item["ts"] = executed_at
@@ -878,7 +912,7 @@ def remove(workspace: str, batch: str, case: str) -> tuple[str, dict]:
     are, evidence is never deleted, and the read, the change and the write are one step under the workspace's lock."""
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     name = batch_id(batch)
     where = applied(workspace, proj, name)
@@ -890,6 +924,10 @@ def remove(workspace: str, batch: str, case: str) -> tuple[str, dict]:
         raise UsageError(f"{name} has no run log (runs/{os.path.basename(path)})")
     try:
         with workspace_lock(workspace):
+            where = applied(workspace, proj, name)      # under the lock: an apply cannot start in between
+            if where:
+                raise Refused(f"{name} was already {where}: it is never changed; a correction goes to a new batch, "
+                              f"e.g. {next_name(workspace, proj, name)}")
             doc = read_log(path)
             at = next((i for i, x in enumerate(doc["results"]) if isinstance(x, dict)
                        and str(x.get("tc") or "").strip() == case.strip()), None)
@@ -912,7 +950,7 @@ def subset(workspace: str, source: str, target: str, cases: list[str], reason: s
     the cases, the reason, when). Refused: an unknown case, a target that exists or was applied, the source itself."""
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     src, dst = batch_id(source), batch_id(target)
     if src == dst:
@@ -923,12 +961,17 @@ def subset(workspace: str, source: str, target: str, cases: list[str], reason: s
     src_path, dst_path = run_log_path(workspace, src), run_log_path(workspace, dst)
     if not os.path.isfile(src_path):
         raise UsageError(f"{src} has no run log (runs/{os.path.basename(src_path)})")
-    where = applied(workspace, proj, dst)
-    if os.path.exists(dst_path) or where:
-        raise Refused(f"{dst} already exists" + (f" and was {where}" if where else "")
-                      + f": choose another name, e.g. {next_name(workspace, proj, dst)}")
+
+    def check_free():
+        where = applied(workspace, proj, dst)
+        if os.path.exists(dst_path) or where:
+            raise Refused(f"{dst} already exists" + (f" and was {where}" if where else "")
+                          + f": choose another name, e.g. {next_name(workspace, proj, dst)}")
+
+    check_free()
     try:
         with workspace_lock(workspace):
+            check_free()        # under the lock: another command may have written it meanwhile
             doc = read_log(src_path)
             by_case: dict = {}
             for item in doc["results"]:
@@ -958,7 +1001,7 @@ def _revisions_of(workspace: str, name: str, case: str) -> list[str]:
     """The batches (other run logs of the workspace) that already hold a revision of this result."""
     import glob
     found = []
-    for path in sorted(glob.glob(os.path.join(workspace, "runs", "*.json"))):
+    for path in sorted(glob.glob(os.path.join(glob.escape(workspace), "runs", "*.json"))):
         other = os.path.splitext(os.path.basename(path))[0]
         try:
             with open(path, encoding="utf-8-sig") as f:
@@ -1003,7 +1046,7 @@ def resolve(workspace: str, batch: str, case: str, status: str, reason: str, dec
                          "is the user's, it is not made here")
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     statuses = vocabulary(proj)
     if _is_question(status):
@@ -1067,7 +1110,8 @@ def resolve(workspace: str, batch: str, case: str, status: str, reason: str, dec
             source_run = {k: v for k, v in (doc.get("run") or {}).items() if k in ("environment", "build", "platform")}
             _same_place(proj, name, doc.get("run"), target, source_run)
             _same_context(new, source_run.get("environment"), source_run.get("build"))
-            item = {k: before[k] for k in ("tc", "actual_result", "ts", "ts_unknown", "evidence", "executed_source")
+            item = {k: before[k] for k in ("tc", "actual_result", "ts", "ts_unknown", "ended_at", "evidence",
+                                           "evidence_invalid", "executed_source", "proof")
                     if before.get(k) not in (None, "", [])}
             item = {"tc": item["tc"], "status": status, **{k: v for k, v in item.items() if k != "tc"},
                     "recorded_at": stamp, "revision_of": {"batch": name, "tc": case.strip()}, "resolution": resolution}
@@ -1094,48 +1138,49 @@ def _platform_of(proj: dict, name: str, doc: dict | None = None) -> str | None:
     return None
 
 
-def _plan_cases(workspace: str, plan: str | None) -> list[str] | None:
-    """The cases of a batch plan (`batches/<name>.yaml`, key `cases`), in order; None without a readable plan."""
+def read_plan(workspace: str, plan: str | None) -> dict | None:
+    """The data of a batch plan (`batches/<name>.yaml`); None when it is not a file of the workspace. The one reader of
+    a plan's content: a file that is there and cannot be read (not UTF-8, not valid YAML) is a UsageError, never "no
+    plan": whether it carries a decision of the QA is not known. A file that is not a map has no keys: {}."""
     if not plan:
         return None
     try:
-        import yaml
-        with open(workspace_path(workspace, *str(plan).replace("\\", "/").split("/")), encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, ValueError, ImportError, OutsideWorkspace):
+        full = workspace_path(workspace, *str(plan).replace("\\", "/").split("/"))
+    except OutsideWorkspace:
         return None
-    cases = data.get("cases") if isinstance(data, dict) else None
+    if not os.path.isfile(full):
+        return None
+    import yaml
+    try:
+        with open(full, encoding="utf-8-sig") as f:
+            data = yaml.safe_load(f)
+    except UnicodeDecodeError as e:
+        raise UsageError(f"the plan {plan} cannot be read: not UTF-8 text (byte {e.start}); save it as UTF-8") from None
+    except OSError as e:
+        raise UsageError(f"the plan {plan} cannot be read ({e.strerror or e})") from None
+    except (yaml.YAMLError, ValueError, RecursionError) as e:
+        raise UsageError(f"the plan {plan} cannot be read: not valid YAML, {yaml_problem(e)}; correct it") from None
+    return data if isinstance(data, dict) else {}
+
+
+def _plan_cases(workspace: str, plan: str | None) -> list[str] | None:
+    """The cases of a batch plan (key `cases`), in order; None without a plan or without the list."""
+    cases = (read_plan(workspace, plan) or {}).get("cases")
     return [str(c).strip() for c in cases] if isinstance(cases, list) else None
 
 
 def _plan_run(workspace: str, plan: str | None) -> dict:
     """The `run:` block of a batch plan (platform, build, environment it was approved for), as text; {} without one."""
-    if not plan:
-        return {}
-    try:
-        import yaml
-        with open(workspace_path(workspace, *str(plan).replace("\\", "/").split("/")), encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, ValueError, ImportError, OutsideWorkspace):
-        return {}
-    run = data.get("run") if isinstance(data, dict) else None
+    run = (read_plan(workspace, plan) or {}).get("run")
     return {k: str(run[k]) for k in ("platform", "build", "environment") if isinstance(run, dict) and run.get(k)}
 
 
 def _plan_excluded(workspace: str, plan: str | None) -> dict[str, str]:
     """{case: quarantine id} of a batch plan's `excluded:` list (procedures/quarantine.md): cases the QA left out of the
     batch because of a quarantine. They are not run and get no result here; {} without a plan or without the list."""
-    if not plan:
-        return {}
-    try:
-        import yaml
-        with open(workspace_path(workspace, *str(plan).replace("\\", "/").split("/")), encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, ValueError, ImportError, OutsideWorkspace):
-        return {}
-    rows = data.get("excluded") if isinstance(data, dict) else None
+    rows = (read_plan(workspace, plan) or {}).get("excluded")
     return {str(r.get("case")).strip(): str(r.get("quarantine") or "").strip()
-            for r in rows or [] if isinstance(r, dict) and r.get("case")}
+            for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and r.get("case")}
 
 
 # Keys of a batch plan that carry a decision of the QA (procedures/planning.md section C; procedures/quarantine.md):
@@ -1168,8 +1213,12 @@ def own_plan(workspace: str, name: str) -> str | None:
 def plan_ambiguity(workspace: str, name: str) -> str | None:
     """Why the batch's own plan cannot be chosen, or None: batches/<name>.yaml and batches/batch_<name>.yaml both exist
     and both carry the QA's decisions. Nothing is chosen silently: `add`, `plan` and the CI's `batch` refuse until the
-    QA keeps one of them (the other removed, or renamed as a new batch)."""
-    decided = [(f, plan_decisions(workspace, f)) for f in plan_variants(workspace, name)]
+    QA keeps one of them (the other removed, or renamed as a new batch). Also when one of them cannot be read: it may
+    carry the QA's decision, so no result is written before it is corrected."""
+    try:
+        decided = [(f, plan_decisions(workspace, f)) for f in plan_variants(workspace, name)]
+    except UsageError as e:
+        return f"{batch_id(name)} has its own plan, but {e}: whether it carries a decision of the QA is not known"
     decided = [(f, keys) for f, keys in decided if keys]
     if len(decided) < 2:
         return None
@@ -1180,16 +1229,10 @@ def plan_ambiguity(workspace: str, name: str) -> str | None:
 
 
 def plan_decisions(workspace: str, plan: str | None) -> list[str]:
-    """The PLAN_DECISION_KEYS a plan file fills (approval, excluded, retest); [] when it has none or cannot be read."""
-    if not plan:
-        return []
-    try:
-        import yaml
-        with open(workspace_path(workspace, *str(plan).replace("\\", "/").split("/")), encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, ValueError, ImportError, OutsideWorkspace):
-        return []
-    return [k for k in PLAN_DECISION_KEYS if isinstance(data, dict) and data.get(k)]
+    """The PLAN_DECISION_KEYS a plan file fills (approval, excluded, retest); [] when there is no such file or it has
+    none. UsageError when it is there and cannot be read (`read_plan`)."""
+    data = read_plan(workspace, plan) or {}
+    return [k for k in PLAN_DECISION_KEYS if data.get(k)]
 
 
 def plan_gate(workspace: str, name: str, doc: dict) -> str | None:
@@ -1221,10 +1264,11 @@ def plan_gate(workspace: str, name: str, doc: dict) -> str | None:
 
 def set_plan(workspace: str, batch: str, plan: str) -> tuple[str, str | None, bool]:
     """Records which batch plan (`batches/<name>.yaml`) the run log follows, so a result can say what comes next:
-    (path, previous plan, changed). Every case of the plan must be in the library; refused when the batch was applied."""
+    (path, previous plan, changed). Every case of the plan must be in the library or proposed in cases/ (as the plan's
+    review accepts it: approvals.plan_problems); refused when the batch was applied."""
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     rel = os.path.relpath(os.path.join(workspace, plan), workspace).replace(os.sep, "/")
     cases = _plan_cases(workspace, rel)
@@ -1240,7 +1284,7 @@ def set_plan(workspace: str, batch: str, plan: str) -> tuple[str, str | None, bo
                       f"record that one; another plan ({rel}) would set the QA's decision aside. A new version of the "
                       "plan is a new batch with its own name (procedures/planning.md section C): nothing was written")
     known, source = batch_library(workspace, proj, name, read_log(run_log_path(workspace, name)))
-    unknown = [c for c in cases if c not in known]
+    unknown = [c for c in cases if c not in known and not proposed_case_files(workspace, c)]
     if unknown:
         raise UsageError(f"{plan}: {', '.join(unknown)} not in the project's library ({source}): nothing was written")
     path = run_log_path(workspace, name)
@@ -1264,12 +1308,22 @@ def set_plan(workspace: str, batch: str, plan: str) -> tuple[str, str | None, bo
         raise Refused(str(e)) from None
 
 
+def proposed_in_plan(workspace: str, batch: str, plan: str) -> list[str]:
+    """The cases of a plan that are only proposed (cases/*.json), not in the batch's library yet."""
+    proj, name = read_project(workspace), batch_id(batch)
+    cases = [c for c in _plan_cases(workspace, plan) or [] if proposed_case_files(workspace, c)]
+    if not cases:
+        return []
+    known, _ = batch_library(workspace, proj, name, read_log(run_log_path(workspace, name)))
+    return [c for c in cases if c not in known]
+
+
 def progress(workspace: str, batch: str, plan: str | None = None) -> dict:
     """Where a batch stands, read only: the platform, the build, each planned case with its result or what is next, and
     results outside the plan. The plan is the one given, else the one recorded by `plan`."""
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     name = batch_id(batch)
     path = run_log_path(workspace, name)
@@ -1530,6 +1584,10 @@ def main(argv=None) -> int:
             path, previous, changed = set_plan(a.workspace, a.batch, a.file)
             print(f"plan: {a.file} in {os.path.relpath(path, a.workspace)}" if changed
                   else f"unchanged: the plan of {os.path.relpath(path, a.workspace)} is already {previous}")
+            waiting = proposed_in_plan(a.workspace, a.batch, a.file)
+            if waiting:
+                print(f"{', '.join(waiting)} {'is' if len(waiting) == 1 else 'are'} only proposed, not in the library yet: "
+                      "record the result with --proposed; the apply waits until the case is added")
             return 0
         if a.command == "progress":
             info = progress(a.workspace, a.batch, a.plan)
@@ -1552,7 +1610,7 @@ def main(argv=None) -> int:
         if a.command == "defect-rule":
             try:
                 rule = defect_priority_rule(read_project(a.workspace))
-            except FileNotFoundError as e:
+            except (FileNotFoundError, ProjectError) as e:
                 raise UsageError(str(e)) from None
             print(f"priority of a new bug: {'REQUIRED' if rule['required'] else 'optional'}; accepted values "
                   f"({rule['where']}): {', '.join(rule['accepted']) or 'none listed'}")

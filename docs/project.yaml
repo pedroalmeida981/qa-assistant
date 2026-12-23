@@ -138,7 +138,7 @@ dashboard:
 # (req.) = required; (opt.) = optional, the line can be deleted.
 # ---------------------------------------------------------------------------
 excel:
-  file: ""                     # (req.) path of the workbook, relative to this project.yaml
+  file: ""                     # (req.) path of the workbook (.xlsx; an .xlsm is only read), relative to this project.yaml
 
   cases:
     sheets: {}                 # (req.) case ID prefix -> sheet, e.g. {"TC-SHOP-": "Shop"}

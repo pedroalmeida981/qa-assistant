@@ -14,6 +14,7 @@ VERSIONED = re.compile(r"\d+\.\d+")
 DISCLOSING_HEADERS = ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version")
 SESSION_NAME = re.compile(r"sess|sid|auth|token|jwt|login", re.IGNORECASE)
 OLD_TLS = re.compile(r"^(SSL|TLS 1\.0|TLS 1\.1)\b", re.IGNORECASE)
+EVERYONE = {"*", "http:", "https:"}       # frame-ancestors sources that match every site
 NONCE_OR_HASH = re.compile(r"'(nonce-|sha256-|sha384-|sha512-)")
 
 
@@ -62,20 +63,30 @@ def csp_unsafe(headers: dict, meta_csp: list[str]) -> dict | None:
             "value": "; ".join(policies(headers, meta_csp))[:300]}
 
 
+def _header_values(headers: dict, name: str) -> list[str]:
+    """The values of a header, lower case; one sent twice arrives as "a, a"."""
+    return [v.strip().lower() for v in headers.get(name, "").split(",") if v.strip()]
+
+
 def clickjacking(headers: dict, meta_csp: list[str]) -> dict | None:
-    xfo = headers.get("x-frame-options", "").strip().lower()
-    if xfo in ("deny", "sameorigin"):
+    # frame-ancestors is ignored in a meta tag by browsers: only the header counts. Where it is present, browsers
+    # ignore X-Frame-Options; of several policies, every one applies
+    policies_ = [parse_csp(p) for p in headers.get("content-security-policy", "").split(",") if p.strip()]
+    ancestors = [p["frame-ancestors"] for p in policies_ if "frame-ancestors" in p]
+    if ancestors:
+        if any(not EVERYONE & {s.lower() for s in sources} for sources in ancestors):
+            return None
+        return {"observed": f"CSP frame-ancestors lets any site frame the page ({' '.join(ancestors[0])})"}
+    values = _header_values(headers, "x-frame-options")
+    if values and set(values) <= {"deny", "sameorigin"}:
         return None
-    # frame-ancestors is ignored in a meta tag by browsers: only the header counts
-    header_policies = [p for p in headers.get("content-security-policy", "").split(",") if p.strip()]
-    if any("frame-ancestors" in parse_csp(p) for p in header_policies):
-        return None
+    xfo = ", ".join(values)
     return {"observed": "neither X-Frame-Options (DENY/SAMEORIGIN) nor CSP frame-ancestors"
                         + (f"; X-Frame-Options is '{xfo}'" if xfo else "")}
 
 
 def nosniff_missing(headers: dict) -> dict | None:
-    if headers.get("x-content-type-options", "").strip().lower() == "nosniff":
+    if _header_values(headers, "x-content-type-options")[:1] == ["nosniff"]:      # browsers read the first one
         return None
     return {"observed": "no X-Content-Type-Options: nosniff"}
 
@@ -149,7 +160,10 @@ def tls_findings(tls: dict, expiry_days: int, now: float | None = None) -> list[
     if valid_to:
         days = (float(valid_to) - (now or time.time())) / 86400
         if days < expiry_days:
-            out.append(("tls-cert-expiring", {"observed": f"certificate for {tls.get('subjectName', '?')} "
-                                                          f"expires in {max(days, 0):.1f} days",
-                                              "value": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(valid_to))}))
+            when = f"expires in {days:.1f} days" if days >= 0 else f"expired {-days:.1f} days ago"
+            data = {"observed": f"certificate for {tls.get('subjectName', '?')} {when}",
+                    "value": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(valid_to))}
+            if days < 0:
+                data["title"] = "The TLS certificate has expired"
+            out.append(("tls-cert-expiring", data))
     return out

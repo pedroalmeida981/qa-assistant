@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 
 from ..core.findings import SEVERITIES
+from . import write_text
 
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>|#])")
 
@@ -119,5 +120,4 @@ def write(result, path: str) -> None:
         for e in result.errors:
             add(f"- Error in {esc(e['module'])} on {esc(e['url'] or 'finalize')}: {esc(e['message'])}")
         add("")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    write_text(path, "\n".join(lines))

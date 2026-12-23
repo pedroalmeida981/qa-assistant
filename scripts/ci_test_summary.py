@@ -32,6 +32,8 @@ BAD = re.compile(r"^(FAIL|ERROR): \S+ \(([^)\s]+)\)")
 
 
 def parse(text: str) -> dict:
+    """The run the log ends with: the counts and the result are those after its last "Ran N tests". A test that runs a
+    small suite of its own prints them before; an "OK" printed after a FAILED never replaces it."""
     ran = None
     status = None
     counts: dict[str, int] = {}
@@ -41,10 +43,12 @@ def parse(text: str) -> dict:
     for line in text.splitlines():
         m = RAN.match(line)
         if m:
-            ran = int(m.group(1))
+            ran, status, counts = int(m.group(1)), None, {}
             continue
         m = RESULT.match(line)
         if m:
+            if status == "FAILED" or (status and m.group(1) == "OK"):
+                continue
             status = m.group(1)
             for part in (m.group(2) or "").split(","):
                 if "=" in part:

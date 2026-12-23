@@ -3,6 +3,7 @@ No browser: runs are fakes with pages and findings."""
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import types
@@ -131,6 +132,55 @@ class ExitCode(unittest.TestCase):
     def test_some_engines_failing_do_not_hide_the_others(self):
         self.assertEqual(self.many({"chromium": (0, "audited", []), "webkit": (4, "browser could not start", [])})[0],
                          0)
+
+
+class RedirectedPages(unittest.TestCase):
+    def test_findings_on_the_final_address_of_a_redirected_page_are_compared(self):
+        def moved():
+            p = page("/old")
+            p.final_url = SITE + "/new"
+            return p
+        runs = {"chromium": run([moved()], [finding("/new")]), "firefox": run([moved()], [])}
+        diffs = compatibility.compare(runs)
+        self.assertEqual([(d.url, d.actual) for d in diffs],
+                         [(SITE + "/new", "present in: chromium; absent in: firefox")])
+
+
+class EngineFailures(unittest.TestCase):
+    """An engine whose audit breaks does not stop the others, and is never read as a clean audit (§21 point 5)."""
+
+    def many(self, outcomes: dict):
+        """(exit code, {engine: row of compatibility.json}, stderr); an outcome is an exception or
+        (code, findings, modules)."""
+        def fake(target, cfg, modules, console, err, run_name=None):
+            outcome = outcomes[run_name]
+            if isinstance(outcome, Exception):
+                raise outcome
+            code, findings, rows = outcome
+            return code, types.SimpleNamespace(pages=[page("/")], findings=findings, summary={"by_status": {}},
+                                               browser={"version": "1"}, modules=rows), {}, "audited"
+        err = io.StringIO()
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(cli, "_audit_one", side_effect=fake),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err)):
+            code = cli.main([SITE, "--browser", ",".join(outcomes), "--output", tmp, "--delay-ms", "0",
+                             "--report", "json", "--no-color"])
+            run_dir = os.path.join(tmp, next(f for f in os.listdir(tmp) if not f.startswith(".")))
+            with open(os.path.join(run_dir, "compatibility.json"), encoding="utf-8") as f:
+                return code, {e["engine"]: e for e in json.load(f)["engines"]}, err.getvalue()
+
+    def test_an_exception_in_one_engine(self):
+        code, rows, err = self.many({"chromium": RuntimeError("planted"), "firefox": (0, [], [])})
+        self.assertEqual(code, 4)
+        self.assertIn("internal error", rows["chromium"]["result"])
+        self.assertEqual(rows["firefox"]["result"], "audited")
+        self.assertIn("planted", err)
+
+    def test_problems_win_over_a_module_that_completed_no_page(self):
+        problem = [Finding(module="security", check="x", title="t", status="problem", severity="high", url=SITE + "/",
+                           evidence=[Evidence(kind="text", value="v")])]
+        failed = [{"name": "accessibility", "title": "Accessibility", "failed": True}]
+        self.assertEqual(self.many({"chromium": (4, [], failed), "firefox": (1, problem, [])})[0], 1)
+        self.assertEqual(self.many({"chromium": (4, [], failed), "firefox": (0, [], [])})[0], 4)
 
 
 if __name__ == "__main__":

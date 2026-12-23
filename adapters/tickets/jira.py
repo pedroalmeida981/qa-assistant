@@ -39,7 +39,22 @@ def _who(value) -> str:
 
 
 def _text(value) -> str:
-    return from_adf(value)[0]
+    """The text of a field of any shape, as the page shows it: a text or an ADF document, an option (and its child), a
+    user, a named thing, a number, or a list of them."""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return ", ".join(t for t in map(_text, value) if t)
+    if not isinstance(value, dict) or value.get("type") == "doc" or "content" in value:
+        return from_adf(value)[0]
+    name = next((value[k] for k in ("value", "displayName", "name", "emailAddress", "key") if value.get(k) is not None), "")
+    child = _text(value.get("child"))
+    return f"{name} / {child}" if child else str(name)
+
+
+def _text_before(value) -> str:
+    """How this module read a field until 23.12.2026, to know which references cannot be compared with the new text."""
+    return from_adf(value)[0] if isinstance(value, (str, dict)) else str(value or "")
 
 
 def links_in_adf(node, origin: str) -> list[dict]:
@@ -126,7 +141,7 @@ def _history(h: dict) -> dict | None:
 
 def normalize(source, bundle: dict) -> dict:
     """One ticket: {id, issue | issue_error, comments, changelog, remotelinks, children}."""
-    key = str(bundle["id"])
+    key = str(bundle["id"]).upper()
     ref = {"service": "jira", "org": source.org, "project": key.rsplit("-", 1)[0], "id": key}
     url = f"{source.base_url}/browse/{key}"
     issue = bundle.get("issue")
@@ -145,8 +160,9 @@ def normalize(source, bundle: dict) -> dict:
               "priority": (f.get("priority") or {}).get("name") or "",
               "sprint": _sprint(f.get(_name_of(names, "sprint") or "")),
               "area": ", ".join(str(c.get("name")) for c in f.get("components") or []),
-              "custom": {k: _text(f.get(v)) if isinstance(f.get(v), (str, dict)) else str(f.get(v) or "")
-                         for k, v in configured.items()}}
+              "custom": {k: _text(f.get(v)) for k, v in configured.items()}}
+    read = {f"custom.{k}": f.get(v) for k, v in configured.items()} | {"acceptance_criteria": f.get(ac_field)}
+    fields["read_anew"] = sorted(k for k, v in read.items() if _text(v) != _text_before(v))
     comments = bundle.get("comments") or part([], NOT_READ, "comments: not provided")
     changelog = bundle.get("changelog") or part([], NOT_READ, "changelog: not provided")
     remote = bundle.get("remotelinks") or part([], NOT_READ, "remote links: not provided")
@@ -244,7 +260,7 @@ class JiraSource:
             if token:
                 body["nextPageToken"] = token
             data = self.api.jira.post(SEARCH, json_body=body, read=True).json() or {}
-            return data.get("issues") or [], (None if data.get("isLast", True) else data.get("nextPageToken"))
+            return data.get("issues") or [], data.get("nextPageToken")
 
         return read_pages(fetch, self.limits["max_items"], "children")
 
@@ -272,7 +288,7 @@ class JiraSource:
                 if e.status == 400:
                     raise Conflict(f"Jira refused the JQL ({e})") from None
                 raise
-            return data.get("issues") or [], (None if data.get("isLast", True) else data.get("nextPageToken"))
+            return data.get("issues") or [], data.get("nextPageToken")
 
         result = read_pages(fetch, self.limits["max_items"] * 10, "query")
         return [str(i.get("key")) for i in result["items"]], result["status"], result["detail"]

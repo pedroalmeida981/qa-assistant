@@ -22,8 +22,7 @@ sys.path[:0] = [os.path.join(ROOT, "scripts")]
 import build_driver as bd
 
 TOOLS = {"sdk": "/sdk", "android.jar": "/sdk/platforms/android-35/android.jar", "aapt2": "aapt2", "d8": "d8",
-         "zipalign": "zipalign", "apksigner": "apksigner", "javac": "javac", "keytool": "keytool", "jar": "jar",
-         "adb": "adb"}
+         "zipalign": "zipalign", "apksigner": "apksigner", "javac": "javac", "keytool": "keytool", "adb": "adb"}
 
 
 class Toolchain:
@@ -121,6 +120,20 @@ class Build(unittest.TestCase):
         self.assertNotIn("keytool", chain.tools())                                     # reused, not replaced
         self.assertIn("[ok] key:", out)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_only_the_owner_reads_the_key_and_its_password(self):
+        def mode(path):
+            return os.stat(path).st_mode & 0o777
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        ks, pw = os.path.join(self.keys, "android-driver.jks"), os.path.join(self.keys, "android-driver.pass")
+        self.assertEqual(self.run_it(Toolchain())[0], 0)
+        self.assertEqual((mode(self.keys), mode(ks), mode(pw)), (0o700, 0o600, 0o600))
+        os.chmod(ks, 0o644)                                     # a key made by an older version
+        os.chmod(pw, 0o644)
+        self.assertEqual(self.run_it(Toolchain())[0], 0)
+        self.assertEqual((mode(ks), mode(pw)), (0o600, 0o600))
+
     def test_a_half_key_is_refused(self):
         os.makedirs(self.keys)
         with open(os.path.join(self.keys, "android-driver.jks"), "wb") as f:
@@ -163,6 +176,21 @@ class Build(unittest.TestCase):
 
 
 class ToolchainLookup(unittest.TestCase):
+    def test_a_jdk_without_the_jar_tool_is_enough(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sdk = tmp.name
+        for part in ("build-tools/35.0.0/aapt2" + bd.EXE, "build-tools/35.0.0/d8" + bd.BAT, "build-tools/35.0.0/zipalign" + bd.EXE,
+                     "build-tools/35.0.0/apksigner" + bd.BAT, "platforms/android-35/android.jar"):
+            path = os.path.join(sdk, *part.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").close()
+        with mock.patch.object(bd.se, "sdk_roots", lambda: [sdk]), \
+                mock.patch.object(bd, "java_tool", lambda name: None if name == "jar" else name):
+            tools = bd.find_tools()
+        self.assertEqual(tools["javac"], "javac")
+        self.assertNotIn("jar", tools)
+
     def test_no_sdk_says_what_to_install(self):
         with mock.patch.object(bd.se, "sdk_roots", return_value=[]), self.assertRaises(bd.ConfigError) as e:
             bd.find_tools()

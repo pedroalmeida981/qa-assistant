@@ -20,7 +20,7 @@ Exit codes:
   1  found, but not usable: incomplete, not configured, inaccessible, or a configuration the skill needs is missing
   2  ambiguous: several candidates, listed; nothing is chosen
   3  the skill and the code do not match: stop, and do what the message says; nothing was installed or changed
-  4  nothing to select: the root or the path does not exist, or a usage error
+  4  nothing to select: the root or the path does not exist or cannot be read, or a usage error
   5  preflight: the session is open inside another workspace than the target (technique-workspaces.md 4.1): stop, and
      open a session in the target with the command it prints; nothing else was read or written
 """
@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass, field
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,7 +49,6 @@ VALID, INCOMPLETE, NOT_CONFIGURED, INACCESSIBLE = "valid", "incomplete", "not-co
 ONBOARDING = "/project-context"
 CONTRACT = ("intent", "inputs", "config", "tools", "outputs", "writes", "approvals", "failures", "resume")
 OK, NOT_USABLE, AMBIGUOUS, MISMATCH, NOTHING, WRONG_SESSION = 0, 1, 2, 3, 4, 5
-WALK_UP = 4
 PINNED = ("openpyxl", "et-xmlfile", "pyyaml", "playwright", "pillow")
 
 
@@ -220,7 +220,7 @@ def _print_where(info: dict) -> None:
                 print(f"  note: that folder is now at {head}; the skills were synced at {recorded} (the installed "
                       "skills are the ones of the recorded commit until the next sync)")
     for name, state in (info["skills"].get("state") or {}).items():
-        if state not in ("same", "foreign"):
+        if state not in ("same", "foreign", "linked"):      # what --apply would change (sync_skills.pending)
             print(f"  skill {name}: {state} against this checkout (python scripts/sync_skills.py --apply)")
 
 
@@ -238,7 +238,7 @@ def _head_commit(root: str) -> str:
 # --- the root of workspaces ----------------------------------------------------------------------------------------
 
 def _config_path(environ, config_path: str | None) -> str:
-    return config_path or environ.get(CONFIG_ENV) or CONFIG
+    return config_path or os.path.expanduser(environ.get(CONFIG_ENV) or "") or CONFIG
 
 
 def read_config(environ=None, config_path: str | None = None) -> dict:
@@ -257,12 +257,12 @@ def workspaces_root(explicit: str | None = None, environ=None, config_path: str 
     from common import main_checkout
     environ = os.environ if environ is None else environ
     if explicit:
-        return os.path.abspath(explicit), "--root"
-    if environ.get(ROOT_ENV, "").strip():
-        return os.path.abspath(environ[ROOT_ENV].strip()), f"${ROOT_ENV}"
+        return os.path.abspath(os.path.expanduser(explicit)), "--root"
+    if environ.get(ROOT_ENV, "").strip():       # a value from a file or a launcher: no shell expanded its ~
+        return os.path.abspath(os.path.expanduser(environ[ROOT_ENV].strip())), f"${ROOT_ENV}"
     configured = read_config(environ, config_path).get("workspaces_root")
     if isinstance(configured, str) and configured.strip():
-        return os.path.abspath(configured), _config_path(environ, config_path)
+        return os.path.abspath(os.path.expanduser(configured.strip())), _config_path(environ, config_path)
     return os.path.join(os.path.dirname(os.path.abspath(main_checkout(framework))), "qa-workspaces"), \
         "the folder next to the main checkout"
 
@@ -271,6 +271,13 @@ def missing_root_message(root: str, source: str) -> str:
     return (f"The root of workspaces {root} (from {source}) does not exist, and nothing was created. Say which one to "
             f"use: --root PATH, ${ROOT_ENV}, or `python scripts/workspace_select.py set-root PATH`; or name one "
             "workspace with --workspace PATH.")
+
+
+def unreadable_root_message(root: str, source: str) -> str | None:
+    """Why the root's folders cannot be listed, or None: an empty list would say there is no project."""
+    error = _entries(root)[1]
+    return (f"The root of workspaces {root} (from {source}) cannot be read ({error}): check its permissions (on macOS, "
+            "also System Settings > Privacy & Security > Files and Folders). Nothing was changed.") if error else None
 
 
 def set_root(path: str, environ=None, config_path: str | None = None) -> tuple[int, str]:
@@ -282,7 +289,7 @@ def set_root(path: str, environ=None, config_path: str | None = None) -> tuple[i
     target = _config_path(environ, config_path)
     doc = read_config(environ, config_path)
     doc["workspaces_root"] = os.path.realpath(path)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
     with open(target + ".tmp", "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False, indent=1)
     os.replace(target + ".tmp", target)
@@ -340,11 +347,16 @@ def classify(path: str) -> tuple[str, str, dict]:
         proj = read_project(path)
     except OSError as e:
         return INACCESSIBLE, f"project.yaml cannot be read ({e.strerror or e})", {}
-    except (ValueError, yaml.YAMLError):
-        return INCOMPLETE, "project.yaml is not valid YAML", {}
+    except (ValueError, yaml.YAMLError) as e:       # common.ProjectError: where, and never the content
+        said = str(e)
+        return INCOMPLETE, ("project.yaml " + said.removeprefix(yaml_path + " ") if said.startswith(yaml_path)
+                            else "project.yaml is not valid YAML"), {}
     if not isinstance(proj, dict):
         return INCOMPLETE, "project.yaml is not a mapping of keys", {}
-    problems, _ = validate_project.base_problems(proj)
+    try:
+        problems, _ = validate_project.base_problems(proj)
+    except Exception as e:      # noqa: BLE001 - one project the checks do not expect never hides the others
+        return INCOMPLETE, f"project.yaml could not be checked ({type(e).__name__}): scripts/validate_project.py", {}
     if problems:
         return INCOMPLETE, f"{len(problems)} problem(s) in project.yaml", proj
     return VALID, "", proj
@@ -356,7 +368,8 @@ def _candidate(pid: str, company: str, folder: str, path: str, read: bool) -> Ca
     if not read:
         return Candidate(pid, company, folder, path, name=folder, configured=configured)
     status, reason, proj = classify(path)
-    modules = tuple(str(m) for m in proj.get("modules") or [] if isinstance(m, str))
+    listed = proj.get("modules")
+    modules = tuple(m for m in listed if isinstance(m, str)) if isinstance(listed, list) else ()
     import workspace_identity
     ident = workspace_identity.identity(proj) or {}
     return Candidate(pid, company, folder, path, status, reason, str(proj.get("project") or folder),
@@ -427,15 +440,21 @@ class Selection:
                 "candidates": [c.public(self.root) for c in self.candidates]}
 
 
+def _folded(text: str) -> str:
+    """A name to compare: the case and the Unicode form (a folder copied from another Mac keeps é in two characters)
+    do not tell two names apart."""
+    return unicodedata.normalize("NFC", text).casefold()
+
+
 def _matches(hint: str, candidates: list[Candidate]) -> list[Candidate]:
-    wanted = hint.strip().replace("\\", "/").strip("/").casefold()
+    wanted = _folded(hint.strip().replace("\\", "/").strip("/"))
     if not wanted:
         return []
     for key in (lambda c: c.identity, lambda c: c.id, lambda c: c.folder, lambda c: c.name):
-        exact = [c for c in candidates if key(c).casefold() == wanted]
+        exact = [c for c in candidates if _folded(key(c)) == wanted]
         if exact:
             return exact
-    return [c for c in candidates if wanted in c.id.casefold() or wanted in c.name.casefold()]
+    return [c for c in candidates if wanted in _folded(c.id) or wanted in _folded(c.name)]
 
 
 REPO_FOLDER = "repo"    # the workspace inside a project folder (technique-workspaces.md section 4)
@@ -490,8 +509,9 @@ def resolve(hint: str | None = None, workspace: str | None = None, root: str | N
         return base
     root_exists = os.path.isdir(the_root)
     if hint:
-        if not root_exists:
-            base.message = missing_root_message(the_root, source)
+        if not root_exists or unreadable_root_message(the_root, source):
+            base.message = unreadable_root_message(the_root, source) if root_exists else \
+                missing_root_message(the_root, source)
             return base
         everything = discover(the_root)
         found = _matches(hint, everything)
@@ -515,8 +535,8 @@ def resolve(hint: str | None = None, workspace: str | None = None, root: str | N
     if here:
         base.outcome, base.how, base.candidate = "selected", "the current directory", here
         return base
-    if not root_exists:
-        base.message = missing_root_message(the_root, source)
+    if not root_exists or unreadable_root_message(the_root, source):
+        base.message = unreadable_root_message(the_root, source) if root_exists else missing_root_message(the_root, source)
         return base
     everything = discover(the_root)
     if len(everything) == 1 and everything[0].status == VALID:
@@ -577,7 +597,7 @@ def _mcp_line(workspace: str) -> tuple[bool, str, str]:
     try:
         with open(os.path.join(workspace, ".mcp.json"), encoding="utf-8-sig") as f:
             servers = sorted((json.load(f) or {}).get("mcpServers") or {})
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, TypeError):
         servers = []
     if servers:
         return True, "mcp", (f".mcp.json names {', '.join(servers)}; whether it is connected shows in /mcp")
@@ -1094,6 +1114,10 @@ def _run(a) -> int:
         root, source = workspaces_root(a.root)
         if not os.path.isdir(root):
             print(missing_root_message(root, source), file=sys.stderr)
+            return NOTHING
+        unreadable = unreadable_root_message(root, source)
+        if unreadable:
+            print(unreadable, file=sys.stderr)
             return NOTHING
         found = discover(root)
         if emit:

@@ -13,15 +13,15 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import workspace_identity
+
 ROOT = os.path.dirname(HERE)
-NAME = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 REPO_DIRS = ("memory", "analysis", "batches", "runs", "evidence", "history", "archive", "e2e/specs", "flows")
 OUTSIDE_DIRS = ("_tools", "_arquivo")
 INDEX = ("# _arquivo · index\n\nWhat was archived here, why, and when it can go. Nothing is archived without a line below.\n\n"
@@ -30,8 +30,9 @@ INDEX = ("# _arquivo · index\n\nWhat was archived here, why, and when it can go
 
 def plan(root: str, project: str) -> tuple[str, list[tuple[str, str]]]:
     """The project folder and the (kind, relative path) steps; raises ValueError when refused."""
-    if not NAME.match(project):
-        raise ValueError("the project name is lower-case letters, digits, '.', '_' or '-', starting with a letter or digit")
+    if not workspace_identity.ID.fullmatch(project):        # it is also the workspace's id
+        raise ValueError("the project name is up to 64 lower-case letters, digits, '.', '_' or '-', starting with a "
+                         "letter or digit")
     base = os.path.join(root, project)
     if os.path.lexists(base):
         raise ValueError(f"{base} already exists: nothing was changed")

@@ -9,9 +9,11 @@ workspace lives outside this repository and does not see its project skills.
 The source of truth is always the repository: the global copy never comes back
 here. Differences only in line endings (CRLF/LF) do not count. Global skills
 that do not exist in the repository (from other sources) are ignored. An old
-name of this framework (plan 8.11, version 1) is removed by --apply only when the
-record says this framework installed it; a skill folder or SKILL.md that is a
-link is never written through nor removed.
+name of this framework (plan 8.11, version 1) is removed by --apply only when its
+SKILL.md is the one the record says this framework installed (the same hash), and
+only that file: other files of the folder stay. Without that proof the folder is
+kept and said. A skill folder or SKILL.md that is a link is never written through
+nor removed, and its content is not compared.
 
 --apply also writes .qa-assistant-source.json next to the copies: the checkout
 they came from (root, branch, commit), so a skill finds the code that matches it
@@ -65,7 +67,8 @@ def compare(source: str = SOURCE, target: str = TARGET, record: dict | None = No
     """{skill: "same" | "different" | "missing" | "linked" | "retired" | "foreign"} for each repository skill, plus
     the retired names still in the global copy. A link is never written through ("linked"). A retired name is removed
     only when this framework's record says it installed it ("retired"); otherwise it is another source's ("foreign")
-    and is kept (audit 06.11.2026: a skill of another origin with an old name was deleted)."""
+    and is kept (audit 06.11.2026: a skill of another origin with an old name was deleted). The proof is the hash of the
+    installed SKILL.md: the name alone is not one, the user may have made a skill with it since."""
     state = {}
     for name in sorted(os.listdir(source)):
         src = os.path.join(source, name, "SKILL.md")
@@ -76,22 +79,40 @@ def compare(source: str = SOURCE, target: str = TARGET, record: dict | None = No
             continue
         copy = _text(os.path.join(target, name, "SKILL.md"))
         state[name] = "missing" if copy is None else ("same" if copy == _text(src) else "different")
-    ours = set((record or {}).get("skills") or {}) | set((record or {}).get("installed_before") or [])
+    installed = (record or {}).get("skills")
+    installed = installed if isinstance(installed, dict) else {}
     for name in RETIRED:
-        if name not in state and (os.path.isdir(os.path.join(target, name)) or _linked(target, name)):
-            state[name] = "retired" if name in ours and not _linked(target, name) else "foreign"
+        path = os.path.join(target, name, "SKILL.md")
+        if name not in state and (os.path.isfile(path) or _linked(target, name)):
+            ours = not _linked(target, name) and installed.get(name) == skill_hash(path)
+            state[name] = "retired" if ours else "foreign"
     return state
+
+
+def pending(state: dict[str, str]) -> list[str]:
+    """The skills --apply would change: not the ones already the same, nor a link or another origin's skill."""
+    return [n for n, st in state.items() if st not in ("same", "linked", "foreign")]
+
+
+def in_sync(state: dict[str, str]) -> str:
+    """"9 skill(s) in sync", with the links apart: their content is not compared."""
+    linked = [n for n, st in state.items() if st == "linked"]
+    return (f"{sum(st == 'same' for st in state.values())} skill(s) in sync"
+            + (f" ({len(linked)} link(s) not compared: {', '.join(linked)})" if linked else ""))
 
 
 def apply(state: dict[str, str], source: str = SOURCE, target: str = TARGET) -> list[str]:
     done = []
-    for name, st in state.items():
-        if st in ("same", "linked", "foreign"):
-            continue
-        if st == "retired":
-            shutil.rmtree(os.path.join(target, name))
-            done.append(f"{name} (removed)")
-        elif st != "same":
+    for name in pending(state):
+        if state[name] == "retired":
+            folder = os.path.join(target, name)
+            os.remove(os.path.join(folder, "SKILL.md"))     # the only file ever installed
+            try:
+                os.rmdir(folder)
+                done.append(f"{name} (removed)")
+            except OSError:         # not empty: the rest is the user's
+                done.append(f"{name} (SKILL.md removed, other files kept)")
+        else:
             os.makedirs(os.path.join(target, name), exist_ok=True)
             shutil.copyfile(os.path.join(source, name, "SKILL.md"), os.path.join(target, name, "SKILL.md"))
             done.append(name)
@@ -161,7 +182,12 @@ def read_record(target: str = TARGET) -> dict | None:
 
 
 def same_path(a, b) -> bool:
-    return bool(a and b) and os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    if not (a and b):
+        return False
+    try:
+        return os.path.samefile(a, b)       # the case typed does not matter where the file system ignores it
+    except OSError:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def source_record(root: str = ROOT, source: str = SOURCE) -> dict:
@@ -207,26 +233,27 @@ def main(argv=None) -> int:
         return 2
     for name, st in state.items():
         note = {"linked": " (a link: not touched; replace it by hand if it should be a copy)",
-                "foreign": " (an old name of this framework, but not installed by it: kept)"}.get(st, "")
+                "foreign": " (an old name of this framework, but the record does not show it installed this SKILL.md: "
+                           "kept; if you do not want it, remove the folder by hand)"}.get(st, "")
         print(f"{st:9}  {name}{note}")
-    pending = [n for n, st in state.items() if st not in ("same", "linked", "foreign")]
+    to_sync = pending(state)
     if not a.apply:
         record = read_record(a.target)
         if record and not same_path(record.get("root"), ROOT):
             print(f"note: the global copy was last synced from {record.get('root')} "
                   f"(branch {record.get('branch')}, commit {record.get('commit')}), not from this checkout")
-        if not pending:
-            print(f"{len(state)} skill(s) in sync with {a.target}")
+        if not to_sync:
+            print(f"{in_sync(state)} with {a.target}")
             return 0
-        print(f"{len(pending)} skill(s) to sync: run with --apply")
+        print(f"{len(to_sync)} skill(s) to sync: run with --apply")
         return 1
-    return _apply(state, pending, a.target, a.allow_worktree)
+    return _apply(state, a.target, a.allow_worktree)
 
 
-def _apply(state: dict[str, str], pending: list[str], target: str, allow_worktree: bool = False) -> int:
+def _apply(state: dict[str, str], target: str, allow_worktree: bool = False) -> int:
     try:
         broken = {n: missing_code(ROOT, skill_doc(os.path.join(SOURCE, n, "SKILL.md"))) for n, st in state.items()
-                  if st != "retired"}
+                  if st not in ("retired", "foreign")}
     except ImportError as e:
         print(f"ERROR: {e}: run `pip install -r requirements.txt` first (nothing was copied)", file=sys.stderr)
         return 2
@@ -243,13 +270,11 @@ def _apply(state: dict[str, str], pending: list[str], target: str, allow_worktre
               "worktree. Nothing was copied. Merge to main and sync from the main checkout, or pass --allow-worktree "
               "if this is on purpose.", file=sys.stderr)
         return 2
-    done = apply(state, SOURCE, target) if pending else []
-    previous = read_record(target) or {}
-    # the names this framework installed over time, so a later retirement removes only its own skills
-    record["installed_before"] = sorted(set(previous.get("installed_before") or []) | set(previous.get("skills") or {})
-                                        | set(record["skills"]))
+    done = apply(state, SOURCE, target)
+    # record["skills"] (name and hash) is the proof a later retirement needs. A list of every name installed over time
+    # is not kept: it made a skill the user created later, with a retired name, look like ours
     write_record(target, record)
-    print(f"applied to {target}: {', '.join(done)}" if done else f"{len(state)} skill(s) in sync with {target}")
+    print(f"applied to {target}: {', '.join(done)}" if done else f"{in_sync(state)} with {target}")
     print(f"recorded as their source: {record['root']} (branch {record['branch']}, commit {record['commit']}"
           f"{', uncommitted changes' if record['dirty'] else ''})")
     if record.get("uncommitted"):

@@ -252,5 +252,5 @@ if __name__ == "__main__":
         _s.reconfigure(encoding="utf-8", errors="replace")
     here = os.path.dirname(os.path.abspath(__file__))
     dest = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "workbook", "demo-plan.xlsx")
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     print(build(dest))

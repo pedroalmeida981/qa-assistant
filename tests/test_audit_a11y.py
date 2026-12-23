@@ -6,11 +6,14 @@ of the configuration. No browser nor network: uses a fictional results.json of t
 python -m unittest discover -s tests   (from the root of qa-assistant)
 """
 
+import contextlib
+import io
 import os
 import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, "scripts"), os.path.join(ROOT, "src")]
@@ -112,6 +115,20 @@ class Classify(unittest.TestCase):
                               "error": "qa-audit: login not confirmed"}], "WCAG 2.1 AA")
         self.assertTrue(all("login failed" in p["error"] for p in rep["pages"]))
 
+    def test_a_page_whose_module_failed_is_not_audited_with_zero_violations(self):
+        doc = {**RESULT, "errors": [{"module": "accessibility", "url": HOME, "message": "TimeoutError: axe"},
+                                    {"module": "security", "url": NEW, "message": "x"},
+                                    {"module": "accessibility", "url": "", "message": "KeyError: end"}]}
+        rep = a11y.classify([{"group": GROUP, "code": 4, "result": doc, "error": "accessibility failed"}], "WCAG 2.1 AA")
+        home = rep["pages"][0]
+        self.assertIn("TimeoutError: axe", home["error"])
+        self.assertEqual(home["wcag_violations"], [])
+        self.assertIn("KeyError: end", " ".join(rep["notes"]))
+
+    def test_exit_4_is_an_audit_not_completed_whatever_the_reason(self):
+        rep = a11y.classify([{"group": GROUP, "code": 4, "result": None, "error": "internal error: x"}], "WCAG 2.1 AA")
+        self.assertEqual(rep["pages"][0]["error"], "the audit could not be completed: internal error: x")
+
     def test_the_engines_notes_and_browser(self):
         self.assertEqual(self.rep["browser"], "chromium 153")
         self.assertIn("auth: logged in (form) at /account; one attempt", self.rep["notes"])
@@ -121,6 +138,24 @@ class Classify(unittest.TestCase):
         self.assertTrue(any(ln.startswith("new: NOT AUDITED") for ln in lines), lines)
         self.assertTrue(any("color-contrast [1.4.3 AA] x3" in ln for ln in lines), lines)
         self.assertTrue(any("reflow [1.4.10] to confirm" in ln for ln in lines), lines)
+
+    def test_a_hash_route_never_gets_the_result_of_the_page_without_it(self):
+        pages = [{"name": n, "url": u, "login": False} for n, u in
+                 (("home", HOME), ("root", HOME + "#/"), ("cart", HOME + "#/cart"), ("bang", HOME + "#!orders"), ("part", HOME + "#news"))]
+        rep = a11y.classify([{"group": {"login": False, "target": HOME, "pages": pages}, "code": 0, "result": RESULT, "error": ""}],
+                            "WCAG 2.1 AA")
+        p = {x["name"]: x for x in rep["pages"]}
+        for name in ("cart", "bang"):
+            self.assertIn("route after the #", p[name]["error"] or "", name)
+            self.assertEqual(p[name]["wcag_violations"], [])
+        for name in ("home", "root", "part"):
+            self.assertIsNone(p[name]["error"], name)
+
+    def test_two_pages_that_only_differ_after_the_hash_are_not_the_same_page(self):
+        pages = [{"name": n, "url": HOME + n, "login": False} for n in ("#cart", "#help")]
+        rep = a11y.classify([{"group": {"login": False, "target": HOME, "pages": pages}, "code": 0, "result": RESULT, "error": ""}],
+                            "WCAG 2.1 AA")
+        self.assertTrue(all("route after the #" in (p["error"] or "") for p in rep["pages"]), rep["pages"])
 
 
 class Configuration(unittest.TestCase):
@@ -213,6 +248,28 @@ class Configuration(unittest.TestCase):
                 cfg = config.build(None, g["engine"])
                 self.assertTrue(cfg["crawl"]["audit_error_pages"])
                 self.assertEqual(auth.validate(cfg, environ=env), [])
+
+    def test_a_malformed_configuration_is_exit_2_and_never_a_traceback(self):
+        page_ = '[{name: a, url: "https://x"}]'
+        for yml in ("- a list\n", "accessibility: [unclosed", "accessibility: text\n", "accessibility:\n  pages: text\n",
+                    "accessibility:\n  pages: [text]\n", "accessibility:\n  pages: [{name: a, url: 5}]\n",
+                    'accessibility:\n  pages: [{name: a, url: "http://[x"}]\n',
+                    f"accessibility:\n  timeout_ms: soon\n  pages: {page_}\n", f"accessibility:\n  standard: [a]\n  pages: {page_}\n",
+                    'accessibility:\n  login: text\n  pages: [{name: a, url: "https://x", login: true}]\n'):
+            with self.subTest(yml=yml):
+                self.write(yml)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(a11y.main([self.tmp.name]), 2)
+                self.assertIn("ERROR", err.getvalue())
+
+    def test_only_hash_routes_run_no_engine_and_are_not_audited(self):
+        self.write('accessibility:\n  pages: [{name: cart, url: "https://shop.demo/#/cart"}]\n')
+        out = io.StringIO()
+        with mock.patch.object(a11y, "engine_installed", return_value=True), \
+                mock.patch.object(a11y, "run_engine", side_effect=AssertionError("nothing to run")), contextlib.redirect_stdout(out):
+            self.assertEqual(a11y.main([self.tmp.name]), 3)
+        self.assertIn("cart: NOT AUDITED", out.getvalue())
 
 
 if __name__ == "__main__":

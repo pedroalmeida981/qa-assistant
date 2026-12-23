@@ -10,21 +10,23 @@ project.yaml pins (exit 0 ready, 1 not ready). It never installs: an install is 
 `run` runs one CLI command from `<workspace>/e2e` with the CLI that is installed there (never `npx`, so a command can
 never fetch `@latest`), and:
 
-- puts it in its own session (`-s=qa-<workspace folder>`; `--session` changes the name), with the browser profile in
-  memory: `--persistent`, `show --host`, `install` and `kill-all` are refused;
+- puts it in the workspace's own session (`-s=qa-<project>-<id>`, `id` from the folder's full path; `--session` changes
+  the name), with the browser profile in memory: `--persistent`, `show --host`, `install` and `kill-all` are refused;
 - refuses `run-code` and `eval` (arbitrary code in the page) unless `--allow-eval` says the user approved it;
 - replaces `{{NAME}}` in the arguments with the value of NAME from the workspace's `.env`, so the assistant types a
   credential's name and never reads its value; a NAME that is not in `.env` stops the command;
-- redacts every `.env` secret in the output (common.Redactor) and in the files the command writes;
+- redacts every `.env` secret in the output (common.Redactor) and in the file the command writes, also one the caller
+  names with `--filename`;
 - gives `snapshot`, `screenshot` and `pdf` a name in `<workspace>/evidence/<batch>/cli/` (`NNN-<command>.<ext>`), and
   prints the path to hand to `run_log.py add --evidence`.
 
-Exit codes: 0 the command ran (the CLI's own code is shown), 1 not ready or the CLI failed, 2 refused or wrong usage.
+Exit codes: 0 the command ran, 1 not ready, or the CLI failed or did not end in TIMEOUT_S seconds, 2 refused or wrong usage.
 """
 from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -39,6 +41,7 @@ from pw_cli_rules import BIN, PACKAGE, command_of, refusal
 
 FILE_COMMANDS = {"snapshot": "md", "screenshot": "png", "pdf": "pdf"}
 PLACEHOLDER = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
+TIMEOUT_S = 600       # a command answers in seconds: past this it hangs (`show` keeps the dashboard open and has no limit)
 SESSION_FLAG = re.compile(r"^(-s(=.*)?|--session(=.*)?)$")
 
 
@@ -94,6 +97,17 @@ def fill_placeholders(args: list[str], env: dict[str, str]) -> tuple[list[str], 
     return [PLACEHOLDER.sub(one, a) for a in args], sorted(set(missing))
 
 
+def session_name(workspace: str) -> str:
+    """The workspace's own CLI session. The standard folder is <project>/repo/, so the folder's name alone would be the
+    same for every project, and with it the browser and its login: the project's name, and an id of the full path."""
+    path = os.path.realpath(workspace)
+    name = os.path.basename(path)
+    if name.casefold() == "repo":
+        name = os.path.basename(os.path.dirname(path))
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:24].strip("-")
+    return f"qa-{slug or 'workspace'}-{hashlib.sha256(path.casefold().encode('utf-8')).hexdigest()[:8]}"
+
+
 def with_session(args: list[str], session: str) -> list[str]:
     if any(SESSION_FLAG.match(a) for a in args):
         return list(args)
@@ -122,8 +136,17 @@ def with_evidence_name(args: list[str], folder: str) -> tuple[list[str], str | N
     return [*args, f"--filename={path}"], path
 
 
-def redact_file(path: str, redactor: common.Redactor) -> None:
-    if not path.endswith((".md", ".txt", ".json", ".yml", ".yaml")) or not os.path.isfile(path):
+def named_file(args: list[str], cwd: str) -> str | None:
+    """The file the caller named with --filename (relative to the folder the CLI runs from)."""
+    for i, a in enumerate(args):
+        value = a.split("=", 1)[1] if a.startswith("--filename=") else args[i + 1] if a == "--filename" and i + 1 < len(args) else ""
+        if value:
+            return os.path.join(cwd, value)
+    return None
+
+
+def redact_file(path: str, redactor: common.Redactor, text_file: bool = False) -> None:
+    if not (text_file or path.endswith((".md", ".txt", ".json", ".yml", ".yaml"))) or not os.path.isfile(path):
         return
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
@@ -149,14 +172,25 @@ def run(workspace: str, args: list[str], batch: str | None, session: str | None,
         print(f"REFUSED: {', '.join('{{' + n + '}}' for n in missing)} not in the workspace's .env "
               "(the name only, never the value)", file=sys.stderr)
         return 2
-    name = session or f"qa-{os.path.basename(os.path.normpath(workspace))}"
+    name = session or session_name(workspace)
     batch = batch or datetime.date.today().strftime("cli_%Y-%m-%d")
     folder = common.workspace_path(workspace, "evidence", batch, "cli")
+    given = named_file(args, e2e_dir(workspace))
     args, saved = with_evidence_name(args, folder)
     if saved:
         os.makedirs(folder, exist_ok=True)
     cmd = [binary(workspace), *with_session(args, name)]
-    done = runner(cmd, cwd=e2e_dir(workspace), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    command = command_of(args)
+    try:
+        done = runner(cmd, cwd=e2e_dir(workspace), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      timeout=None if command == "show" else TIMEOUT_S)
+    except subprocess.TimeoutExpired:       # its text has the command, credentials included: not shown
+        print(f"`{BIN} {command}` did not end in {TIMEOUT_S} seconds and was stopped: close the session (`close`) and "
+              "try once more; if it repeats, the case is Blocked (tool)", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"NOT READY: the CLI in {e2e_dir(workspace)} does not start ({type(e).__name__})", file=sys.stderr)
+        return 1
     redactor = common.Redactor(env)
     for stream, out in ((done.stdout, sys.stdout), (done.stderr, sys.stderr)):
         if stream:
@@ -164,6 +198,8 @@ def run(workspace: str, args: list[str], batch: str | None, session: str | None,
     if saved and os.path.isfile(saved):
         redact_file(saved, redactor)
         print(f"Evidence: {os.path.relpath(saved, workspace)}")
+    if given:
+        redact_file(given, redactor, text_file=command == "snapshot")
     return 0 if done.returncode == 0 else 1
 
 
@@ -187,16 +223,26 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("run", help="run one CLI command: pw_cli.py run <workspace> [options] -- <command ...>")
     r.add_argument("workspace")
     r.add_argument("--batch", help="evidence/<batch>/cli/ (default cli_<today>)")
-    r.add_argument("--session", help="CLI session name (default qa-<workspace folder>)")
+    r.add_argument("--session", help="CLI session name (default: the workspace's own, qa-<project>-<id>)")
     r.add_argument("--allow-eval", action="store_true", help="the user approved run-code / eval")
     args = ap.parse_args(argv)
     workspace = os.path.abspath(args.workspace)
-    if args.action == "check":
-        return check(workspace)
-    if not rest:
+    if args.action == "run" and not rest:
         print("usage: pw_cli.py run <workspace> -- <playwright-cli command ...>", file=sys.stderr)
         return 2
-    return run(workspace, rest, args.batch, args.session, args.allow_eval)
+    try:
+        if args.action == "check":
+            return check(workspace)
+        return run(workspace, rest, args.batch, args.session, args.allow_eval)
+    except common.OutsideWorkspace as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError:
+        print(f"NOT READY: the .env of {workspace} is not UTF-8 text", file=sys.stderr)
+        return 1
+    except (FileNotFoundError, common.ProjectError) as e:
+        print(f"NOT READY: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

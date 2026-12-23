@@ -206,6 +206,18 @@ class Summary(unittest.TestCase):
         self.assertEqual(dict(info["reasons"]), {"a planned reason": 1})
         self.assertEqual(len(info["bad"]), 1)
 
+    def test_an_ok_printed_after_the_result_does_not_hide_the_failure(self):
+        code, out, _, _ = run(FAIL_LOG + "OK\n")
+        self.assertEqual(code, 1)
+        self.assertIn("failed or errored: 2", out)
+
+    def test_the_result_is_the_last_runs_not_one_a_test_printed(self):
+        self.assertEqual(run(FAIL_LOG + OK_LOG)[0], 0)          # a test that runs a small suite of its own prints first
+        code, out, _, _ = run(SKIP_LOG + FAIL_LOG.replace(", errors=1", ""))
+        self.assertEqual(code, 1)
+        self.assertIn("failed or errored: 1", out)
+        self.assertEqual(run(OK_LOG + "Ran 3 tests in 0.1s\n")[0], 1)       # cut before its result
+
 
 class KnownFailures(unittest.TestCase):
     """Windows: the whole suite fails some tests that are known. The summary lists them apart from the new ones, but

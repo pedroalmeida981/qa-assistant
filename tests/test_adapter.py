@@ -11,7 +11,11 @@ import sys
 import tempfile
 import unittest
 
+import openpyxl
 import yaml
+from openpyxl.styles import Font
+from openpyxl.worksheet.formula import ArrayFormula
+from openpyxl.worksheet.table import Table
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "tests", "golden")]
@@ -19,7 +23,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "tests", "golden")]
 from build_fixture import build
 
 from adapters.excel import ExcelAdapter, InvalidBatch, load_batch
-from adapters.excel.base import batch_hash
+from adapters.excel.base import ConfigError, batch_hash
 
 with open(os.path.join(ROOT, "adapters", "excel", "example.yaml"), encoding="utf-8") as _f:
     CFG = yaml.safe_load(_f)
@@ -29,7 +33,7 @@ def item(tc="TC-SHOP-001", status="Pass", **extra):
     return {"tc": tc, "status": status, "actual_result": "obs", "new_defect": None, **extra}
 
 
-class ValidateBatch(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         build(os.path.join(self.tmp.name, CFG["file"]))
@@ -48,6 +52,8 @@ class ValidateBatch(unittest.TestCase):
         self.assertEqual(self.ad.progress_summary(), before)
         self.assertEqual(self.ad.applied_batches(), [])
 
+
+class ValidateBatch(Fixture):
     def test_valid_batch(self):
         self.assertEqual(self.ad.validate_batch([item(), item("TC-ACCOUNT-001", "Fail")]), [])
 
@@ -87,8 +93,9 @@ class ValidateBatch(unittest.TestCase):
     def test_an_existing_bug_adds_a_note(self):
         r = self.ad.apply_batch([item("TC-SHOP-004", "Fail", bug="BUG-1")], label="[t]")
         self.assertEqual(r["new_defects"], [])
-        row = self.ad.cases_with_status("Fail")["Shop"]
-        notes = next(x for x in row if x["ID"] == "TC-SHOP-004")["Notes"]
+        row = next(x for x in self.ad.case_rows()["Shop"] if x["ID"] == "TC-SHOP-004")
+        self.assertEqual(row["Status"], "Fail")
+        notes = row["Notes"]
         self.assertTrue(str(notes).endswith("[t] Linked defect: BUG-1."), notes)
 
     def test_extra_keys_are_ignored(self):
@@ -199,6 +206,162 @@ class ReadBatch(unittest.TestCase):
         with self.assertRaises(InvalidBatch) as cm:
             load_batch(path)
         self.assertIn("migrate_workspace.py", str(cm.exception))
+
+
+class Sheets(Fixture):
+    """What a batch writes in the sheets of a workbook as people keep it (audit of 23.12.2026)."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.tmp.name, CFG["file"])
+
+    def reload(self, change=None):
+        if change:
+            wb = openpyxl.load_workbook(self.path)
+            change(wb)
+            wb.save(self.path)
+        self.ad.load()
+
+    def cell(self, sheet, where):
+        return self.ad.wb[sheet][where]
+
+    def test_a_text_that_begins_like_a_formula_or_an_error_stays_text(self):
+        new = {"title": "=IMPORTXML(1)", "description": "#N/A", "priority": "P1"}
+        self.ad.apply_batch([item(status="Fail", actual_result="= 3 items shown, expected 4", new_defect=new),
+                             item("TC-SHOP-002", actual_result="#N/A"), item("TC-ADMIN-001", actual_result="=1+1")])
+        self.ad.regenerate_active_defects()
+        self.ad.save()
+        self.ad.load()
+        for sheet, where, text in (("Shop", "D2", "= 3 items shown, expected 4"), ("Shop", "D3", "#N/A"),
+                                   ("Defects", "B5", "=IMPORTXML(1)"), ("Defects", "C5", "#N/A")):
+            cell = self.cell(sheet, where)
+            self.assertEqual((cell.value, cell.data_type), (text, "s"), where)
+        view = [c for row in self.ad.wb["Open Defects"].iter_rows(min_row=4) for c in row if c.value == "=IMPORTXML(1)"]
+        self.assertEqual([c.data_type for c in view], ["s"])
+
+    def test_a_number_or_a_date_keeps_its_type(self):
+        self.ad.apply_batch([item(actual_result=3)])
+        self.assertEqual((self.cell("Shop", "D2").value, self.cell("Shop", "D2").data_type), (3, "n"))
+
+    def test_a_text_longer_than_a_cell_is_refused_and_names_the_length(self):
+        self.refused([item(actual_result="x" * 40000)], "40000 characters")
+        self.refused([item(actual_result="\U0001F600" * 16384)], "32768 characters")     # Excel counts UTF-16 units
+        self.assertEqual(self.ad.validate_batch([item(actual_result="x" * 32767)]), [])
+
+    def test_notes_that_would_no_longer_fit_are_refused_and_name_the_cell(self):
+        self.reload(lambda wb: wb["Shop"].__setitem__("E2", "n" * 32760))
+        self.refused([item(status="Fail", new_defect={"title": "t", "priority": "P1"})], "'Shop'!E2")
+
+    def test_values_a_cell_cannot_hold_are_refused(self):
+        self.refused([item(actual_result="\x1b[31mred")], "control character (U+001B")
+        self.refused([item(actual_result=["a"])], "'actual_result' is a list")
+        self.refused([item(actual_result=float("nan"))], "is nan")
+        self.refused([item(status="Fail", new_defect={"title": {"a": 1}, "priority": "P1"})], "new_defect.title is a dict")
+
+    def test_a_merged_result_cell_is_refused(self):
+        self.reload(lambda wb: wb["Shop"].merge_cells("D2:D3"))
+        self.refused([item("TC-SHOP-002")], "'Shop'!D3 is inside a merged range")
+
+    def test_the_row_of_a_new_defect_must_be_empty(self):
+        defect = [item(status="Fail", new_defect={"title": "t", "priority": "P1"})]
+        self.reload(lambda wb: wb["Defects"].__setitem__("B5", "LEGEND: agreed with the client"))
+        self.refused(defect, "'Defects' row 5 is not empty (B5: 'LEGEND")
+
+        def formatted(wb):
+            wb["Defects"]["B5"] = None
+            wb["Defects"]["B5"].font = Font(bold=True)
+            wb["Defects"]["G5"] = "New"             # the initial status, filled in beforehand
+        self.reload(formatted)
+        self.assertEqual(self.ad.apply_batch(defect)["new_defects"], ["BUG-4"])
+
+    def test_a_column_prepared_for_the_rows_to_come_is_empty(self):
+        def array(ws, r):
+            ws[f"K{r}"] = ArrayFormula(f"K{r}", f"=SUM(A{r}:B{r})")
+        fills = {"unticked": lambda ws, r: ws.__setitem__(f"K{r}", False), "blank": lambda ws, r: ws.__setitem__(f"K{r}", " "),
+                 "numbered": lambda ws, r: ws.__setitem__(f"K{r}", r - 1), "same": lambda ws, r: ws.__setitem__(f"K{r}", "Medium"),
+                 "formula": lambda ws, r: ws.__setitem__(f"K{r}", f"=A{r}&1" if r != 4 else "by hand"), "array": array}
+        for name, fill in fills.items():
+            for last in (5, 12):            # the prepared rows end right here, or go on
+                if name == "formula" and last == 5:
+                    continue                # one formula alone, under a cell written by hand: nothing says what it is
+                with self.subTest(name, last=last):
+                    self.tearDown()
+                    self.setUp()
+                    self.reload(lambda wb, fill=fill, last=last: (wb["Defects"].__setitem__("K1", "Extra"),
+                                                                  [fill(wb["Defects"], r) for r in range(2, last + 1)]))
+                    done = self.ad.apply_batch([item(status="Fail", new_defect={"title": "t", "priority": "P1"})])
+                    self.assertEqual(done["new_defects"], ["BUG-4"])
+
+    def test_a_total_under_the_register_is_still_refused(self):
+        def total(wb):
+            wb["Defects"]["K5"] = "=COUNTA(A2:A4)"
+        self.reload(total)
+        self.refused([item(status="Fail", new_defect={"title": "t", "priority": "P1"})], "'Defects' row 5 is not empty (K5")
+
+    def test_a_repeated_header_is_refused_only_when_the_configuration_uses_it(self):
+        self.reload(lambda wb: (wb["Shop"].__setitem__("H1", "Comment"), wb["Shop"].__setitem__("I1", "Comment")))
+        with self.assertRaises(ConfigError) as cm:
+            self.reload(lambda wb: wb["Shop"].__setitem__("J1", "Status"))
+        self.assertIn("'Shop': the header 'Status' appears 2 times", str(cm.exception))
+
+    def test_a_formula_column_of_the_defects_is_a_reference_in_the_view(self):
+        def change(wb):
+            ws = wb["Defects"]
+            ws["K1"] = "Age"
+            for r in range(2, 5):
+                ws[f"K{r}"] = f'=A{r}&"-age"'
+            wb["Open Defects"]["H3"] = "Age"
+        self.reload(change)
+        self.ad.regenerate_active_defects()
+        ws = self.ad.wb["Open Defects"]
+        rows = {ws.cell(r, 1).value: ws.cell(r, 8).value for r in range(4, ws.max_row + 1)}
+        self.assertEqual(rows, {"BUG-1": "='Defects'!K2", "BUG-3": "='Defects'!K4"})
+
+    def test_the_view_keeps_its_style_after_a_time_with_no_open_defect(self):
+        status = {r: self.cell("Defects", f"G{r}").value for r in range(2, 5)}
+        for r in status:
+            self.cell("Defects", f"G{r}").value = "Resolved"
+        self.ad.regenerate_active_defects()
+        for r, value in status.items():
+            self.cell("Defects", f"G{r}").value = value
+        self.ad.regenerate_active_defects()
+        self.assertTrue(self.cell("Open Defects", "A4").font.bold)
+        self.assertTrue(self.cell("Open Defects", "A5").font.bold)
+
+    def test_a_merged_range_in_the_rows_of_the_view_does_not_hide_a_value(self):
+        self.reload(lambda wb: wb["Open Defects"].merge_cells("A5:B5"))
+        self.ad.regenerate_active_defects()
+        self.assertEqual(self.ad.wb["Open Defects"].merged_cells.ranges, set())
+        self.assertIsNotNone(self.cell("Open Defects", "B5").value)
+
+    def test_an_excel_table_grows_with_the_new_defect(self):
+        self.reload(lambda wb: wb["Defects"].add_table(Table(displayName="Bugs", ref="A1:J4")))
+        self.ad.apply_batch([item(status="Fail", new_defect={"title": "t", "priority": "P1"})])
+        self.assertEqual(self.ad.wb["Defects"].tables["Bugs"].ref, "A1:J5")
+
+    def test_a_file_that_is_not_a_workbook_is_a_configuration_error(self):
+        with open(self.path, "wb") as f:
+            f.write(b"not a workbook")
+        with self.assertRaises(ConfigError) as cm:
+            self.ad.load()
+        self.assertIn("could not be read (BadZipFile", str(cm.exception))
+
+    def test_an_excel_section_with_a_wrong_type_is_a_configuration_error(self):
+        cfg = copy.deepcopy(CFG)
+        cfg["cases"] = ["Shop"]
+        with self.assertRaises(ConfigError):
+            ExcelAdapter.from_dict(cfg, base_dir=self.tmp.name)
+
+    def test_an_unreadable_run_log_is_not_called_missing(self):
+        os.makedirs(os.path.join(self.tmp.name, "runs"))
+        with open(os.path.join(self.tmp.name, "runs", "batch_01.json"), "w", encoding="utf-8") as f:
+            f.write("{")
+        detail = self.ad.row_origin({"batch_id": "batch_01", "hash": "x"})["detail"]
+        self.assertIn(os.path.join("runs", "batch_01.json") + " could not be read (JSONDecodeError)", detail)
+
+    def test_a_batch_of_hundreds_of_results_leaves_its_keys_to_the_run_log(self):
+        self.ad._record_write(hash="h", batch_id="big", result_keys="k" * 40000)
+        self.assertIsNone(self.ad.applied_batches()[-1]["result_keys"])
 
 
 if __name__ == "__main__":

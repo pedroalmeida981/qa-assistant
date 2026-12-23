@@ -110,6 +110,73 @@ def step(wf, job, prefix):
     raise KeyError(prefix)
 
 
+@unittest.skipIf(sys.platform == "win32" or not shutil.which("git"), "the bash blocks of a Linux runner")
+class PushTheBranch(unittest.TestCase):
+    """The step that pushes only the project's files, on names with spaces and accents (no LibreOffice needed)."""
+
+    BOOK = "test plan/Plano de testes ção.xlsx"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp, self.ws, self.remote = tmp.name, os.path.join(tmp.name, "ws"), os.path.join(tmp.name, "remote.git")
+        self.block = step(load()[1], "apply", "Push a new branch")
+
+    def repository(self, project, *files):
+        for name, text in [("project.yaml", project), *((f, "before") for f in files)]:
+            self.write(name, text)
+        for cmd in (["init", "-q", "-b", "main", self.ws], ["init", "-q", "--bare", self.remote],
+                    [*GIT_ID, "-C", self.ws, "add", "-A"], [*GIT_ID, "-C", self.ws, "commit", "-q", "-m", "base"],
+                    ["-C", self.ws, "remote", "add", "origin", self.remote]):
+            subprocess.run(["git", *cmd], check=True, capture_output=True)
+
+    def write(self, name, text):
+        path = os.path.join(self.ws, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def push(self):
+        env = {**os.environ, "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"], "WS": self.ws,
+               "QA": ROOT, "BATCH": "batch_a", "EXPECT": "", "GITHUB_RUN_ID": "77", "GITHUB_REPOSITORY": "o/r",
+               "GITHUB_STEP_SUMMARY": os.path.join(self.tmp, "summary.md")}
+        r = subprocess.run(["bash", "-e", "-c", self.block], capture_output=True, text=True, env=env, check=False, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def pushed(self):
+        return [x for x in out_of("git", "-C", self.remote, "-c", "core.quotePath=false", "show", "-z", "--name-only",
+                                  "--format=", "qa-apply/batch_a-77").split("\0") if x.strip()]
+
+    def test_a_workbook_with_spaces_and_accents_is_pushed(self):
+        self.repository(f"tracker: excel\nexcel: {{file: '{self.BOOK}'}}\n", self.BOOK)
+        self.write(self.BOOK, "after")
+        rc, out = self.push()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.pushed(), [self.BOOK])
+
+    def test_another_file_with_spaces_still_blocks_the_push(self):
+        self.repository(f"tracker: excel\nexcel: {{file: '{self.BOOK}'}}\n", self.BOOK, "runs/a b.json")
+        self.write(self.BOOK, "after")
+        self.write("runs/a b.json", "after")
+        rc, out = self.push()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("unexpected files changed", out)
+        self.assertIn("runs/a b.json", out)
+        self.assertEqual(out_of("git", "-C", self.remote, "for-each-ref"), "")
+
+    def test_the_tracker_folder_and_nothing_changed(self):
+        self.repository("tracker: jira\n", "tracker/cases.json", "tracker/old.json")
+        rc, out = self.push()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("the apply changed nothing", out)
+        self.write("tracker/sent/batch a.json", "new")
+        self.write("tracker/cases.json", "after")
+        os.remove(os.path.join(self.ws, "tracker", "old.json"))
+        rc, out = self.push()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.pushed(), ["tracker/cases.json", "tracker/old.json", "tracker/sent/batch a.json"])
+
+
 @unittest.skipUnless(has_libreoffice(), "needs LibreOffice (runs in the CI's tests job)")
 @unittest.skipIf(sys.platform == "win32", "the bash blocks of a Linux runner")
 class EndToEnd(unittest.TestCase):

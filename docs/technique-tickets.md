@@ -1,7 +1,7 @@
 # Ticket analysis technique
 
 > **Layer 2 — Technique for `/analyze-ticket`**
-> Version 1.2 · 2026-11-12 · Plan, phases 14 and 15; Linear (read only) in 1.2. Reads Azure DevOps, Jira and Linear, works out what changed since the last check, and keeps the result in the workspace. 1.1 (15.1 to 15.3): an explicit order of the checks, so an old analysis never rewinds the current state; one row per scope in `context.md`; a structured verification prompt, shown in Markdown; honest coverage of what was only listed; the impact on existing cases. 1.2: Linear as a source (section 4.4), fields a source says it cannot give or gave only in part (`unavailable`, `partial`) never compared as values, and a check whose fields came back in part is partial, not failed.
+> Version 1.3 · 2026-12-23 · Plan, phases 14 and 15; Linear (read only) in 1.2. Reads Azure DevOps, Jira and Linear, works out what changed since the last check, and keeps the result in the workspace. 1.1 (15.1 to 15.3): an explicit order of the checks, so an old analysis never rewinds the current state; one row per scope in `context.md`; a structured verification prompt, shown in Markdown; honest coverage of what was only listed; the impact on existing cases. 1.2: Linear as a source (section 4.4), fields a source says it cannot give or gave only in part (`unavailable`, `partial`) never compared as values, and a check whose fields came back in part is partial, not failed. 1.3 (audit): who is in a scope and who left it, a refused query, one memory per Jira key, the shapes of Jira's custom fields, keys of a change per ticket, redaction, and unusable files said with exit 4.
 >
 > Project agnostic: the examples use the fictional **Demo Shop**. Subordinate to `methodology.md`. The engine is `adapters/tickets/`, driven by `python -m adapters.tickets <workspace> …`.
 
@@ -58,11 +58,13 @@ tickets:
     link_fields: ["Ticket"]                 # (opt.) columns (Excel) or keys (tracker/cases.json) that name a case's ticket (section 6.1)
 ```
 
-Without `tickets:`, and with `tracker: jira` or `azure-devops`, the tracker's section is used as one API source with the service's name as its id, and no scopes. With neither, the command stops and names what is missing. `scripts/validate_project.py` validates the section when present.
+Without `tickets:`, and with `tracker: jira` or `azure-devops`, the tracker's section is used as one API source with the service's name as its id, and no scopes. With neither, or when that section lacks what a source needs (`site`, `user_var`…), the command stops and names what is missing (exit 4). `scripts/validate_project.py` validates the section when present.
 
 `python -m adapters.tickets <workspace> sources [--online]` lists sources, scopes and which credentials are set (names only); `--online` also asks the tracker who the token belongs to, because `@Me` and `currentUser()` mean **that** identity. Without `--online` nothing is contacted and every API source says "configuration only: access not confirmed": a valid configuration is never presented as access (the same line in `validate_project.py --environment`). With Linear, `--online` also says whether the key belongs to the workspace of `workspace_url` and reaches every team of `team_keys`.
 
 **Ambiguity stops.** A key such as `DS-12` with a Jira source and a Linear source that may both hold it (the same prefix, or a source of the other service that declares no prefix), a bare `123` with two Azure DevOps sources, a `current_iteration` that finds zero or two iterations, a "my tickets" with no configured scope: exit 2 or 4 with the candidates. The skill asks; it proposes a scope for the user to confirm and never adds one by itself.
+
+A Jira or Linear key is the same ticket in any case: `ds-12`, in a link or after `<source>:`, is `DS-12`. With two Jira sources on one site, a link goes to the source whose `project_key` is the key's prefix.
 
 ## 3. Common flow
 
@@ -76,7 +78,7 @@ Inputs: a link, an id or key, `<source>:<id>`, several of them, `--scope <name>`
 
 ### 3.1 Expansion
 
-From a root the engine follows: the **parent** (up to `max_depth`), the parent's **children** (so a Task brings its PBI and the sibling BE/FE/QA tasks and bugs), the root's own children, and the root's direct **relations** (blocks, blocked-by, tested-by, related, duplicate). The related items' own relations are not followed. A visited set stops cycles, and `max_items` bounds the read. Everything not followed is listed in `omitted`, with its reason: `max-depth`, `not-followed`, `not-expanded` (a collect with `--no-expand`, or a scope without expansion: the relations are listed, not read), `max-items`, `not-provided`, `external`. A change in a child (a task Done, a new comment on it) does not change the parent's revision: a check that did not expand says so.
+From a root the engine follows: the **parent** (up to `max_depth`), the parent's **children** (so a Task brings its PBI and the sibling BE/FE/QA tasks and bugs), the root's own children, and the root's direct **relations** (blocks, blocked-by, tested-by, related, duplicate). The related items' own relations are not followed. A visited set stops cycles, and `max_items` bounds the read. Everything not followed is listed in `omitted`, with its reason: `max-depth`, `not-followed`, `not-expanded` (a collect with `--no-expand`, or a scope without expansion: the relations are listed, not read), `max-items`, `not-provided`, `external` (another host, or another organisation of `dev.azure.com`). When an item has several reasons, `max-items` and `not-provided` win: it should have been read, and the check is partial. A change in a child (a task Done, a new comment on it) does not change the parent's revision: a check that did not expand says so.
 
 A scope does not expand by default (the sprint is already the context): `expand: true` in the scope, or `--expand`, changes that. `--no-expand` disables it for tickets.
 
@@ -88,8 +90,8 @@ Each ticket has one status per component (`fields`, `comments`, `history`, `rela
 |---|---|
 | `complete` | read to the end |
 | `partial` | some pages read, or a limit reached |
-| `failed` | network or server error |
-| `denied` | authentication or permission refused |
+| `failed` | network or server error, or an answer that is not the JSON expected (a sign-in page) |
+| `denied` | authentication or permission refused, or a redirect (usually to a sign-in page): it is never followed, so the credential goes nowhere else |
 | `not_found` | 404: deleted **or** without permission, the source does not say which |
 | `unsupported` | the service or this access gives no way to read it |
 | `not_read` | not attempted, or not provided by the browser route |
@@ -109,11 +111,13 @@ Both services use the existing API classes of `adapters/azure_devops/api.py` and
 
 ### 4.1 Azure DevOps
 
-Work item `?$expand=all`, comments (`7.1-preview.4`, `order=desc`, `includeDeleted=true`, `$expand=renderedText`, token pagination), updates (`$skip`/`$top`, the newest `max_history`), WIQL, team iterations (`$timeframe=current`), `connectionData` for the identity. `development` is `listed_only` when the work item has `ArtifactLink` relations, `complete` when it has none. Relation types are mapped: `Hierarchy-Reverse/Forward` to parent/child, `Dependency-Reverse/Forward` to blocked-by/blocks, `TestedBy-Forward/Reverse` to tested-by/tests, `AttachedFile` to an attachment, `ArtifactLink` by name to pr/commit/build/branch, `Hyperlink` to a link. `isDeleted` confirms a removed comment. A comment is read from `renderedText`, what the page shows: `text` may be Markdown with mentions as `@<GUID>`. Links are also taken from the attributes of the HTML (`href`, `src`), because a Figma link often exists only there; a real read showed it in 7 of 8 tickets. Without a valid session the service answers **203** with a sign-in page instead of a 401 (seen in a real read, 01.11.2026): an answer that is not JSON is `failed`, never an empty ticket; in the browser route, ask the user to log in.
+Work item `?$expand=all`, comments (`7.1-preview.4`, `order=desc`, `includeDeleted=true`, `$expand=renderedText`, token pagination), updates (`$skip`/`$top`, the newest `max_history`, also when there are more updates than revisions), WIQL (a flat query only: one over links, a tree or direct links, is refused with exit 4; an answer at the API's limit of ids is a `partial` listing), team iterations (`$timeframe=current`), `connectionData` for the identity. `development` is `listed_only` when the work item has `ArtifactLink` relations, `complete` when it has none. Relation types are mapped: `Hierarchy-Reverse/Forward` to parent/child, `Dependency-Reverse/Forward` to blocked-by/blocks, `TestedBy-Forward/Reverse` to tested-by/tests, `AttachedFile` to an attachment, `ArtifactLink` by name to pr/commit/build/branch, `Hyperlink` to a link. `isDeleted` confirms a removed comment. A comment is read from `renderedText`, what the page shows: `text` may be Markdown with mentions as `@<GUID>`. Links are also taken from the attributes of the HTML (`href`, `src`), because a Figma link often exists only there; a real read showed it in 7 of 8 tickets. Without a valid session the service answers **203** with a sign-in page instead of a 401 (seen in a real read, 01.11.2026): an answer that is not JSON is `failed`, never an empty ticket; in the browser route, ask the user to log in.
 
 ### 4.2 Jira
 
-Issue `?fields=*all&expand=names`, comments (`startAt`, `orderBy=-created`), changelog (the newest `max_history`), remote links, `parent = KEY` for the children of an issue above story level, `myself` for the identity. Links are also taken from ADF's marks and cards. No Xray call. The development panel (PRs, commits, builds) has no public REST API, so `development` is `unsupported`, unless the same links arrive as remote links. An edited comment is recognised by `updated`.
+Issue `?fields=*all&expand=names`, comments (`startAt`, `orderBy=-created`), changelog (the newest `max_history`), remote links, `parent = KEY` for the children of an issue above story level, `myself` for the identity. Links are also taken from ADF's marks and cards. No Xray call. The development panel (PRs, commits, builds) has no public REST API, so `development` is `unsupported`, unless the same links arrive as remote links. An edited comment is recognised by `updated`. Searches follow `nextPageToken` while there is one.
+
+A field of `fields:` (and the acceptance criteria) is read by its shape, as the page shows it: a text or an ADF document, an option (`High`; with its child, `Shop / Cart`), a user, a named item, a number, `True`/`False`, or a list of them (`Web, App`). In both services `0` and `False` are values, not nothing. A reference kept before version 1.3 read some of these as empty: the first check after it takes the new text as the reference of that field (`read_anew`) and reports no change there. A reference without `reader` holds texts read and redacted by an older version: at the same revision of the ticket no text, comment edit or link in a text is reported as changed; at another revision, the description is reported only when the ticket's history shows that it moved (or the history was not read).
 
 ### 4.3 Browser or MCP route (`access: browser`)
 
@@ -132,7 +136,7 @@ python -m adapters.tickets <workspace> ingest <bundle.json>
    "updates": {"items": [], "complete": true}}]}
 ```
 
-For Jira the keys are `issue`, `comments`, `changelog`, `remotelinks`, `children`. A comment keeps `renderedText`. A part left out is `not_read`; `"complete": false` is `partial`; `{"error": "denied|failed|not_found", "detail": "…"}` records why. The bundle goes through the same normaliser as the API, so both routes compare the same. A tool whose answers are not these REST shapes uses `{"normalized": {…}}` with the snapshot of section 5, validated. Write bundles in the scratchpad, not in the workspace: only the normalised result is kept, after redaction. Delete them afterwards.
+For Jira the keys are `issue`, `comments`, `changelog`, `remotelinks`, `children`. A comment keeps `renderedText`. A part left out is `not_read`; `"complete": false` is `partial`; `{"error": "denied|failed|not_found", "detail": "…"}` records why. The bundle goes through the same normaliser as the API, so both routes compare the same. A tool whose answers are not these REST shapes uses `{"normalized": {…}}` with the snapshot of section 5, validated. A bundle of another shape (a part that is not a map, an item without its id) is refused with its ticket named (exit 4), and nothing is recorded. Write bundles in the scratchpad, not in the workspace: only the normalised result is kept, after redaction. Delete them afterwards.
 
 Reading in the session, only with `GET` and nothing that changes data (`<org>` and `<project>` from `tickets.sources`):
 
@@ -157,7 +161,7 @@ Inputs: a key (`DS-12`, any case), `<source>:DS-12`, or a link `https://linear.a
 |---|---|---|
 | `ref` | `service: linear`, the workspace's URL key, the key's prefix (team), the identifier | an issue that moved team keeps its UUID and `custom.previous_identifiers`; the reference is per identifier |
 | `title`, `description` | `title`, `description` (Markdown, kept as written) | a null description is an empty one |
-| `acceptance_criteria` | the sections of the description under `acceptance_criteria.headings` (a Markdown heading, or a line that is only bold text), word for word, with `origin` naming the section and its lines | without headings configured: `unavailable`; headings configured but absent: empty, with `origin` saying no section was found |
+| `acceptance_criteria` | the sections of the description under `acceptance_criteria.headings` (a Markdown heading, or a line that is only bold text; never a line inside a block of code, such as `# a comment`), word for word, with `origin` naming the section and its lines | without headings configured: `unavailable`; headings configured but absent: empty, with `origin` saying no section was found |
 | `type` | the first label of `type_labels` | without `type_labels`: `unavailable` |
 | `state`, `state_category` | `state.name`; `done` for the types `completed` and `canceled` (the type in `custom.state_type`) | |
 | `reason` | — | always `unavailable`: Linear has no resolution |
@@ -168,7 +172,7 @@ Inputs: a key (`DS-12`, any case), `<source>:DS-12`, or a link `https://linear.a
 | relations | `parent`, `children`, `relations` and `inverseRelations`: `blocks` / blocked-by, `duplicate`, `related` and `similar` (as related, the label kept) | |
 | attachments, links | `attachments` (links: PRs, designs), URLs in the description and the comments; files of `uploads.linear.app` as `upload` | never opened (`content_read: false`); `development` is `unsupported` |
 
-Errors: Linear answers a refused query with HTTP 400 or 200 and `errors`, so every answer's `errors` is read. Only `RATELIMITED` (429, `Retry-After`) is documented; the rest is matched conservatively: authentication or permission -> `denied`, "not found" -> `not_found` ("or not visible to this key": a key limited to some teams cannot tell the two apart), anything else -> `failed`, never an empty ticket. A page answered with errors is `failed` or `denied` for that component, with the pages already read kept. The codes and shapes of a real answer are confirmed by the pilot and fixed here first.
+Errors: Linear answers a refused query with HTTP 400 or 200 and `errors`, so every answer's `errors` is read. Only `RATELIMITED` (429, `Retry-After`) is documented; the rest is matched conservatively: authentication or permission -> `denied`, "not found" -> `not_found` ("or not visible to this key": a key limited to some teams cannot tell the two apart), anything else -> `failed`, never an empty ticket. A page answered with errors is `failed` or `denied` for that component, with the pages already read kept. A scope's filter answered with HTTP 400 is a refused query (exit 2). The codes and shapes of a real answer are confirmed by the pilot and fixed here first.
 
 Builds: when a project's builds live elsewhere (Azure DevOps Pipelines, for instance), that place is not a ticket source: a build link in an issue is `kind: build`, listed and never read, and never proof that a change is in a build.
 
@@ -183,7 +187,7 @@ memory/tickets/<service>__<org>__<project>__<hash>__<id>.json   the reference: l
 memory/tickets/<same>.md                                        generated from the JSON; never edited by hand
 memory/checks/<YYYYMMDD-HHMMSS>.json + .md                      one dated record per check, never overwritten
 memory/checks/<id>.analysis.json + .md                          the analysis of that check, with the verification prompt; another one is <id>.analysis-2
-memory/scopes/<source>__<scope>.json                            last complete membership of a scope or query
+memory/scopes/<source>__<scope>.json                            last complete membership of a scope or query (a second name that slugifies alike gets a hash)
 context.md                                                      a managed block, between its two markers
 ```
 
@@ -205,8 +209,9 @@ The JSON is the source and the Markdown a view of it. The hash in the file name 
 Rules:
 - A component's reference moves only on a **complete** read of **that** component. A failed or partial read leaves it where it was, marks it `stale`, and a partial result is kept in `partial`, with its provenance. A full failure of one ticket changes no reference.
 - Writes are atomic (a temporary file, then a rename). A check record is never overwritten: a second check in the same second gets a suffix, and an identical repeat (same instant and content) writes nothing.
-- Everything read goes through redaction before being stored: the values of the workspace's `.env`, and patterns for tokens, passwords and login links.
-- `context.md` keeps every byte outside the block, line endings included. An inference never moves from there to a permanent rule of the project without the user (methodology §12.2).
+- Everything read goes through redaction before being stored: the values of the workspace's `.env`, and patterns for tokens, passwords (also quoted, bold, or in a name such as `DB_PASSWORD`), the login inside a URL (`https://user:…@host`) and login links. Ordinary sentences stay ("Basic authentication is required").
+- A file of the memory that is not valid JSON (often a git conflict) stops the check of its ticket with exit 4 and its path, before anything is written: restore it from git, or move it out of `memory/`. Other tickets go on, and the block says `memory file not readable`.
+- `context.md` keeps every byte outside the block, line endings included. A marker without its pair is ordinary text: the block is the end marker and the nearest start marker before it. A `context.md` that is not UTF-8 is refused before the first write. An inference never moves from there to a permanent rule of the project without the user (methodology §12.2).
 - **The block is rebuilt from the memory, not from the check being written.** It has one row per scope or request, with its newest check and analysis, so a scope never erases another; the tickets of those checks, with the state of their last complete read and what is out of date; open questions, conflicts and proposed actions. Only the newest go in: up to 5 rows, 10 tickets and 5 items per list, saying how many more exist and where (`memory/checks/`, `memory/tickets/`). The block is read on every request of the workspace, so the full history stays in `memory/`.
 - **Three dates, never mixed:** a check's `at` is the consultation; a ticket's `source_changed_at` and `source_revision` are the source's; an analysis's `analyzed_at` is when it was recorded.
 - **The order of the checks is explicit:** by `at` as an instant (a value without an offset is local time), then the sequence in the id. The newest is the current one, whatever is recorded later about an older one.
@@ -229,7 +234,9 @@ Comparison is per ticket and per component, against the last complete reference 
 - **First check:** no change is listed; the ticket's `comparison` is `first`. Old history is not presented as changes. The same holds for a component seen complete for the first time.
 - **`conclusion`:** `first`, `changes`, `no-changes` or `not-concluded`. `no-changes` is only for a complete read of everything against a complete reference; a partial read with nothing new is `not-concluded`. At the level of a check, `first-and-no-changes` says a complete read found no change where a reference existed and read some tickets for the first time.
 - A change seen in a partial read is reported with `from_partial: true`. When a later complete read confirms it, it keeps its first `detected_at` and gets `previously_detected: true`.
-- **Scope:** only a complete listing updates the membership. A ticket that left is read directly and reported as `left-scope`, with its current sprint, never as deleted; `not_found` stays unconfirmed. A changed query text is `query-changed`: the membership is not compared and a new reference starts.
+- **Scope:** only a complete listing updates the membership, and a member is a ticket of that listing: what the expansion brings is not one. A ticket that left is read directly and reported as `left-scope`, with its current sprint, never as deleted; `not_found` stays unconfirmed. One that `max_items` left unread is kept as `left_unread` and read first by the next check, which reports it. A changed query text (another sprint included) is `query-changed`: the membership is not compared, the earlier members are not read, and a new reference starts.
+- **`transient`** needs a round trip: the field left its current value and came back. A one-way change already reported by a check that could not read the history is not reported again.
+- **`key`** identifies a change of one ticket. Records of before version 1.3 had keys two tickets could share: they still resolve, and a prompt takes the change of its own ticket. A memory with those keys goes on without reporting anything again.
 
 ### 6.1 Impact on existing cases
 
@@ -325,9 +332,9 @@ Required, even when the honest answer is an empty list: `tickets`, `objective`, 
 |---|---|
 | 0 | complete, memory updated |
 | 1 | partial: read what could be read, memory updated safely; see the check's coverage |
-| 2 | ambiguity or conflict with the tracker (a refused query, several iterations): nothing recorded |
-| 3 | nothing could be read: the check records the failure, every reference preserved |
-| 4 | invalid input or configuration (including a bundle or an analysis file that cannot be opened or is not JSON): nothing read, nothing recorded |
+| 2 | ambiguity or conflict with the tracker (a refused WIQL, JQL or Linear filter, several iterations): nothing recorded |
+| 3 | nothing could be read: the check records the failure and why, every reference preserved |
+| 4 | invalid input or configuration (including a bundle or an analysis file that cannot be opened, is not JSON or has another shape, a `project.yaml`, `context.md` or memory file that cannot be used, and an analysis of a ticket whose memory is missing): nothing read, nothing recorded |
 | 5 | the memory could not be written (no space, permissions, a path over Windows' 260 characters) or another process is writing the workspace (`technique-workspaces.md` §7): the message says where or who; the next run reports the same changes |
 
 ## 9. Validation

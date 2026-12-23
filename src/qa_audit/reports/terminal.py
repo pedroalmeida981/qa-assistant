@@ -38,8 +38,10 @@ class Progress:
                          "and cannot be redacted", "yellow")
         self.c.print()
 
-    def step(self, i: int, ok: bool, detail: str = ""):
-        mark = self.c.style(self.sym["ok"], "green") if ok else self.c.style(self.sym["fail"], "red")
+    def step(self, i: int, ok: bool | None, detail: str = ""):
+        """ok None: done, but not completely."""
+        name, colour = {True: ("ok", "green"), False: ("fail", "red"), None: ("warn", "yellow")}[ok]
+        mark = self.c.style(self.sym[name], colour)
         name = self.steps[i - 1].ljust(self.width)
         self.c.print(f"[{i}/{len(self.steps)}] {name}{mark}" + (f"  {detail}" if detail else ""))
 
@@ -69,6 +71,13 @@ def summary(console, result, report_paths: dict, cleaned: bool, fail_on: str) ->
     if result.errors:
         console.print()
         console.print(f"{sym['warn']} {len(result.errors)} module error(s); see logs/run.log", "yellow")
+    for m in result.modules:
+        if m.get("failed"):
+            console.print(f"{sym['fail']} {m['title']} could not complete on any page: exit 4 unless problems were "
+                          "found", "red")
+        elif m.get("not_run"):
+            console.print(f"{sym['warn']} {m['title']}: the automated rules ran on no page"
+                          + ("" if fail_on == "none" else f"; --fail-on {fail_on} cannot pass (exit 4)"), "yellow")
     console.print()
     if cleaned:
         console.print("Run folder deleted (--cleanup).", "dim")

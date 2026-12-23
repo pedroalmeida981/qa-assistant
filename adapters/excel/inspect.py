@@ -15,12 +15,20 @@ import argparse
 import os
 import re
 import sys
+import zipfile
 from collections import Counter
 
 import openpyxl
 from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.utils.exceptions import InvalidFileException
 
-from .base import _CONTROL_HEADERS, _LEGACY_CONTROL_HEADERS, CONTROL_SHEET_DEFAULT
+from .base import (
+    _CONTROL_HEADERS,
+    _LEGACY_CONTROL_HEADERS,
+    CASE_MODEL_FIELDS,
+    CONTROL_SHEET_DEFAULT,
+)
+from .package import not_kept, refusal
 
 ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[-_.][A-Za-z0-9]+)+$")
 NUM_ID_RE = re.compile(r"^(\D*?)(\d+)(\D*)$")
@@ -45,8 +53,8 @@ def case_fields(profiles: list[dict], taken: set) -> dict:
             field = field_of(c["name"])
             if field and field != "id" and c["name"] not in taken:
                 found.setdefault(field, set()).add(c["name"])
-    order = ("title", "expected", "steps", "preconditions", "role", "priority", "technique", "platform", "area",
-             "module")
+    order = [f for f in ("title", "expected", "steps", "preconditions", "role", "priority", "technique", "platform", "area",
+                         "module") if f in CASE_MODEL_FIELDS]      # the adapter refuses a field outside the case model
     return {f: (next(iter(found[f])) if len(found[f]) == 1 else _cfm(f"{f} column", sorted(found[f])))
             for f in order if f in found}
 
@@ -67,8 +75,25 @@ def detect_header_row(ws) -> int | None:
     return best or fallback
 
 
-def dv_lists(ws, wb) -> list[tuple[set, list[str]]]:
-    """Data validations of type list: (columns covered, values)."""
+def _list_source(ref: str, ws, wb):
+    """(sheet, range) a list validation points to: a range, of this sheet or another, or a defined name of one range.
+    ValueError when it is something else (a formula such as OFFSET, another workbook)."""
+    name = wb.defined_names.get(ref) or ws.defined_names.get(ref)
+    if name is not None:
+        places = list(name.destinations)
+        if len(places) != 1:
+            raise ValueError(ref)
+        sheet, ref = places[0]
+    else:
+        sheet, _, ref = ref.rpartition("!")
+        sheet = sheet[1:-1].replace("''", "'") if sheet.startswith("'") else sheet
+    if sheet and sheet not in wb.sheetnames:
+        raise ValueError(ref)
+    return (wb[sheet] if sheet else ws), ref.replace("$", "")
+
+
+def dv_lists(ws, wb, notes: list | None = None) -> list[tuple[set, list[str]]]:
+    """Data validations of type list: (columns covered, values). One whose values cannot be read is named in `notes`."""
     out = []
     for dv in ws.data_validations.dataValidation:
         if dv.type != "list" or not dv.formula1:
@@ -77,19 +102,22 @@ def dv_lists(ws, wb) -> list[tuple[set, list[str]]]:
         if f.startswith('"'):
             vals = [x.strip() for x in f.strip('"').split(",") if x.strip()]
         else:
-            ref = f.lstrip("=")
-            sheet, _, rng = ref.rpartition("!")
-            src = wb[sheet.strip("'")] if sheet else ws
             try:
-                c1, r1, c2, r2 = range_boundaries(rng.replace("$", ""))
-            except ValueError:
+                src, rng = _list_source(f.lstrip("="), ws, wb)
+                c1, r1, c2, r2 = range_boundaries(rng)
+            except (ValueError, TypeError, AttributeError):
+                if notes is not None:
+                    notes.append(f"sheet '{ws.title}': the list of the validation on {dv.sqref} could not be read ({f}): give "
+                                 "its values by hand")
                 continue
-            vals = [src.cell(r, c).value for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
+            # a whole column ($A:$A) has no row bounds, a whole row no column bounds
+            rows, cells = range(r1 or 1, min(r2 or src.max_row, src.max_row) + 1), range(c1 or 1, (c2 or src.max_column) + 1)
+            vals = [src.cell(r, c).value for r in rows for c in cells]
             vals = [str(v) for v in vals if v not in (None, "")]
         cols = set()
         for rng in str(dv.sqref).split():
             c1, _, c2, _ = range_boundaries(rng)
-            cols.update(range(c1, (c2 or c1) + 1))
+            cols.update(range(c1 or 1, (c2 or c1 or ws.max_column) + 1))
         out.append((cols, vals))
     return out
 
@@ -105,12 +133,12 @@ def common_token_prefix(ids: list[str]) -> str:
     return p[: cut + 1] if cut >= 0 else ""
 
 
-def profile_sheet(ws, wb) -> dict:
+def profile_sheet(ws, wb, notes: list | None = None) -> dict:
     h = detect_header_row(ws)
     info = {"sheet": ws.title, "header_row": h, "columns": []}
     if not h:
         return info
-    dvs = dv_lists(ws, wb)
+    dvs = dv_lists(ws, wb, notes)
     for c in ws[h]:
         if c.value in (None, ""):
             continue
@@ -232,23 +260,32 @@ def _match_col(c, base) -> str:
 
 
 def _is_control_sheet(ws) -> bool:
-    head = [c.value for c in ws[1]][:len(_CONTROL_HEADERS)]
-    return ws.title in CONTROL_SHEETS or [_LEGACY_CONTROL_HEADERS.get(h, h) for h in head] == _CONTROL_HEADERS
+    head = [_LEGACY_CONTROL_HEADERS.get(c.value, c.value) for c in ws[1] if c.value not in (None, "")]
+    # an older control sheet has fewer columns: the last ones were added over time
+    return ws.title in CONTROL_SHEETS or (len(head) >= 4 and head == _CONTROL_HEADERS[:len(head)])
 
 
 def propose(path: str) -> tuple[dict, list[str]]:
     wb = openpyxl.load_workbook(path, data_only=True)
     # the adapter's own control sheet is not part of the project's layout
     control = [ws.title for ws in wb.worksheets if _is_control_sheet(ws)]
-    profiles = [profile_sheet(ws, wb) for ws in wb.worksheets if ws.title not in control]
+    unread: list[str] = []
+    profiles = [profile_sheet(ws, wb, unread) for ws in wb.worksheets if ws.title not in control]
     cls = classify(profiles)
-    notes = [f"sheet '{t}': the adapter's batch control -- ignored" for t in control]
+    notes = [f"sheet '{t}': the adapter's batch control -- ignored" for t in control] + unread
+    if refusal(path):
+        notes.append(f"WARNING: {refusal(path)}")
+    notes += [f"WARNING: a write does not keep, in {line}" for line in not_kept(path)]
 
     # ---- cases
     sheets, case_statuses, id_cols, st_cols = {}, [], set(), set()
     for p in cls["cases"]:
         idc = p["_id"]
         pre = p["_prefix"]
+        if pre and pre in sheets:       # one prefix names one sheet: the second is never dropped without a word
+            notes.append(f"WARNING: '{p['sheet']}' and '{sheets[pre]}' have IDs with the same prefix '{pre}': the prefix "
+                         "chooses the sheet of a case, so each sheet needs its own (or leave one of them out)")
+            pre = ""
         sheets[pre or _cfm(f"ID prefix of '{p['sheet']}'")] = p["sheet"]
         id_cols.add(idc["name"])
         name, statuses, how = _status_proposal(p, {idc["name"]})
@@ -356,7 +393,15 @@ def propose(path: str) -> tuple[dict, list[str]]:
         notes.append(f"WARNING: {len(cls['views'])} candidate views -- only the last one is in the proposal: "
                      f"{[p['sheet'] for p in cls['views']]}")
     for p in cls["other"]:
-        notes.append(f"sheet '{p['sheet']}': no ID column -- not part of the configuration")
+        repeated = [(c["name"], [v for v, n in Counter(c["all"]).items() if n > 1]) for c in p["columns"]
+                    if c["id_ratio"] >= 0.9 and c["n"] > 1]
+        if repeated:
+            name, ids = repeated[0]
+            notes.append(f"WARNING: sheet '{p['sheet']}': '{name}' looks like an ID column but has repeated values "
+                         f"({', '.join(ids[:5])}): not in the proposal. If it is a sheet of cases or defects, correct the "
+                         "repeated IDs in the workbook and inspect it again")
+        else:
+            notes.append(f"sheet '{p['sheet']}': no ID column -- not part of the configuration")
 
     cfg = {
         "file": _cfm("workbook path relative to project.yaml", [os.path.basename(path)]),
@@ -373,7 +418,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     import yaml
 
-    cfg, notes = propose(a.workbook)
+    try:
+        cfg, notes = propose(a.workbook)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, InvalidFileException) as e:
+        print(f"ERROR: {a.workbook} cannot be read as a workbook ({type(e).__name__}: {e})", file=sys.stderr)
+        return 2
     print("# Evidence found:")
     for n in notes:
         print("#  -", n)

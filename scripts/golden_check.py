@@ -14,7 +14,9 @@ With --dir (real golden, methodology section 15), after the fictional one: appli
 batch to a copy of before.xlsx, with the current configuration of the workspace's project.yaml and the instant
 of golden.yaml, and compares every cell with after.xlsx; applying again must change nothing. A batch from before
 the translation (plan 8.11) is converted in memory, keeping its identity in the workbook. Real data never leaves
-the workspace: the result is only printed.
+the workspace: the result is only printed. In a project with several workbooks the batch goes to the one its route names
+(technique-excel.md section 0), and before.xlsx is a copy of that one. The run logs and cases files of the workspace are
+read to know what earlier batches applied.
 
 Exits with 0 if everything matches, 1 if there are differences (one line per
 difference), 2 if the environment does not allow the test (e.g. no LibreOffice).
@@ -27,6 +29,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -40,6 +43,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import openpyxl
 import yaml
 from build_fixture import build
+from common import ProjectError, read_project
 from migrate_workspace import convert_batch, convert_golden, is_old_batch
 
 from adapters.excel import ExcelAdapter, load_batch
@@ -222,6 +226,15 @@ def cell_differences(expected: dict, obtained: dict) -> list[str]:
     return diffs
 
 
+def _without_later_columns(expected: dict, obtained: dict, control: str) -> dict:
+    """`obtained` without the columns of the control sheet that an after.xlsx from an earlier version does not have
+    (`batch_id`, `result_keys`: the adapter adds them at the next write). They are not a difference to investigate."""
+    head_e = {re.sub(r"\d+$", "", k) for k in expected.get(control, {}) if re.fullmatch(r"[A-Z]+1", k)}
+    if not head_e or control not in obtained:
+        return obtained
+    return {**obtained, control: {k: v for k, v in obtained[control].items() if re.sub(r"\d+$", "", k) in head_e}}
+
+
 def _batch_files(folder: str) -> list[str]:
     # the batch keeps its original name, which is its id in the workbook: lote_* before the translation
     return sorted(f for f in os.listdir(folder)
@@ -231,7 +244,8 @@ def _batch_files(folder: str) -> list[str]:
 def run_real(folder: str) -> list[str]:
     """Applies the historical batch to a copy of before.xlsx through the /checkpoint's apply
     and compares with after.xlsx. Returns the differences (empty = golden OK)."""
-    from adapters.excel.apply import apply
+    from adapters.excel.apply import apply, route_for
+    from adapters.excel.base import CONTROL_SHEET_DEFAULT, ConfigError, workbook_config
 
     batches = _batch_files(folder)
     missing = [f for f in ("before.xlsx", "after.xlsx", "golden.yaml") if not os.path.isfile(os.path.join(folder, f))]
@@ -244,24 +258,42 @@ def run_real(folder: str) -> list[str]:
         raise InvalidGolden(f"{folder}/golden.yaml: 'now' is missing (instant of the original application, "
                             "YYYY-MM-DDTHH:MM:SS)")
     now = g["now"] if isinstance(g["now"], datetime) else datetime.fromisoformat(str(g["now"]))
-    with open(os.path.join(_workspace_of(folder), "project.yaml"), encoding="utf-8-sig") as f:
-        proj = yaml.safe_load(f) or {}
-    if not proj.get("excel"):
+    origin = _workspace_of(folder)
+    try:
+        proj = read_project(origin)
+    except ProjectError as e:
+        raise InvalidGolden(str(e)) from None
+    if not isinstance(proj.get("excel"), dict) or not proj["excel"]:
         raise InvalidGolden("the workspace's project.yaml has no excel: section")
+    with open(os.path.join(folder, batches[0]), encoding="utf-8-sig") as f:
+        doc = json.load(f)
+    if is_old_batch(doc):
+        doc = convert_batch(doc)
+    try:        # the workbook of the batch, by the project's own rule; the environment ($QA_WORKBOOK) does not count here
+        route = route_for(origin, proj, os.path.splitext(batches[0])[0], doc, environ={})
+        config = workbook_config(proj["excel"], route.file)
+    except ConfigError as e:
+        return [f"apply failed: {e}"]
+    if route.problem:
+        return [f"apply failed: {route.problem}"]
 
     diffs = []
     with tempfile.TemporaryDirectory() as tmp:
-        # temporary workspace: the current configuration, with the workbook replaced by the copy of before.xlsx
-        excel = {**proj["excel"], "file": os.path.basename(proj["excel"]["file"])}
+        # temporary workspace: the current configuration of that workbook, replaced by the copy of before.xlsx
+        excel = {**config, "file": os.path.basename(route.file)}
         with open(os.path.join(tmp, "project.yaml"), "w", encoding="utf-8") as f:
             yaml.safe_dump({"excel": excel}, f, allow_unicode=True)
         workbook = os.path.join(tmp, excel["file"])
         shutil.copy(os.path.join(folder, "before.xlsx"), workbook)
+        for name in ("runs", "cases", "analysis"):      # what earlier control rows without result_keys are proven by
+            if os.path.isdir(os.path.join(origin, name)):
+                os.makedirs(os.path.join(tmp, name))
+                for file in sorted(os.listdir(os.path.join(origin, name))):
+                    if file.endswith(".json"):
+                        shutil.copy(os.path.join(origin, name, file), os.path.join(tmp, name, file))
         batch = os.path.join(tmp, batches[0])
-        with open(os.path.join(folder, batches[0]), encoding="utf-8-sig") as f:
-            doc = json.load(f)
         with open(batch, "w", encoding="utf-8") as f:
-            json.dump(convert_batch(doc) if is_old_batch(doc) else doc, f, ensure_ascii=False)
+            json.dump(doc, f, ensure_ascii=False)
 
         args = {"label": g.get("label"), "reported_by": g.get("reported_by"), "now": now}
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -271,7 +303,9 @@ def run_real(folder: str) -> list[str]:
                 return [f"apply failed: {e}"]
         if rc not in (0, 5):  # 5 = the workbook's summary is wrong; after.xlsx says whether it was so at the time
             return [f"apply exited with {rc}: {out.getvalue().strip()[-800:]}"]
-        diffs += cell_differences(_cells(os.path.join(folder, "after.xlsx")), _cells(workbook))
+        after = _cells(os.path.join(folder, "after.xlsx"))
+        control = (excel.get("batch_control") or {}).get("sheet") or CONTROL_SHEET_DEFAULT
+        diffs += cell_differences(after, _without_later_columns(after, _cells(workbook), control))
 
         before = _cells(workbook)
         with contextlib.redirect_stdout(io.StringIO()) as out:

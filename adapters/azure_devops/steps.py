@@ -60,8 +60,12 @@ def parse(xml_text) -> tuple[list, bool]:
     except ET.ParseError:
         text, _ = from_html(xml_text)
         return ([{"action": text, "data": "", "expected": ""}] if text else []), True
+    return _walk(root)
+
+
+def _walk(nodes) -> tuple[list, bool]:
     out, simplified = [], False
-    for node in root:
+    for node in nodes:
         tag = node.tag.lower()
         if tag == "step":
             parts = [p.text or "" for p in node.findall("parameterizedString")]
@@ -73,10 +77,32 @@ def parse(xml_text) -> tuple[list, bool]:
         elif tag == "compref":
             out.append({"shared": int(node.get("ref"))} if str(node.get("ref") or "").isdigit() else
                        {"action": "", "data": "", "expected": ""})
-            # steps a compref may carry inside are those of the test case itself (after the shared steps)
-            for child in node:
-                if child.tag.lower() == "step":
-                    sub, s = parse(f"<steps>{ET.tostring(child, encoding='unicode')}</steps>")
-                    out += sub
-                    simplified = simplified or s
+            # what a compref carries inside is the rest of the test case (after the shared steps), at any depth: each
+            # further <compref> is inside the one before it
+            rest, s = _walk(node)
+            out += rest
+            simplified = simplified or s
     return out, simplified
+
+
+def expand(steps: list, shared: dict, inside: tuple = ()) -> tuple[list, list[str]]:
+    """The steps with every {"shared": id} replaced by its steps, at any depth; and what to say about each one.
+    `shared`: work item id -> its parsed steps, None when it could not be read."""
+    out, notes = [], []
+    for step in steps:
+        if "shared" not in step:
+            out.append(step)
+            continue
+        ref = step["shared"]
+        if ref in inside:
+            note = f"work item {ref} uses itself: not expanded again"
+        elif shared.get(ref) is None:
+            note = f"work item {ref} could not be read (deleted, or no permission): its steps are MISSING here"
+        else:
+            note = f"work item {ref} expanded to text (never written back)"
+            sub, more = expand(shared[ref], shared, (*inside, ref))
+            out += sub
+            notes += [m for m in more if m not in notes]
+        if note not in notes:
+            notes.append(note)
+    return out, notes

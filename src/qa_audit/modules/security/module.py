@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit, urlunsplit
 
+from ...browser.session import url_host
 from ...core.findings import Evidence, Finding
 from ...core.module import AuditModule
 from . import checks
@@ -79,7 +80,6 @@ RULES = {
                                     "Set HttpOnly on cookies that carry sessions or tokens.",
                                     [MDN + "Set-Cookie"]),
 }
-HEADER_CHECKS = ("csp-missing", "csp-unsafe", "clickjacking", "nosniff-missing", "version-disclosure")
 
 
 class Security(AuditModule):
@@ -159,8 +159,10 @@ class Security(AuditModule):
                     ev = [Evidence(kind="text", value=data["observed"])]
                     if data.get("value"):
                         ev.append(Evidence(kind="text", value=f"valid to {data['value']}"))
-                    ctx.add_finding(self._finding(check, url, [f"Open {url}", "Inspect the TLS connection"], ev,
-                                                  actual=data["observed"]))
+                    f = self._finding(check, url, [f"Open {url}", "Inspect the TLS connection"], ev,
+                                      actual=data["observed"])
+                    f.title = data.get("title", f.title)
+                    ctx.add_finding(f)
                 if not found:
                     ctx.passed(self.name, 2)
         self._cookies(target, https, ctx)
@@ -168,7 +170,7 @@ class Security(AuditModule):
 
     def _http_redirect(self, target: str, ctx) -> None:
         parts = urlsplit(target)
-        http_url = urlunsplit(("http", parts.hostname or "", parts.path or "/", parts.query, ""))
+        http_url = urlunsplit(("http", url_host(parts), parts.path or "/", parts.query, ""))
         try:
             resp = ctx.session.request().get(http_url, max_redirects=0,
                                              timeout=ctx.cfg["browser"]["timeout_ms"])

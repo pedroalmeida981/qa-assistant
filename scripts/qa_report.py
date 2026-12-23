@@ -24,21 +24,28 @@ totals
   more than once on a platform counts once in the totals and is listed as a RETEST. Totals per platform and build add
   up to the number of cases of that platform (the denominator), and the output says so ("reconciled").
 - Platforms are never added into one percentage: each one has its own denominator.
-- With --plan, the cases planned with no result on that platform are listed as NOT RUN (coverage still missing).
+- With --plan, the cases planned with no result on that platform are listed as NOT RUN (coverage still missing), also
+  when the platform of --platform has no result at all.
+- What is not in the numbers is said: a run log that cannot be read (cut, not JSON, not UTF-8) and, with --since, the
+  results without ts. A JSON file of runs/ that is not a run log is skipped. --since keeps an "applies" item (it has no
+  ts by rule) when the execution it records is in scope.
+- A percentage is 100% or 0% only when it is exact (299 of 300 is ">99%").
 
 report
 - Writes exports/<stem>.summary.md and exports/<stem>.technical.md from the same run logs, totals and audit. With
   quarantines in the workspace (memory/quarantine.json), both end with a "Quarantine" section in the same scope (the
   batches, --since and --platform): the cases left out by each run log's plan (outside the run counts), the known
   failures and the retests (counted in the totals as recorded) and the QA's decisions pending (scripts/quarantine.py
-  report_logs). A scope with no quarantine data has no such section. Each file is rewritten whole: running the same
+  report_logs). With --platform, the audit and the exit code are of that platform's batches only; a batch with no known
+  platform is named as left out. A scope with no quarantine data has no such section. Each file is rewritten whole: running the same
   report again gives the same files, never a second section.
 
 audit
 - Per batch: Question still open, a case repeated, evidence named that does not exist, results without evidence,
   bugs proposed ("proposed": true) waiting for review, a run block without build, and whether the batch was applied
   (the workbook of the batch by excel.workbooks, or tracker/sent/; `unknown` when that cannot be read, and unknown
-  counts as NOT applied), and results without ts.
+  counts as NOT applied), and results without ts. A run log that cannot be read, or an item with no `tc`, is something
+  to fix: its results are in no total.
 
 Exit codes: 0 done (audit: nothing to fix) · 1 audit: something to fix before applying · 2 usage or configuration
 """
@@ -62,12 +69,14 @@ import worktree_evidence
 from common import (
     BUILD_PARTS,
     OutsideWorkspace,
+    ProjectError,
     atomic_write,
     defect_priority_problem,
     evidence_local,
     read_project,
     ts_key,
     workspace_path,
+    yaml_problem,
 )
 
 EVIDENCE = re.compile(r"evidence/[^\s'\"(),;]+\.(?:png|jpe?g|mp4|mov|json|txt|xml|log)", re.IGNORECASE)
@@ -93,38 +102,97 @@ def is_flow_report(doc: dict) -> bool:
     return "target" in doc and "run" not in doc and all("suggested_status" in r and "tc" not in r for r in results)
 
 
-def load_batches(workspace: str, proj: dict, names: list[str] | None = None, since: str | None = None) -> list[dict]:
-    """The run logs of the workspace (one per batch), oldest first. A file that is not a run log is skipped."""
-    folder = run_log_dir(workspace, proj)
+def _read_log(path: str) -> tuple[object, str]:
+    """(content, "") of a JSON file of runs/, or (None, why it cannot be read). The reason never quotes the file."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            doc = json.load(f)
+    except json.JSONDecodeError as e:
+        return None, f"not valid JSON (line {e.lineno}, column {e.colno}: {e.msg})"
+    except UnicodeDecodeError as e:
+        return None, f"not UTF-8 text (byte {e.start})"
+    except (OSError, ValueError, RecursionError) as e:
+        return None, getattr(e, "strerror", None) or type(e).__name__
+    if (isinstance(doc, dict) and "results" in doc and not isinstance(doc["results"], list)) or \
+            (not isinstance(doc, dict) and os.path.basename(path).startswith("batch_")):
+        return None, "not a run log: `results` is not a list" if isinstance(doc, dict) else "not a run log: it is not a map"
+    return doc, ""
+
+
+def unreadable_logs(workspace: str, proj: dict | None = None) -> list[tuple[str, str]]:
+    """(path relative to the workspace, reason) of each JSON file of the run log folder that cannot be read. Its
+    results are in no total, so whoever counts says it. A readable file that is not a run log is not listed."""
+    if proj is None:
+        try:
+            proj = read_project(workspace)
+        except (OSError, ValueError):       # the default folder still answers
+            proj = {}
     out = []
+    for path in sorted(glob.glob(os.path.join(run_log_dir(workspace, proj), "*.json"))):
+        reason = _read_log(path)[1]
+        if reason:
+            out.append((os.path.relpath(path, workspace).replace(os.sep, "/"), reason))
+    return out
+
+
+def _named(name: str, names: list[str]) -> bool:
+    return name in names or name.removeprefix("batch_") in names
+
+
+def load_batches(workspace: str, proj: dict, names: list[str] | None = None, since: str | None = None) -> list[dict]:
+    """The run logs of the workspace (one per batch), oldest first. A file that is not a run log is skipped; one that
+    cannot be read is too, and unreadable_logs names it. `since` keeps the executions on or after that date and the
+    items that record one of them in the workbook ("applies": they have no ts of their own)."""
+    folder = run_log_dir(workspace, proj)
+    out, recent = [], set()
     for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
         name = batch_name(path)
-        if names and name not in names and name.removeprefix("batch_") not in names:
+        wanted = not names or _named(name, names)
+        if not wanted and not since:
             continue
-        try:
-            with open(path, encoding="utf-8-sig") as f:
-                doc = json.load(f)
-        except (OSError, ValueError):
-            continue
+        doc, reason = _read_log(path)
+        if reason and wanted and names:
+            raise UsageError(f"{os.path.relpath(path, workspace)} cannot be read: {reason}")
         if not isinstance(doc, dict) or not isinstance(doc.get("results"), list) or is_flow_report(doc):
             continue
-        results = [r for r in doc["results"] if isinstance(r, dict) and r.get("tc")]
+        batch = {"name": name, "path": path, "written": os.path.getmtime(path),
+                 "run": doc.get("run") if isinstance(doc.get("run"), dict) else {},
+                 "mode": doc.get("mode") if isinstance(doc.get("mode"), str) else None,
+                 "derived_from": doc.get("derived_from") if isinstance(doc.get("derived_from"), dict) else None,
+                 "plan": doc.get("plan") if isinstance(doc.get("plan"), str) else None,
+                 "results": [r for r in doc["results"] if isinstance(r, dict) and r.get("tc")]}
+        batch["without_case"] = len(doc["results"]) - len(batch["results"])
         if since:
-            results = [r for r in results if ts_key(r.get("ts")) >= since]
-            if not results:
-                continue
-        out.append({"name": name, "path": path, "written": os.path.getmtime(path),
-                    "run": doc.get("run") if isinstance(doc.get("run"), dict) else {},
-                    "mode": doc.get("mode") if isinstance(doc.get("mode"), str) else None,
-                    "derived_from": doc.get("derived_from") if isinstance(doc.get("derived_from"), dict) else None,
-                    "plan": doc.get("plan") if isinstance(doc.get("plan"), str) else None,
-                    "results": results})
+            recent |= {(name, str(r["tc"])) for r in batch["results"]
+                       if not applies_of(batch, r) and ts_key(r.get("ts")) >= since}
+        if wanted:
+            out.append(batch)
+    if since:
+        for b in out:
+            b["results"] = [r for r in b["results"] if ts_key(r.get("ts")) >= since
+                            or (applies_of(b, r), str(r["tc"])) in recent]
+        out = [b for b in out if b["results"]]
     if names:
         found = {b["name"] for b in out} | {b["name"].removeprefix("batch_") for b in out}
         missing = [n for n in names if n not in found]
         if missing:
             raise UsageError(f"no run log for: {', '.join(missing)} (in {os.path.relpath(folder, workspace)}/)")
     return out
+
+
+def scope_warnings(workspace: str, proj: dict, names: list[str] | None = None, since: str | None = None) -> list[str]:
+    """What this scope asked for and the numbers do not have: run logs that cannot be read (a batch named with --batch
+    is an error instead) and, with `since`, results without ts."""
+    lines = []
+    bad = [] if names else unreadable_logs(workspace, proj)
+    if bad:
+        lines.append(f"{len(bad)} run log(s) cannot be read and are in none of these numbers: "
+                     + "; ".join(f"{path} ({reason})" for path, reason in bad))
+    undated = sum(1 for b in load_batches(workspace, proj, names) for r in b["results"]
+                  if not r.get("ts") and not applies_of(b, r)) if since else 0
+    if undated:
+        lines.append(f"{undated} result(s) without ts are left out by --since (nothing says when they were run)")
+    return lines
 
 
 def platform_of(batch: dict, proj: dict) -> str:
@@ -243,15 +311,20 @@ def _executions(runs: list[dict]) -> list[dict]:
 
 def planned_cases(workspace: str, plans: list[str]) -> list[str]:
     import yaml
-    cases = []
+    cases: list[str] = []
     for rel in plans:
         path = os.path.join(workspace, rel) if not os.path.isabs(rel) else rel
         try:
             with open(path, encoding="utf-8-sig") as f:
                 doc = yaml.safe_load(f) or {}
-        except (OSError, yaml.YAMLError) as e:
+        except OSError as e:
             raise UsageError(f"plan {rel} cannot be read: {e}") from e
-        for c in doc.get("cases") or []:
+        except (ValueError, yaml.YAMLError) as e:
+            raise UsageError(f"plan {rel} is not valid YAML: {yaml_problem(e)}") from None
+        listed = doc.get("cases") if isinstance(doc, dict) else None
+        if not isinstance(doc, dict) or not isinstance(listed or [], list):
+            raise UsageError(f"plan {rel}: expected a map with `cases: [ID, ...]` (batches/<name>.yaml)")
+        for c in listed or []:
             if str(c) not in cases:
                 cases.append(str(c))
     return cases
@@ -278,6 +351,8 @@ def totals(workspace: str, proj: dict, batches: list[dict], platform: str | None
                 continue
             per_platform[p].append((ts_key(r.get("ts")), b, r))
     superseded, valid_links, _ = revision_links(load_batches(workspace, proj), proj)
+    if platform and plan and platform not in per_platform:
+        per_platform[platform] = []         # planned and never run there: its cases are listed, not left out
     report = {"platforms": {}, "rule": "the newest result per case and platform is current (by ts; on the same "
               "instant, a result that declares revision_of the other wins, then the batch applied later; a tie with "
               "nothing to decide it is listed as ambiguous); the older ones are historical; platforms are never "
@@ -310,8 +385,9 @@ def totals(workspace: str, proj: dict, batches: list[dict], platform: str | None
         for (pp, case), apps in applications.items():
             if pp != p or case not in current:
                 continue
-            for a in apps:
-                cur = current[case]
+            cur = current[case]
+            # the record of the current execution comes last and wins over the record of an older one, whatever the names
+            for a in sorted(apps, key=lambda x: (x["source"] == cur["batch"], x["applied"] == "yes")):
                 if a["source"] == cur["batch"]:
                     if a["applied"] == "yes" and cur["applied"] != "yes":
                         cur["applied"] = "yes"
@@ -353,22 +429,44 @@ def totals(workspace: str, proj: dict, batches: list[dict], platform: str | None
             entry["not_run"] = [c for c in plan if c not in current]
             entry["run_of_planned"] = len(plan) - len(entry["not_run"])
         report["platforms"][p] = entry
+    if plan and not report["platforms"]:
+        report["planned"] = list(plan)      # no result at all: every planned case is still not run
     return report
 
 
-def _pct(n: int, d: int) -> str:
-    return f"{(100 * n / d):.0f}%" if d else "n/a"
+def percent(n: int, d: int) -> str:
+    """The rounded percentage; 100% and 0% only when exact, so one Fail in 300 is never "0%"."""
+    if not d:
+        return "n/a"
+    text = f"{(100 * n / d):.0f}%"
+    if text == "100%" and n < d:
+        return ">99%"
+    return "<1%" if text == "0%" and n > 0 else text
+
+
+def _first(items: list[str], limit: int) -> str:
+    return ", ".join(items[:limit]) + (f" … (+{len(items) - limit})" if len(items) > limit else "")
 
 
 def render_totals(report: dict, scope: str, detail: bool = False) -> str:
     lines = [f"# QA totals — {scope}", "", f"Rule: {report['rule']}.", ""]
+    if report.get("warnings"):
+        lines += [f"WARNING: {w}" for w in report["warnings"]] + [""]
     if not report["platforms"]:
         lines.append("No result in this scope.")
+    if report.get("planned"):
+        lines.append(f"- Planned: {len(report['planned'])}; with a result: 0; not run: {len(report['planned'])}")
+        lines.append("  - Not run: " + ", ".join(report["planned"]))
     for p, e in report["platforms"].items():
         lines.append(f"## Platform: {p}")
+        if not e["cases"]:
+            lines += ["- No result on this platform: not tested.",
+                      f"- Planned: {e['planned']}; with a result: 0; not run: {len(e['not_run'])}",
+                      "  - Not run: " + ", ".join(e["not_run"]), ""]
+            continue
         lines.append(f"- Cases with a current result: {e['cases']} (denominator of every percentage below)")
         for status, n in e["statuses"].items():
-            lines.append(f"  - {status}: {n} ({_pct(n, e['cases'])} of {e['cases']})")
+            lines.append(f"  - {status}: {n} ({percent(n, e['cases'])} of {e['cases']})")
         lines.append("- By build of the current result:")
         for build, b in e["by_build"].items():
             parts = ", ".join(f"{s} {n}" for s, n in b["statuses"].items())
@@ -380,8 +478,7 @@ def render_totals(report: dict, scope: str, detail: bool = False) -> str:
         if e["current_not_applied"]:
             lines.append("  - From a batch not recorded as applied (the workbook may show the same status through "
                          "another batch, or an older one; compare before applying): "
-                         + ", ".join(e["current_not_applied"][:30])
-                         + (f" … (+{len(e['current_not_applied']) - 30})" if len(e["current_not_applied"]) > 30 else ""))
+                         + _first(e["current_not_applied"], 30))
         if e.get("unknown_build"):
             lines.append(f"- Build unknown (no build in the run block; never counted as any build): "
                          f"{len(e['unknown_build'])} case(s)")
@@ -393,7 +490,7 @@ def render_totals(report: dict, scope: str, detail: bool = False) -> str:
                              "the execution keeps its own status and time)")
         if e["without_ts"]:
             lines.append(f"- WARNING: {len(e['without_ts'])} case(s) have a result without ts, ordered as the oldest: "
-                         + ", ".join(e["without_ts"][:20]))
+                         + _first(e["without_ts"], 20))
         if e["ambiguous_order"]:
             lines.append(f"- WARNING: same instant, different status and nothing to say which is newer (set "
                          f"revision_of on the correction): {', '.join(e['ambiguous_order'])}")
@@ -406,7 +503,7 @@ def render_totals(report: dict, scope: str, detail: bool = False) -> str:
             lines.append(f"- Retests: {len(e['retests'])} case(s) (the sequence of each: --detail)")
         if "planned" in e:
             lines.append(f"- Planned: {e['planned']}; with a result: {e['run_of_planned']} "
-                         f"({_pct(e['run_of_planned'], e['planned'])} of {e['planned']}); not run: {len(e['not_run'])}")
+                         f"({percent(e['run_of_planned'], e['planned'])} of {e['planned']}); not run: {len(e['not_run'])}")
             if e["not_run"]:
                 lines.append("  - Not run: " + ", ".join(e["not_run"]))
         lines.append(f"- Batches: {len(e['batches'])}" + (f" ({', '.join(e['batches'])})" if detail else
@@ -533,12 +630,15 @@ def _shared_with_applied(all_batches: list[dict], view, name: str) -> dict:
     return out
 
 
-def audit(workspace: str, proj: dict, batches: list[dict]) -> dict:
+def audit(workspace: str, proj: dict, batches: list[dict], names: list[str] | None = None) -> dict:
+    """The audit of these batches. Without `names` (a scope of every run log), the ones that cannot be read are
+    problems too: `unreadable`, [path, reason]."""
     view = _applied_view(workspace, proj)
     every = load_batches(workspace, proj)
     superseded, _, bad_links = revision_links(every, proj)   # all of them, not a filter
     pass_words = _pass_words(proj)
-    out = {"batches": [], "problems": 0}
+    unreadable = [] if names else unreadable_logs(workspace, proj)
+    out = {"batches": [], "problems": len(unreadable), "unreadable": [list(x) for x in unreadable]}
     trees = worktree_evidence.checkouts(workspace)
     for b in batches:
         counts = Counter(str(r["tc"]) for r in b["results"])
@@ -585,7 +685,8 @@ def audit(workspace: str, proj: dict, batches: list[dict]) -> dict:
         applied = view(b["name"], b.get("run"))
         shared = _shared_with_applied(every, view, b["name"]) if not (applied and not is_unknown(applied)) else {}
         entry = {"batch": b["name"], "platform": platform_of(b, proj), "build": build_of(b), "mode": b.get("mode"),
-                 "results": len(b["results"]), "applied": applied if applied else "no",
+                 "results": len(b["results"]), "without_case": b.get("without_case", 0),
+                 "applied": applied if applied else "no",
                  "questions": questions, "repeated": repeated, "missing_evidence": missing,
                  "without_evidence": without, "invalid_evidence": invalid, "without_valid_evidence": no_valid,
                  "evidence_counts": counts_ev, "proposed_bugs": proposed, "without_ts": without_ts,
@@ -596,7 +697,9 @@ def audit(workspace: str, proj: dict, batches: list[dict]) -> dict:
                  "already_applied_elsewhere": shared, "missing_in_worktrees": in_worktrees,
                  "evidence_in_main_checkout": in_main}
         settled = bool(applied) and not is_unknown(applied)     # unknown is not applied (audit 06.11.2026)
+        # an item with no case beside real results is a result lost; a file with none at all may be of another tool
         entry["to_fix"] = bool(repeated or missing or dangling or no_valid or shared
+                               or (entry["without_case"] and b["results"] and not settled)
                                or ((questions or proposed or no_priority or proof_problems) and not settled))
         out["problems"] += int(entry["to_fix"])
         out["batches"].append(entry)
@@ -613,6 +716,8 @@ def _audit_flags(e: dict) -> list[tuple[str, bool]]:
     """(text, needs_a_decision) of one batch: what the audit found. The flags that need a decision or an action are
     never dropped by the short mode."""
     flags: list[tuple[str, bool]] = []
+    if e.get("without_case"):
+        flags.append((f"{e['without_case']} item(s) with no `tc`: in no total", True))
     if e["questions"]:
         flags.append((f"Question open: {', '.join(e['questions'])}", True))
     if e.get("resolved"):
@@ -676,7 +781,8 @@ def _evidence_line(e: dict) -> str:
 def render_audit(report: dict, detail: bool = True) -> str:
     """The complete audit (detail) or a summary: a count line, then every batch that needs something, with the flags that
     need a decision or an action in full, and the batches with nothing to say counted, not listed."""
-    lines = []
+    lines = [f"FIX {path}: cannot be read, its results are in no total: {reason}"
+             for path, reason in report.get("unreadable") or []]
     summary_clean = 0
     for e in report["batches"]:
         flags = _audit_flags(e)
@@ -709,17 +815,36 @@ def render_summary(report: dict, audit_report: dict, scope: str, technical: str 
     """The short report for the team: what was run, the results per platform and build, what is open and what needs a
     decision. Everything in it is also in the technical report; nothing is rounded into a better picture."""
     lines = [f"# QA summary — {scope}", ""]
+    if report.get("warnings"):
+        lines += [f"**WARNING**: {w}" for w in report["warnings"]] + [""]
     if not report["platforms"]:
         lines.append("No result in this scope.")
+    if report.get("planned"):
+        lines.append(f"Planned: {len(report['planned'])}; with a result: 0; not run: {len(report['planned'])} "
+                     f"({_first(report['planned'], 10)})")
+
+    def planned(e: dict) -> list[str]:
+        return [f"  Planned: {e['planned']}; with a result: {e['run_of_planned']}; not run: {len(e['not_run'])}"
+                + (f" ({_first(e['not_run'], 10)})" if e["not_run"] else "")] if "planned" in e else []
+
     for p, e in report["platforms"].items():
+        if not e["cases"]:
+            lines += [f"- **{p}**: no result: not tested.", *planned(e)]
+            continue
         counts = " · ".join(f"{n} {s}" for s, n in e["statuses"].items())
         builds = ", ".join(f"{b} ({v['cases']})" for b, v in e["by_build"].items())
         lines.append(f"- **{p}**: {e['cases']} case(s) with a current result: {counts}. Builds: {builds}.")
         lines.append(f"  Applied to the workbook or tracker: {e['current_applied']} of {e['cases']}"
-                     + (f"; not applied: {', '.join(e['current_not_applied'][:10])}" if e["current_not_applied"] else "")
+                     + (f"; not applied: {_first(e['current_not_applied'], 10)}" if e["current_not_applied"] else "")
+                     + (f"; application unknown: {len(e['current_application_unknown'])} (the workbook or tracker could "
+                        "not say)" if e["current_application_unknown"] else "")
                      + ("" if e["reconciled"] else ". **Totals do not reconcile: see the technical report**"))
         if e.get("unknown_build"):
             lines.append(f"  Build unknown (never counted as any build): {len(e['unknown_build'])} case(s)")
+        lines += planned(e)
+        if e["ambiguous_order"]:
+            lines.append("  WARNING: same instant, different status, nothing says which is newer: "
+                         + ", ".join(e["ambiguous_order"]))
     lines += ["", "## Open and to decide", ""]
     open_items = []
     for b in audit_report["batches"]:
@@ -782,8 +907,14 @@ def _report(ws: str, proj: dict, batches: list[dict], a, plan) -> int:
     scope = ", ".join(filter(None, [f"batches {', '.join(a.batch)}" if a.batch else "all run logs",
                                     f"since {a.since}" if a.since else "", f"platform {a.platform}" if a.platform else "",
                                     f"plan {', '.join(a.plan)}" if a.plan else ""]))
-    tot = totals(ws, proj, batches, (a.platform or "").lower() or None, plan)
-    aud = audit(ws, proj, batches)
+    platform = (a.platform or "").lower() or None
+    tot = totals(ws, proj, batches, platform, plan)
+    tot["warnings"] = scope_warnings(ws, proj, a.batch, a.since)
+    no_platform = [b["name"] for b in batches if platform_of(b, proj) == UNKNOWN] if platform not in (None, UNKNOWN) else []
+    if no_platform:
+        tot["warnings"].append(f"no known platform, so not in this report: {', '.join(no_platform)} (run.platform, or a "
+                               "`report.platforms` rule of project.yaml)")
+    aud = audit(ws, proj, [b for b in batches if platform in (None, platform_of(b, proj))], a.batch)
     quar = quarantine_section(ws, proj, batches, a.platform)
     wanted = cfg["reports"]
     tech_rel = f"exports/{stem}.technical.md"
@@ -817,13 +948,13 @@ def main(argv=None) -> int:
     try:
         try:
             proj = read_project(ws)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ProjectError) as e:
             raise UsageError(str(e)) from e
         if a.since and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", a.since):
             raise UsageError(f"--since: expected YYYY-MM-DD, got {a.since!r}")
         batches = load_batches(ws, proj, a.batch, a.since)
         if a.command == "audit":
-            report = audit(ws, proj, batches)
+            report = audit(ws, proj, batches, a.batch)
             cfg = output.settings(proj, output.cli_choice(a))
             print(json.dumps(report, ensure_ascii=False, indent=1) if a.json
                   else render_audit(report, not output.is_brief(cfg)), end="")
@@ -832,6 +963,7 @@ def main(argv=None) -> int:
         if a.command == "report":
             return _report(ws, proj, batches, a, plan)
         report = totals(ws, proj, batches, (a.platform or "").lower() or None, plan)
+        report["warnings"] = scope_warnings(ws, proj, a.batch, a.since)
         scope = ", ".join(filter(None, [f"batches {', '.join(a.batch)}" if a.batch else "all run logs",
                                         f"since {a.since}" if a.since else "", f"platform {a.platform}" if a.platform
                                         else "", f"plan {', '.join(a.plan)}" if a.plan else ""]))

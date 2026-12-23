@@ -18,7 +18,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
+import typing
 import unittest
 from datetime import datetime
 
@@ -445,21 +447,23 @@ class Compatibility(Gaps):
             self.apply("batch_android_b")
 
     def test_reconcile_with_the_proven_file_writes_only_the_key_cell_with_a_token_and_lifts_the_block(self):
+        # --no-recalc: what the command itself writes, cell by cell, with no LibreOffice. The recalculation after it (which
+        # only rewrites the quoting of formulas) is in test_excel_recalc_flows.
         saved = self.broken()
         os.makedirs(os.path.join(self.ws, "analysis"))
         path = os.path.join(self.ws, "analysis", "restored.json")
         with open(path, "w", encoding="utf-8") as f:
             f.write(saved)
         before, ctl_before = self.cells()
-        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--dry-run")
+        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--no-recalc", "--dry-run")
         self.assertEqual(rc, 0, out)
         self.assertIn("is what was applied (same hash); 1 result key(s) would be written", out)
         self.assertEqual(self.cells()[0], before)                                # the dry run wrote nothing
         token = self.token_of(out)
-        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--expect", "v1-0000")
+        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--no-recalc", "--expect", "v1-0000")
         self.assertEqual(rc, 4, out)                                             # a stale or wrong token
         self.assertIn("out of date", out)
-        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--expect", token)
+        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--no-recalc", "--expect", token)
         self.assertEqual(rc, 0, out)
         after, ctl_after = self.cells()
         self.assertEqual(before, after)                                          # no case sheet changed
@@ -467,7 +471,7 @@ class Compatibility(Gaps):
         self.assertEqual(changed, [(len(ctl_before) - 1, 6)])                    # only the key cell of that row
         self.assertEqual(json.loads(ctl_after[-1][6]), [result_entry(base.item("TC-SHOP-001", "Pass", "2026-11-10T09:00:00"))])
         self.assertEqual(self.apply("batch_android_b"), 0)                       # the apply is unblocked, by proof
-        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json")
+        rc, out = self.cli("batch_android_a", "--from", "analysis/restored.json", "--no-recalc")
         self.assertEqual(rc, 0)
         self.assertIn("already proven", out)
 
@@ -736,6 +740,96 @@ class Coverage(Fixture):
         ac.report(self.ws, {"pbi": 3, "criteria_source": {"kind": "inferred"}, "criteria": [{"id": "AC1", "text": "a", "cases": ["TC-SHOP-001"]}]})
         self.assertEqual(self.sha(path), before)
 
+    ONE: typing.ClassVar[dict] = {"pbi": 9, "criteria_source": {"kind": "ticket-memory"},
+                                  "criteria": [{"id": "AC1", "text": "a", "cases": ["TC-SHOP-001"]}]}
+
+    def saved_map(self, content, name="ac_map_9.json"):
+        os.makedirs(os.path.join(self.ws, "analysis"), exist_ok=True)
+        with open(os.path.join(self.ws, "analysis", name), "w", encoding="utf-8") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
+        return f"analysis/{name}"
+
+    def run_main(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = ac.main([self.ws, *args])
+        return code, out.getvalue()
+
+    def test_a_run_log_that_cannot_be_read_stops_a_complete_coverage_and_is_named(self):
+        self.set_status("TC-SHOP-001", "Pass")
+        self.run_log("batch_android_old", [base.item("TC-SHOP-001", "Pass", "2026-11-09T10:00:00")])
+        self.assertTrue(ac.report(self.ws, self.ONE)["complete"])
+        with open(os.path.join(self.ws, "runs", "batch_android_retest.json"), "w", encoding="utf-8") as f:
+            f.write('{"results": [')                                # a write that stopped: it may hold a Question
+        rep = ac.report(self.ws, self.ONE)
+        self.assertEqual((rep["complete"], rep["exit"]), (False, 1))
+        self.assertTrue(any("runs/batch_android_retest.json" in p and "NOT complete" in p for p in rep["problems"]))
+        only_workbook = ac.report(self.ws, self.ONE, run_logs=False)     # it does not claim to have read them
+        self.assertEqual((only_workbook["exit"], only_workbook["problems"]), (0, []))
+
+    def test_a_map_or_a_project_that_cannot_be_used_is_a_usage_error_and_not_a_traceback(self):
+        for name, content in (("a.json", "{not json"), ("b.json", "[]"), ("c.json", '{"criteria": ["AC1"]}'),
+                              ("d.json", '{"criteria": {"id": "AC1"}}')):
+            code, out = self.run_main("report", self.saved_map(content, name))
+            self.assertEqual(code, 2, out)
+            self.assertIn(name, out)
+        code, out = self.run_main("report", "analysis/none.json")
+        self.assertEqual(code, 2)
+        self.assertIn("none.json", out)
+        good = self.saved_map(self.ONE)
+        os.remove(os.path.join(self.ws, CFG["file"]))
+        self.assertEqual(self.run_main("report", good)[0], 2)
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write("project: [")
+        self.assertEqual(self.run_main("report", good)[0], 2)
+
+    def test_init_reads_a_broken_ticket_memory_as_a_usage_error_and_writes_only_inside_the_workspace(self):
+        self.memory(123, "Given a cart")
+        outside = os.path.join(os.path.dirname(self.ws), "outside.json")
+        for out_file in (outside, "../outside.json", "history/map.json"):
+            code, out = self.run_main("init", "123", "--out", out_file)
+            self.assertEqual(code, 2, out)
+            self.assertFalse(os.path.exists(os.path.join(self.ws, out_file)))
+        self.assertEqual(self.run_main("init", "123", "--out", "analysis/mine.json")[0], 0)
+        with open(os.path.join(self.ws, "memory", "tickets", "azure-devops__demo__x__124.json"), "w", encoding="utf-8") as f:
+            f.write("{")
+        code, out = self.run_main("init", "124")
+        self.assertEqual(code, 2)
+        self.assertIn("azure-devops__demo__x__124.json", out)
+
+    def test_two_ticket_sources_with_the_same_number_are_named_and_one_is_chosen_by_its_file(self):
+        self.memory(123, "Given a cart")
+        folder = os.path.join(self.ws, "memory", "tickets")
+        with open(os.path.join(folder, "azure-devops__demo__y__123.json"), "w", encoding="utf-8") as f:
+            json.dump({"ref": {"id": 123}, "components": {"fields": {"data": {"acceptance_criteria": "Given an order"}}}}, f)
+        code, out = self.run_main("init", "123")
+        self.assertEqual(code, 2)
+        self.assertIn("azure-devops__demo__x__123", out)
+        self.assertIn("azure-devops__demo__y__123", out)
+        self.assertFalse(os.path.exists(os.path.join(self.ws, "analysis", "ac_map_123.json")))
+        self.assertEqual(self.run_main("init", "azure-devops__demo__y__123")[0], 0)
+        with open(os.path.join(self.ws, "analysis", "ac_map_azure-devops__demo__y__123.json"), encoding="utf-8") as f:
+            amap = json.load(f)
+        self.assertEqual((amap["pbi"], amap["criteria"][0]["text"]), (123, "Given an order"))
+
+    def test_the_word_for_a_pass_is_the_one_of_the_project(self):
+        cases = self.proj["excel"]["cases"]
+        cases["statuses"] = ["Aprovado" if s == "Pass" else s for s in cases["statuses"]]
+        self.proj["dashboard"] = {"states": {"Aprovado": "ok", "Fail": "fail"}}
+        self.write_project()
+        self.set_status("TC-SHOP-001", "Aprovado")
+        rep = ac.report(self.ws, self.ONE)
+        self.assertEqual((rep["criteria"][0]["verdict"], rep["complete"]), ("passed", True))
+
+    def test_a_workspace_folder_with_brackets_is_read_like_any_other(self):
+        self.memory(123, "Given a cart")
+        self.saved_map(self.ONE)
+        other = os.path.join(os.path.dirname(self.ws), "shop [demo]")
+        shutil.copytree(self.ws, other)
+        self.addCleanup(shutil.rmtree, other, True)
+        self.assertIsNotNone(ac.ticket_memory(other, 123))
+        self.assertEqual(len(ac.audit_maps(other, [])["maps"]), 1)
+
 
 class ApprovalFiles(Fixture):
     def write(self, name, text):
@@ -753,6 +847,12 @@ class ApprovalFiles(Fixture):
         self.assertTrue(any("unbalanced «»" in p for p in caf.check_text("quote «open\n")))
         wrong = "<!-- count: attachments=3 -->\n- a\n- b\n\nfoo\n"
         self.assertEqual(caf.check_text(wrong), ["count 'attachments' declares 3 but the list that follows has 2 item(s) (line 1)"])
+        self.assertTrue(any("empty" in p for p in caf.check_text("")))
+        self.assertTrue(any("empty" in p for p in caf.check_text(" \n\n")))
+        self.assertEqual(caf.check_text("Steps:\n\n1) open the cart\n2) pay (by card)\n  a) with a code\n"), [])
+        self.assertTrue(any("unbalanced ()" in p for p in caf.check_text("1) open the cart (the one\n")))
+        for left in ("<batch_name>", "<pbi1>", "<id-2>"):
+            self.assertTrue(any("placeholder" in p for p in caf.check_text(f"Command:\n\n~~~\nrun {left}\n~~~\n")), left)
         cut_command = "Command:\n\n~~~\npython -m x --a 1 ...\n~~~\n"
         self.assertTrue(any("ellipsis" in p for p in caf.check_text(cut_command)))
         self.assertTrue(any("placeholder" in p for p in caf.check_text("Comando:\n\n~~~\nrun <file> --expect <token>\n~~~\n")))

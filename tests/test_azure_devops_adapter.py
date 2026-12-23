@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.dirname(os.path.abspath(__file__))]
 
 from ado_fake import FakeAzureDevOps, wiql_match
-from tracker_kit import ADO_ENV, PROJECT, Workspace
+from tracker_kit import ADO_ENV, PROJECT, Workspace, every_fault
 
 from adapters.azure_devops import fields as F
 from adapters.azure_devops import steps as S
@@ -402,6 +402,102 @@ class Apply(Base):
             self.assertNotIn(ADO_ENV["DS_ADO_PAT"], text)
 
 
+    def test_only_text_and_images_are_ever_uploaded(self):
+        names = ("network.har", "trace.zip", "report.pdf", "notes", "page.HTML", "events.jsonl", "cart.PNG")
+        for name in names:
+            self.ws.file(f"evidence/20260928/{name}", f"token {ADO_ENV['DS_ADO_PAT']}")
+        self.configure(results__attach_evidence=True)
+        path = self.batch([item("4712", "Fail", evidence=[f"evidence/20260928/{n}" for n in names])])
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        self.assertIn("network.har: not sent (attach it by hand)", self.out)
+        (attachments,) = self.fake.attachments.values()
+        self.assertEqual({a["fileName"]: base64.b64decode(a["stream"]).decode() for a in attachments},
+                         {"page.HTML": "token «DS_ADO_PAT»", "events.jsonl": "token «DS_ADO_PAT»"})
+
+    def test_two_evidence_files_with_one_name_stay_two(self):
+        self.configure(results__attach_evidence=True)
+        files = []
+        for side in ("web", "app"):
+            files.append(f"evidence/20260928/{side}/console.txt")
+            self.ws.file(files[-1], side)
+        path = self.batch([item("4712", "Fail", evidence=files)])
+        self.fake.fail_at = self.probe("apply", path) + 5       # run, results read, results, 1st file, then the 2nd
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 3, self.out)
+        self.fake.fail_at = None
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        (attachments,) = self.fake.attachments.values()
+        self.assertEqual({a["fileName"]: base64.b64decode(a["stream"]).decode() for a in attachments},
+                         {"20260928_web_console.txt": "web", "20260928_app_console.txt": "app"})
+        self.assertEqual(len(attachments), 2)
+        # a record from before the paths were kept: its file names still count
+        rec = self.ws.read_json("tracker/sent/batch_20260928_01.json")
+        self.assertEqual([w["path"] for w in rec["writes"] if w["kind"] == "attachment"], files)
+        rec["complete"] = False
+        for w in rec["writes"]:
+            if w["kind"] == "attachment":
+                w.pop("path")
+                w["file"] = "console.txt"
+        self.ws.file("tracker/sent/batch_20260928_01.json", rec)
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        self.assertEqual(len(next(iter(self.fake.attachments.values()))), 2)
+
+    def test_the_run_of_a_longer_batch_name_is_not_taken_for_this_one(self):
+        path = self.batch([item("4711", "Pass")], name="batch_1")
+        self.assertEqual(self.run_cli("apply", self.batch([item("4712", "Pass")], name="batch_12"), "--yes"), 0)
+        self.fake.drop_answer_at = None
+        self.fake.fail_at = len(self.fake.requests) + self.probe("apply", path) + 1     # batch_1's run never arrives
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 3, self.out)
+        self.fake.fail_at = None
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        self.assertEqual([r["name"] for r in self.fake.runs.values()],
+                         ["batch_12 · test · 2.4.1", "batch_1 · test · 2.4.1"])
+
+    def test_one_state_change_per_bug(self):
+        path = self.batch([item("4711", "Pass", bug="5001", bug_status="Closed"),
+                           item("4712", "Pass", bug=5001, bug_status="Closed")])
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        self.assertEqual(self.fake.items[5001]["fields"]["System.State"], "Closed")
+        rec = self.ws.read_json("tracker/sent/batch_20260928_01.json")
+        self.assertEqual([(w["case"], w["bug"]) for w in rec["writes"] if w["kind"] == "state"],
+                         [("4711", 5001), ("4712", 5001)])
+        path = self.batch([item("4711", "Pass", bug="5001", bug_status="Closed"),
+                           item("4712", "Pass", bug="5001", bug_status="Resolved")], name="two")
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 2)
+        self.assertIn("5001: two different bug_status", self.out)
+        self.assertEqual(self.writes(), [])
+
+    def test_a_long_comment_says_it_is_cut(self):
+        path = self.batch([item("4712", "Fail", actual="x" * 1001), item("4711", "Pass", actual="y" * 1000)])
+        self.assertEqual(self.run_cli("apply", path), 1)
+        self.assertIn("4712: the result's comment is cut at 1000 characters", self.out)
+        self.assertNotIn("4711: the result's comment", self.out)
+
+    def test_whatever_fails_the_same_command_finishes_it(self):
+        def build():
+            ws = Workspace({**ADO_PROJECT, "azure_devops": {**copy.deepcopy(AZURE), "results": {
+                **AZURE["results"], "attach_evidence": True}}}, env=ADO_ENV)
+            self.addCleanup(ws.cleanup)
+            ws.file("evidence/20260928/console.txt", "log")
+            ws.batch("batch_f", [item("4711", "Pass"), item("4712", "Fail", new_defect=NEW_DEFECT,
+                                                            evidence="evidence/20260928/console.txt"),
+                                 item("4713", "Fail", bug="5001"), item("4714", "Pass", bug="5001",
+                                                                        bug_status="Closed")])
+            return ws, seed(FakeAzureDevOps())
+
+        def state(ws, fake):
+            rec = ws.read_json("tracker/sent/batch_f.json")
+            return {"bugs": sorted(b["fields"]["System.Title"] for b in fake.of_type("Bug")),
+                    "bug": fake.items[5001]["fields"]["System.State"],
+                    "runs": [(r["state"], sorted((x["testCase"]["id"], x["outcome"], len(x["associatedBugs"]))
+                                                 for x in r["results"].values())) for r in fake.runs.values()],
+                    "comments": sorted(c["text"] for c in fake.comments[5001]),
+                    "attachments": [[a["fileName"] for a in v] for v in fake.attachments.values()],
+                    "record": (rec["complete"], rec["read_back"]),
+                    "kinds": sorted({w["kind"] for w in rec["writes"]} - {"state"}),
+                    "ids": sorted(IdCache(ws.path, "azure-devops").cases)}
+        every_fault(self, build, lambda ws: ["apply", "runs/batch_f.json"], state)
+
+
 class BugSearch(Base):
     def setUp(self):
         super().setUp()
@@ -443,7 +539,77 @@ class BugSearch(Base):
         self.assertIn("No candidate found", self.out)
 
 
+    def test_the_newest_come_first_and_what_is_left_out_is_said(self):
+        for n in range(60):
+            self.fake.new_item("Bug", {"System.Title": f"Coupon {n}", "Custom.Feature": "Coupons"}, wid=6000 + n)
+        draft = self.ws.file("draft.json", {"observed": "", "title": "x", "feature": "Coupons"})
+        self.assertEqual(self.run_cli("bug-search", draft), 0, self.out)
+        self.assertIn("50 candidate(s)", self.out)
+        self.assertIn("11 older one(s) not shown", self.out)      # 60 and the one of this class
+        keys = [line.split()[0] for line in self.lines if line.startswith("  6")]
+        self.assertEqual((keys[0], keys[-1], len(keys)), ("6059", "6010", 50))
+
+
 class ImportExport(Base):
+    def test_whatever_fails_the_same_export_finishes_it(self):
+        def build():
+            ws = Workspace({**ADO_PROJECT, "azure_devops": copy.deepcopy(AZURE)}, env=ADO_ENV)
+            self.addCleanup(ws.cleanup)
+            ws.file("new.json", {"cases": [{"id": f"NEW-{n}", "title": f"New case {n}", "steps": [{"action": "Open"}]}
+                                           for n in (1, 2)]})
+            return ws, seed(FakeAzureDevOps())
+
+        def state(ws, fake):
+            ids = IdCache(ws.path, "azure-devops").cases
+            return {"cases": [w["fields"]["System.Title"] for w in fake.of_type("Test Case") if w["id"] > 5000],
+                    "suite": len(fake.suites[13]["cases"]), "ids": {k: sorted(v.get("points") or {}) for k, v in
+                                                                    ids.items()},
+                    "complete": ws.read_json("tracker/sent/new.json")["complete"]}
+        every_fault(self, build, lambda ws: ["export-cases", "new.json"], state)
+
+    def test_shared_steps_inside_shared_steps(self):
+        """Azure DevOps nests the rest of the case inside each <compref>; and shared steps may use others."""
+        def one(action):
+            return S.to_xml([{"action": action, "data": "", "expected": ""}])[len('<steps id="0" last="2">'):-8]
+        inner = self.fake.new_item("Shared Steps", {"System.Title": "Log in", "Microsoft.VSTS.TCM.Steps":
+                                                    f'<steps id="0" last="2">{one("Type the user")}</steps>'})
+        outer = self.fake.new_item("Shared Steps", {"System.Title": "Start", "Microsoft.VSTS.TCM.Steps": ""})
+        outer["fields"]["Microsoft.VSTS.TCM.Steps"] = (
+            f'<steps id="0" last="3">{one("Open the shop")}<compref id="3" ref="{inner["id"]}"/>'
+            f'<compref id="4" ref="{outer["id"]}"/></steps>')           # and it names itself: never a loop
+        self.fake.items[4711]["fields"]["Microsoft.VSTS.TCM.Steps"] = (
+            f'<steps id="0" last="9"><compref id="2" ref="{outer["id"]}">{one("Add a coupon")}'
+            f'<compref id="5" ref="{inner["id"]}">{one("Pay")}</compref></compref></steps>')
+        self.fake.items[4712]["fields"]["Microsoft.VSTS.TCM.Steps"] = (
+            '<steps id="0" last="2"><compref id="2" ref="7999"/></steps>')
+        self.assertEqual(self.run_cli("import-cases"), 0, self.out)
+        doc = self.ws.read_json("tracker/cases.json")
+        cases = {c["id"]: [s["action"] for s in c["steps"]] for c in doc["cases"]}
+        self.assertEqual(cases["4711"], ["Open the shop", "Type the user", "Add a coupon", "Type the user", "Pay"])
+        flags = [f["flag"] for f in doc["flags"] if f["case"] == "4712"]
+        self.assertTrue(any("7999 could not be read" in f for f in flags), flags)
+        self.assertFalse(any("7999 expanded" in f for f in flags), flags)
+
+    def test_a_query_that_is_cut_or_not_flat_is_refused(self):
+        def answer(doc):
+            def transport(req, real=self.fake):
+                resp = real(req)
+                if "/wit/wiql" in req.url:
+                    resp.body = json.dumps(doc).encode()
+                return resp
+            return transport
+        many = {"queryType": "flat", "workItems": [{"id": i} for i in range(1, 5001)]}
+        tree = {"queryType": "tree", "workItemRelations": [{"target": {"id": 4711}}]}
+        for doc, part in ((many, "narrow the query"), (tree, "flat query")):
+            with self.subTest(part=part):
+                self.lines = []
+                query = "SELECT [System.Id] FROM WorkItemLinks WHERE [System.Title] = 'x'"
+                code = cli.main([self.ws.path, "import-cases", "--query", query], transport=answer(doc),
+                                printer=self.lines.append)
+                self.assertEqual(code, 4, self.out)
+                self.assertIn(part, self.out)
+        self.assertFalse(self.ws.exists("tracker/cases.json"))
+
     def test_import_follows_every_page(self):
         fake = seed(FakeAzureDevOps(page=100), n_cases=250)
         fake.points[9001]["outcome"] = "passed"
@@ -602,6 +768,14 @@ class Formatting(unittest.TestCase):
         self.assertEqual(from_html("<div><h2>Setup</h2><table><tr><td>a</td><td>b</td></tr></table></div>"),
                          ("Setup\n\na b", True))
         self.assertEqual(from_html("<div>Line 1<br>Line 2&nbsp;!</div>"), ("Line 1\nLine 2\xa0!", False))
+
+    def test_plain_text_with_a_less_than_is_kept_whole(self):
+        for text in ("if a<b then", "a < b", "x<y>z is a range", "total <= 3 & more", "<", "List<String> of 3"):
+            with self.subTest(text=text):
+                self.assertEqual(from_html(text), (text, False))
+        self.assertEqual(from_html("a &lt; b &amp; c"), ("a < b & c", False))
+        self.assertEqual(from_html("<p>if a &lt; b</p>"), ("if a < b", False))
+        self.assertEqual(from_html("<custom-tag>x</custom-tag>"), ("x", True))
 
     def test_steps_xml_round_trip(self):
         steps = [{"action": "Open <cart>", "data": "", "expected": ""},

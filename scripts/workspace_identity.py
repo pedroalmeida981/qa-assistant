@@ -34,7 +34,7 @@ def problems(proj: dict) -> list[str]:
     if not isinstance(block, dict):
         return ["workspace: expected {id: \"<stable id>\", kind: real|simulation} (technique-workspaces.md 4.1)"]
     out = []
-    extra = sorted(set(block) - {"id", "kind"})
+    extra = sorted(str(k) for k in set(block) - {"id", "kind"})
     if extra:
         out.append(f"workspace: unknown key(s) {extra}; only id and kind (technique-workspaces.md 4.1)")
     wid = block.get("id")
@@ -79,6 +79,15 @@ def real(path: str) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
+def same_folder(a: str, b: str) -> bool:
+    """The same folder on the disk, however it was written: macOS keeps the case and the Unicode form that were typed,
+    so two texts can name one folder. By path when one of them does not exist."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return real(a) == real(b)
+
+
 def _inside(path: str, base: str) -> bool:
     p, b = real(path), real(base)
     return p == b or p.startswith(b.rstrip(os.sep) + os.sep)
@@ -107,7 +116,7 @@ def session_conflict(target: str, cwd: str, framework: str | None = None) -> dic
     command that opens a session in the target. Real paths decide, never the project's name or the identity's id: a copy
     that kept the real identity is still another folder."""
     session = session_workspace(cwd, framework)
-    if session is None or real(session) == real(target):
+    if session is None or same_folder(session, target):
         return None
     s_id, t_id = read(session), read(target)
     return {"session": os.path.realpath(session), "session_identity": s_id, "target": os.path.realpath(target),

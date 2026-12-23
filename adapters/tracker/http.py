@@ -13,6 +13,8 @@ dependency.
   back-end's marker search decides whether it happened (section 2.5).
 - A 401 re-authenticates once (the Xray token expires); a second 401, or a 403, is exit 3 with the reason, never
   with the token.
+- A redirect is never followed: the credentials would go to whatever address the answer names. It is an authentication
+  error (exit 3). A web page where data was expected (the other way a sign-in page answers) is exit 3 too.
 - Redaction (the Redactor of scripts/common.py, given the credentials and any token obtained at run time) on every
   message, and on the recordings (`--record`).
 """
@@ -20,6 +22,8 @@ dependency.
 from __future__ import annotations
 
 import email.utils
+import functools
+import http.client
 import json
 import os
 import random
@@ -29,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 # scripts/ (for common) is on sys.path: the package's __init__ imports .config, which puts it there, first
@@ -37,6 +41,7 @@ from common import REDACTED, Redactor
 
 from .errors import (
     AuthFailed,
+    BadAnswer,
     HttpError,
     InvalidInput,
     RateLimited,
@@ -50,6 +55,7 @@ MAX_RETRY_AFTER = 120.0
 BACKOFF_BASE = 1.0
 BACKOFF_CAP = 60.0
 MAX_ITEMS = 5000
+MAX_EMPTY_PAGES = 20        # empty pages in a row, each with another token: the tracker is not getting anywhere
 RETRY_STATUSES = (429, 502, 503, 504)
 IDEMPOTENT_METHODS = ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
 
@@ -86,6 +92,7 @@ class Response:
     status: int
     headers: dict = field(default_factory=dict)
     body: bytes = b""
+    what: str = ""      # the request it answers, for the message of json()
 
     def __post_init__(self):
         self.headers = {str(k).lower(): str(v) for k, v in (self.headers or {}).items()}
@@ -98,27 +105,51 @@ class Response:
         return self.body.decode("utf-8", errors="replace")
 
     def json(self):
-        return json.loads(self.body.decode("utf-8")) if self.body else None
+        try:
+            return json.loads(self.body.decode("utf-8")) if self.body else None
+        except ValueError:
+            raise BadAnswer(f"{self.what or 'the tracker'}: the answer (HTTP {self.status}, {len(self.body)} bytes) is "
+                            "not JSON") from None
+
+    @property
+    def is_web_page(self) -> bool:
+        return (self.header("content-type", "").lower().startswith("text/html")
+                or self.body[:200].lstrip().lower().startswith((b"<!doctype html", b"<html")))
 
 
 Transport = Callable[[Request], Response]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is returned as it is. urllib would send the same headers, `Authorization` included, to the new address."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+@functools.cache
+def _opener():
+    return urllib.request.build_opener(_NoRedirect)
+
+
 def urllib_transport(req: Request) -> Response:
-    """The real transport: urllib, any HTTP status returned as a Response."""
+    """The real transport: urllib, any HTTP status returned as a Response (a redirect too)."""
     r = urllib.request.Request(req.url, data=req.body, method=req.method, headers=req.headers)
     try:
-        with urllib.request.urlopen(r, timeout=req.timeout) as resp:
-            return Response(resp.status, dict(resp.headers.items()), resp.read())
-    except urllib.error.HTTPError as e:
-        with e:
-            return Response(e.code, dict(e.headers.items()) if e.headers else {}, e.read() or b"")
+        try:
+            with _opener().open(r, timeout=req.timeout) as resp:
+                return Response(resp.status, dict(resp.headers.items()), resp.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return Response(e.code, dict(e.headers.items()) if e.headers else {}, e.read() or b"")
     except TimeoutError as e:
         raise TransportTimeout(f"no answer in {req.timeout:g} s") from e
     except urllib.error.URLError as e:
         if isinstance(e.reason, (TimeoutError, socket.timeout)):
             raise TransportTimeout(f"no answer in {req.timeout:g} s") from e
         raise TransportError(str(e.reason)) from e
+    except http.client.HTTPException as e:      # cut in the middle, or not HTTP: as good as no answer
+        raise TransportError(f"broken answer ({type(e).__name__})") from e
     except (ConnectionError, OSError) as e:
         raise TransportError(str(e)) from e
 
@@ -231,17 +262,20 @@ class HttpClient:
         step = min(BACKOFF_CAP, BACKOFF_BASE * 2 ** (attempt - 1))
         return step * (0.5 + 0.5 * self.rng())
 
-    def _record(self, req: Request, resp: Response | None, error: str | None = None):
+    def _record(self, req: Request, resp: Response | None, error: str | None = None, sensitive: bool = False):
         if self.recorder is not None:
+            if sensitive and resp is not None and resp.status < 400:
+                resp = replace(resp, body=json.dumps(REDACTED).encode("utf-8"))
             self.recorder.write(req, resp, error)
 
     # -- the request --------------------------------------------------------------------------------------------
 
     def request(self, method: str, path: str, *, json_body=None, body: bytes | None = None,
                 headers: dict | None = None, params: dict | None = None, read: bool = False,
-                idempotent: bool | None = None, timeout: float | None = None) -> Response:
-        """One request, with the retry policy of the module's docstring. Returns the 2xx/3xx Response; raises
-        AuthFailed / RateLimited / Unavailable / UncertainWrite (exit 3) or HttpError (other 4xx)."""
+                idempotent: bool | None = None, timeout: float | None = None, sensitive: bool = False) -> Response:
+        """One request, with the retry policy of the module's docstring. Returns the 2xx Response; raises AuthFailed /
+        RateLimited / Unavailable / UncertainWrite (exit 3) or HttpError (other 4xx). `sensitive`: the answer is itself
+        a secret not known yet (a token), so `--record` never saves it."""
         method = method.upper()
         url = self.url(path, params)
         retryable = read or (idempotent if idempotent is not None else method in IDEMPOTENT_METHODS)
@@ -268,7 +302,13 @@ class HttpClient:
                     raise Unavailable(f"{what}: no answer after {attempt} attempts ({reason})") from None
                 self.sleep(self.retry_delay(None, attempt))
                 continue
-            self._record(req, resp)
+            self._record(req, resp, sensitive=sensitive)
+            if 300 <= resp.status < 400:
+                where = urllib.parse.urlsplit(resp.header("location", "")).netloc or "another address"
+                raise AuthFailed(self.redactor.text(
+                    f"{what}: redirected to {where} (HTTP {resp.status}); not followed, so the credentials were not "
+                    "sent there. It is usually a sign-in page: check the credentials' variables in .env and the "
+                    "tracker's address in project.yaml"))
             if resp.status == 401:
                 if reauthenticated or self.reauth is None:
                     raise AuthFailed(f"{what}: authentication refused ({self._reason(resp)}): check the "
@@ -296,6 +336,10 @@ class HttpClient:
             if resp.status >= 400:
                 raise HttpError(resp.status, f"{what}: {self._reason(resp)}",
                                 self.redactor.text(resp.text[:2000]))
+            if resp.is_web_page:
+                raise BadAnswer(f"{what}: a web page came back instead of data (HTTP {resp.status}), usually the "
+                                "sign-in page: check the credentials' variables in .env")
+            resp.what = what if retryable else f"{what} (a write: it may have been done)"
             return resp
 
     def get(self, path: str, **kw) -> Response:
@@ -310,11 +354,12 @@ class HttpClient:
 def paginate_token(fetch: Callable[[str | None], tuple[list, str | None]], max_items: int = MAX_ITEMS) -> list:
     """Token pagination (Jira's nextPageToken, Azure DevOps' x-ms-continuationtoken): `fetch(token)` returns
     (items, next token or None). Followed to the end; more than max_items is a usage error (exit 4: narrow the
-    query); a token repeated by the tracker is exit 3 instead of a loop."""
-    items, token, seen = [], None, set()
+    query); a token repeated by the tracker, or MAX_EMPTY_PAGES empty pages in a row, is exit 3 instead of a loop."""
+    items, token, seen, empty = [], None, set(), 0
     while True:
         page, token = fetch(token)
         items.extend(page or [])
+        empty = 0 if page else empty + 1
         if len(items) > max_items:
             raise InvalidInput(f"more than {max_items} items: narrow the query (e.g. --query with a component "
                                "or a suite)")
@@ -322,13 +367,16 @@ def paginate_token(fetch: Callable[[str | None], tuple[list, str | None]], max_i
             return items
         if token in seen:
             raise Unavailable("the tracker returned the same page token twice: pagination stopped")
+        if empty >= MAX_EMPTY_PAGES:
+            raise Unavailable(f"the tracker returned {empty} empty pages in a row: pagination stopped")
         seen.add(token)
 
 
 def paginate_offset(fetch: Callable[[int, int], tuple[list, int | None]], limit: int = 100,
                     max_items: int = MAX_ITEMS) -> list:
     """Offset pagination (Xray GraphQL start/limit/total): `fetch(start, limit)` returns (items, total or None).
-    Stops at the total, or at a short or empty page."""
+    With a total, only the total or an empty page ends it: a server may give fewer items than asked. Without one, a
+    short page is the last."""
     items, start = [], 0
     while True:
         page, total = fetch(start, limit)
@@ -337,7 +385,7 @@ def paginate_offset(fetch: Callable[[int, int], tuple[list, int | None]], limit:
         if len(items) > max_items or (total is not None and total > max_items):
             raise InvalidInput(f"more than {max_items} items: narrow the query")
         start += len(page)
-        if not page or len(page) < limit or (total is not None and start >= total):
+        if not page or (len(page) < limit if total is None else start >= total):
             return items
 
 

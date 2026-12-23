@@ -192,7 +192,8 @@ def wiql_match(query: str, wi: dict) -> bool:
 
 class FakeAzureDevOps:
     """Transport of a fake Azure DevOps. `drop_answer_at=n`: the n-th request is DONE, but its answer is lost
-    (timeout): the uncertain write. `fail_at=n`: the n-th request never reaches the server. `automation`: work item id
+    (timeout): the uncertain write. `fail_at=n`: the n-th request never reaches the server. `down_from=n`: neither does
+    any request from the n-th on. `refuse_at=(n, status)`: the n-th request is refused with that status, not done. `automation`: work item id
     -> an outcome a rule replaces on a result (the read back sees a difference). `process`: Agile, Scrum, CMMI, Basic
     or "Inherited" (a process inherited from Agile). `page`: page size of the continuation-token lists."""
 
@@ -207,6 +208,7 @@ class FakeAzureDevOps:
         self.attachments: dict[int, list] = {}
         self.requests: list[Request] = []
         self.fail_at, self.drop_answer_at = fail_at, drop_answer_at
+        self.down_from, self.refuse_at = None, None
         self.automation, self.process, self.page = automation or {}, process, page
         self.next_id, self.next_point, self.next_run, self.next_result = 5000, 9000, 100, 100000
         self.pages: list[int] = []
@@ -248,8 +250,10 @@ class FakeAzureDevOps:
     def __call__(self, req: Request) -> Response:
         self.requests.append(req)
         n = len(self.requests)
-        if self.fail_at == n:
+        if self.fail_at == n or (self.down_from and n >= self.down_from):
             raise TransportTimeout(f"fault injected at request {n}")
+        if self.refuse_at and self.refuse_at[0] == n:
+            return self.error(self.refuse_at[1], "refused")
         resp = self.handle(req)
         if self.drop_answer_at == n:
             raise TransportTimeout(f"answer lost at request {n} (the server did it)")

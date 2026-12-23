@@ -12,7 +12,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -22,10 +22,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 from common import evidence_local
 
 from .config import TASKS, TrackerConfig, is_question, not_sent
-from .errors import InvalidInput, NotImplementedYet
+from .errors import Conflict, InvalidInput, NotImplementedYet
 from .http import HttpClient, Recorder, SecretRedactor, Transport, urllib_transport
 
 MAX_EVIDENCE_BYTES = 10 * 1024 * 1024
+# what can leave the computer (section 8): text files, because a credential in them can be redacted; and, only with
+# evidence: "text+screenshot", images and videos. Nothing else: a .har, a .zip or a .pdf has cookies and tokens inside
+TEXT_FILES = (".txt", ".log", ".json", ".jsonl", ".md", ".csv", ".tsv", ".xml", ".html", ".htm", ".yaml", ".yml")
 IMAGE_OR_VIDEO = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".webm", ".mov", ".avi", ".mkv")
 
 
@@ -78,6 +81,11 @@ class Item:
     status: str
     target: str | None      # the tracker's status/outcome; None = not sent
     data: dict
+
+    @property
+    def bug(self) -> str | None:
+        """The existing bug of the item, always written the same way (a file may have 5001, "5001" or " DS-50 ")."""
+        return str(self.data.get("bug") if self.data.get("bug") is not None else "").strip() or None
 
 
 @dataclass
@@ -136,6 +144,11 @@ def _evidence_list(value) -> list | None:
     return None
 
 
+def _known(value, options) -> bool:
+    """`value in options`, for a value read from a file: a list or a map there is not a known value, not a crash."""
+    return isinstance(value, Hashable) and value in options
+
+
 def validate_batch(doc: dict, config: TrackerConfig) -> list[str]:
     """Read only: every problem that prevents sending the batch (empty = it can be resolved and sent)."""
     results = doc.get("results")
@@ -151,7 +164,7 @@ def validate_batch(doc: dict, config: TrackerConfig) -> list[str]:
         env = run.get("environment")
         if env in (None, ""):
             problems.append("run.environment is missing (methodology 7.1)")
-        elif env not in envs:
+        elif not _known(env, envs):
             problems.append(f"run.environment {env!r} is not a key of environments in project.yaml: {list(envs)}")
         if run.get("build") in (None, ""):
             problems.append("run.build is missing: the version/build tested (methodology 9.2)")
@@ -173,7 +186,7 @@ def validate_batch(doc: dict, config: TrackerConfig) -> list[str]:
             problems.append(f"{where}: 'status' is missing")
         elif is_question(status):
             problems.append(f"{where}: status {status!r} -- resolve the Question before sending (methodology 8.5)")
-        elif status not in statuses:
+        elif not _known(status, statuses):
             problems.append(f"{where}: status {status!r} is not a key of {config.status_map_name} "
                             f"{list(statuses)}")
         new = item.get("new_defect")
@@ -187,14 +200,15 @@ def validate_batch(doc: dict, config: TrackerConfig) -> list[str]:
                 missing = [k for k in ("title", "expected", "observed") if new.get(k) in (None, "")]
                 if missing:
                     problems.append(f"{where}: the new_defect misses {missing} (methodology 9.2)")
-                if priorities and new.get("priority") not in (None, "") and new["priority"] not in priorities:
+                if priorities and new.get("priority") not in (None, "") \
+                        and not _known(new["priority"], priorities):
                     problems.append(f"{where}: priority of the new_defect {new['priority']!r} outside "
                                     f"{priorities}")
         bug_status = item.get("bug_status")
         if bug_status not in (None, ""):
             if item.get("bug") in (None, ""):
                 problems.append(f"{where}: bug_status without a 'bug' (the existing bug it applies to)")
-            if bug_status not in bug_statuses:
+            if not _known(bug_status, bug_statuses):
                 problems.append(f"{where}: bug_status {bug_status!r} outside {config.bug_statuses_name} "
                                 f"{bug_statuses}")
         files = _evidence_list(item.get("evidence"))
@@ -206,7 +220,7 @@ def validate_batch(doc: dict, config: TrackerConfig) -> list[str]:
                 problems.append(f"{where}: evidence {rel!r} is outside the workspace's evidence/")
             elif not os.path.isfile(real):
                 problems.append(f"{where}: evidence {rel!r} does not exist")
-            elif config.attach_evidence and os.path.getsize(real) > MAX_EVIDENCE_BYTES:
+            elif config.attach_evidence and not _stays_here(rel, config) and os.path.getsize(real) > MAX_EVIDENCE_BYTES:
                 problems.append(f"{where}: evidence {rel!r} is over {MAX_EVIDENCE_BYTES // (1024 * 1024)} MB")
     dup = sorted(tc for tc, n in seen.items() if n > 1)
     if dup:
@@ -231,18 +245,73 @@ def prepare_batch(path: str, config: TrackerConfig) -> Batch:
     return Batch(batch_id, path, doc, identity, dict(doc["run"]), items)
 
 
+def _stays_here(name: str, config: TrackerConfig) -> str | None:
+    """Why an evidence file is not uploaded (with attach_evidence on), or None when it goes."""
+    if name.lower().endswith(TEXT_FILES):
+        return None
+    if name.lower().endswith(IMAGE_OR_VIDEO):
+        return None if config.evidence_policy == "text+screenshot" else \
+            "a screenshot/video goes only with evidence: \"text+screenshot\""
+    return "not sent (attach it by hand): only text files, where a credential can be redacted, and images are uploaded"
+
+
 def split_evidence(workspace: str, files: list[str], config: TrackerConfig) -> tuple[list[str], list[str]]:
     """(files to send, reasons of the files not sent) under the decision of 28.09.2026: nothing without
-    attach_evidence; images and videos only with evidence: "text+screenshot" (they cannot be redacted)."""
+    attach_evidence; TEXT_FILES; IMAGE_OR_VIDEO only with evidence: "text+screenshot" (they cannot be redacted);
+    nothing else. A file named twice goes once."""
     if not config.attach_evidence:
         return [], [f"{f}: attach_evidence is off" for f in files]
     send, skipped = [], []
     for f in files:
-        if f.lower().endswith(IMAGE_OR_VIDEO) and config.evidence_policy != "text+screenshot":
-            skipped.append(f"{f}: a screenshot/video goes only with evidence: \"text+screenshot\"")
-        else:
-            send.append(evidence_path(workspace, f) or f)
+        reason = _stays_here(f, config)
+        path = evidence_path(workspace, f) or f
+        if reason:
+            skipped.append(f"{f}: {reason}")
+        elif path not in send:
+            send.append(path)
     return send, skipped
+
+
+def evidence_label(workspace: str, path: str) -> str:
+    """The path of an evidence file as the run log has it: evidence/<day>/<file>."""
+    return os.path.relpath(path, os.path.realpath(workspace)).replace(os.sep, "/")
+
+
+def upload_names(workspace: str, paths: list[str]) -> dict[str, str]:
+    """path -> the name it is uploaded with: its own, or its path under evidence/ when two files of the case share it
+    (web/console.txt and app/console.txt), so neither is taken for the other."""
+    names = [os.path.basename(p).lower() for p in paths]
+    return {p: os.path.basename(p) if names.count(os.path.basename(p).lower()) == 1 else
+            evidence_label(workspace, p).removeprefix("evidence/").replace("/", "_") for p in paths}
+
+
+def evidence_bytes(path: str, redactor) -> bytes:
+    """What is uploaded: a text file with every credential replaced by its name, an image as it is."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if path.lower().endswith(TEXT_FILES):
+        data = redactor.text(data.decode("utf-8", errors="replace")).encode("utf-8")
+    return data
+
+
+def bug_status_changes(batch: Batch, record, kind: str) -> dict[str, tuple[str, list[str]]]:
+    """bug -> (the status wanted, the cases that ask for it): one change per bug, however many cases name it. A bug
+    whose change the record (`kind`) already has is left out. Two different statuses for one bug: Conflict (exit 2)."""
+    out: dict[str, tuple[str, list[str]]] = {}
+    problems = []
+    for item in batch.items:
+        want = item.data.get("bug_status")
+        if want in (None, "") or item.bug is None:
+            continue
+        first, cases = out.setdefault(item.bug, (str(want), []))
+        if str(want).lower() != first.lower():
+            problems.append(f"{item.bug}: two different bug_status in the batch: {first!r} ({', '.join(cases)}) and "
+                            f"{want!r} ({item.tc})")
+        cases.append(item.tc)
+    if problems:
+        raise Conflict("one bug can only get one status: nothing sent; keep one of them in the run log", problems)
+    return {bug: (want, cases) for bug, (want, cases) in out.items()
+            if not any(record.find(kind, tc) for tc in cases)}
 
 
 # --- export-cases input (section 7) -----------------------------------------------------------------------------------

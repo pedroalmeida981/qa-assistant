@@ -74,12 +74,14 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 import workspace_identity
 from common import (
     OutsideWorkspace,
+    ProjectError,
     WorkspaceBusy,
     atomic_write,
     read_project,
     same_build,
     workspace_lock,
     workspace_path,
+    yaml_problem,
 )
 
 GATE_RUN = "run"
@@ -108,23 +110,39 @@ class LedgerError(Exception):
 
 # --- policy ---------------------------------------------------------------------------------------------------------
 
-def policy_problems(proj: dict) -> list[str]:
-    """What is wrong with `policy:` in project.yaml; [] when absent or right (validate_project)."""
+def _policy_shape(proj: dict) -> list[str]:
+    """What is misspelt in `policy:` (a key or a value outside the known ones), named; [] when absent or right. The
+    gates refuse on it: a misspelt option must not turn a gate off in silence."""
     policy = proj.get("policy") if isinstance(proj, dict) else None
     if policy is None:
         return []
     if not isinstance(policy, dict) or set(policy) - {"approvals"}:
-        return ["policy: expected {approvals: {run: per-platform|with-request}} (docs/procedures/approvals.md)"]
+        other = f", not {', '.join(sorted(map(str, set(policy) - {'approvals'})))}" if isinstance(policy, dict) else ""
+        return [(f"policy: expected {{approvals: {{run: per-platform|with-request}}}}{other} "
+                 "(docs/procedures/approvals.md)")]
     approvals = policy.get("approvals")
     if approvals is None:
         return []
     if not isinstance(approvals, dict) or set(approvals) - {"run", "plan"}:
-        return ["policy.approvals: only `run` and `plan` are known in this version (docs/procedures/approvals.md)"]
+        other = (f", not {', '.join(sorted(map(str, set(approvals) - {'run', 'plan'})))}"
+                 if isinstance(approvals, dict) else "")
+        return [(f"policy.approvals: only `run` and `plan` are known in this version{other} "
+                 "(docs/procedures/approvals.md)")]
     out = []
     if "run" in approvals and approvals["run"] not in RUN_VALUES:
-        out.append(f"policy.approvals.run must be one of {list(RUN_VALUES)}")
+        out.append(f"policy.approvals.run must be one of {list(RUN_VALUES)}, not {approvals['run']!r}")
     if "plan" in approvals and approvals["plan"] not in PLAN_VALUES:
-        out.append(f"policy.approvals.plan must be one of {list(PLAN_VALUES)}")
+        out.append(f"policy.approvals.plan must be one of {list(PLAN_VALUES)}, not {approvals['plan']!r}")
+    return out
+
+
+def policy_problems(proj: dict) -> list[str]:
+    """What is wrong with `policy:` in project.yaml; [] when absent or right (validate_project)."""
+    out = _policy_shape(proj)
+    approvals = ((proj.get("policy") if isinstance(proj, dict) else None) or {})
+    approvals = approvals.get("approvals") if isinstance(approvals, dict) else None
+    if not isinstance(approvals, dict):
+        return out
     if approvals.get("run") == "per-platform" and not workspace_identity.identity(proj):
         out.append("policy.approvals.run: per-platform needs the workspace's identity (workspace: {id, kind}; "
                    "technique-workspaces.md 4.1)")
@@ -134,16 +152,26 @@ def policy_problems(proj: dict) -> list[str]:
     return out
 
 
-def run_per_platform(proj: dict) -> bool:
+def _policy(proj: dict, gate: str) -> object:
     policy = proj.get("policy") if isinstance(proj, dict) else None
     approvals = policy.get("approvals") if isinstance(policy, dict) else None
-    return isinstance(approvals, dict) and approvals.get("run") == "per-platform"
+    return approvals.get(gate) if isinstance(approvals, dict) else None
+
+
+def run_per_platform(proj: dict) -> bool:
+    """Whether the run gate is on. Also with a misspelt policy: the gate then refuses and names it (`_policy_shape`)."""
+    return _policy(proj, "run") == "per-platform" or bool(_policy_shape(proj))
 
 
 def plan_required(proj: dict) -> bool:
-    policy = proj.get("policy") if isinstance(proj, dict) else None
-    approvals = policy.get("approvals") if isinstance(policy, dict) else None
-    return isinstance(approvals, dict) and approvals.get("plan") == "required"
+    """Whether the plan gate is on; with a misspelt policy, as `run_per_platform`."""
+    return _policy(proj, "plan") == "required" or bool(_policy_shape(proj))
+
+
+def _policy_refusal(proj: dict) -> str | None:
+    wrong = _policy_shape(proj)
+    return (f"project.yaml: {'; '.join(wrong)}: whether the QA's approval is required is not known. Correct the policy"
+            if wrong else None)
 
 
 # --- the register ---------------------------------------------------------------------------------------------------
@@ -159,7 +187,7 @@ def read(workspace: str) -> list[dict]:
         return []
     try:
         with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            lines = f.read().split("\n")      # one line per \n only: a quote may hold a Unicode line separator
     except (OSError, UnicodeDecodeError) as e:
         raise LedgerError(f"{path} cannot be read ({e}): nothing was changed") from None
     out = []
@@ -215,15 +243,13 @@ def _plan_fields(workspace: str, plan: str | None) -> dict:
     if not plan:
         return {}
     import run_log
-    out = dict(run_log._plan_run(workspace, plan))
     try:
-        import yaml
-        with open(workspace_path(workspace, *plan.split("/")), encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-        if isinstance(data, dict) and data.get("pbi"):
-            out["pbi"] = str(data["pbi"]).strip()
-    except (OSError, ValueError, ImportError, OutsideWorkspace):
-        pass
+        out = dict(run_log._plan_run(workspace, plan))
+        data = run_log.read_plan(workspace, plan) or {}
+    except run_log.UsageError as e:
+        raise UsageError(str(e)) from None
+    if data.get("pbi"):
+        out["pbi"] = str(data["pbi"]).strip()
     return out
 
 
@@ -233,6 +259,18 @@ def _identity_or_refuse(workspace: str) -> dict:
         raise Refused(f"{workspace} declares no identity (project.yaml workspace: {{id, kind}}): a decision is "
                       "recorded only in a workspace with an explicit identity (technique-workspaces.md 4.1)")
     return ident
+
+
+def _other_platform(proj: dict, name: str, doc: dict, platform: str) -> str | None:
+    """Why `platform` is not the batch's, or None: the platform of a batch is its run block's, else the one
+    `report.platforms` gives its name (the reports count it there); only then what the plan says."""
+    import run_log
+    own = run_log._platform_of(proj, name, doc)
+    if not own or own.strip().lower() == str(platform).strip().lower():
+        return None
+    where = "its run log's run block" if (doc.get("run") or {}).get("platform") else "report.platforms, by its name"
+    return (f"{name} is a batch of {own.strip().lower()!r} ({where}), not {str(platform).strip().lower()!r}: correct the "
+            "platform, or give the batch a name of that platform")
 
 
 def record_run(workspace: str, pbi: str, batch: str, platform: str, environment: str, build: str, plan: str,
@@ -245,12 +283,12 @@ def record_run(workspace: str, pbi: str, batch: str, platform: str, environment:
         if not str(value or "").strip():
             raise UsageError(f"{name} is required: a decision is recorded with every field, nothing is inferred")
     ident = _identity_or_refuse(workspace)
-    rel = os.path.relpath(workspace_path(workspace, *plan.replace("\\", "/").split("/")), workspace).replace(os.sep, "/")
+    rel = _rel(workspace, plan)
     sha = plan_sha(workspace, rel)
     import run_log
     name = run_log.batch_id(batch)
-    recorded = run_log.read_log(run_log.run_log_path(workspace, name)).get("plan")
-    own = recorded or run_log.own_plan(workspace, name)
+    doc = run_log.read_log(run_log.run_log_path(workspace, name))
+    own = doc.get("plan") or run_log.own_plan(workspace, name)
     if own != rel:
         raise Refused(f"{rel} is not the plan of {name} (its plan: {own or 'none'}): a decision is recorded for the "
                       "batch's own plan, the one its run log follows: nothing was written")
@@ -260,6 +298,9 @@ def record_run(workspace: str, pbi: str, batch: str, platform: str, environment:
         if declared.get(key) and str(declared[key]).strip().lower() != given.lower():
             raise Refused(f"the plan {rel} declares {key} {declared[key]!r}, not {given!r}: the decision must match the "
                           "plan it authorises: nothing was written")
+    other = _other_platform(read_project(workspace), name, doc, platform)
+    if other:
+        raise Refused(f"{other}: nothing was written")
     with workspace_lock(workspace):
         entries = read(workspace)
         revoked = {e["revokes"] for e in entries if e.get("revokes")}
@@ -310,7 +351,7 @@ def revoke(workspace: str, aid: str, declared_by: str, message_ref: str, reason:
 def context_of(workspace: str, proj: dict, batch: str, platform: str | None = None, environment: str | None = None,
                build: str | None = None, doc: dict | None = None) -> dict:
     """The batch's effective context: the run log's run block first (what was recorded), else the values given, else
-    the plan's `run:`; the plan recorded in the run log (else the batch's own plan) and its SHA-256. The names under
+    the plan's `run:`; for the platform, `report.platforms` comes right after the run block. The plan recorded in the run log (else the batch's own plan) and its SHA-256. The names under
     which a decision may have been recorded: the batch, and for a remote run the batch it came from."""
     import run_log
     name = run_log.batch_id(batch)
@@ -326,8 +367,7 @@ def context_of(workspace: str, proj: dict, batch: str, platform: str | None = No
     build_source = ("run log" if run.get("build") else "argument" if build else
                     "plan (declared)" if planned.get("build") else None)
     ctx = {"batch": name, "names": sorted(names),
-           "platform": run.get("platform") or platform or planned.get("platform")
-           or run_log._platform_of(proj, name, doc),
+           "platform": run_log._platform_of(proj, name, doc) or platform or planned.get("platform"),
            "environment": run.get("environment") or environment or planned.get("environment"),
            "build": run.get("build") or build or planned.get("build"), "build_source": build_source,
            "pbi": planned.get("pbi"), "plan": plan, "plan_sha256": None, "plan_recorded": bool(doc.get("plan"))}
@@ -387,12 +427,17 @@ def gate_for_add(workspace: str, proj: dict, name: str, doc: dict, environment: 
     (also None without the policy). The plan recorded in the run log is required: it is what was approved."""
     if not run_per_platform(proj):
         return None
+    if _policy_refusal(proj):
+        return _policy_refusal(proj)
     if not workspace_identity.identity(proj):
         return "policy.approvals.run: per-platform needs the workspace's identity (workspace: {id, kind})"
     if not doc.get("plan"):
         return ("policy.approvals.run: the batch's plan is not recorded in its run log: record it first "
                 "(run_log.py plan), so the approval can be checked against its content")
-    ctx = context_of(workspace, proj, name, None, environment, build, doc=doc)
+    try:
+        ctx = context_of(workspace, proj, name, None, environment, build, doc=doc)
+    except UsageError as e:
+        return f"policy.approvals.run: {e}"
     missing = [k for k in ("platform", "environment", "build") if not ctx.get(k)]
     if ctx.get("build_source") == "plan (declared)":
         return ("policy.approvals.run: the build OBSERVED on the target is not known (no --build and no build in the "
@@ -419,6 +464,7 @@ def run_status_by_platform(workspace: str, pbi: str, platforms: list[str]) -> di
         entries = read(workspace)
     except LedgerError as e:
         return {p: {"status": "unreadable", "reason": str(e), "approval": None} for p in platforms}
+    import run_log
     proj = read_project(workspace)
     out = {}
     for platform in platforms:
@@ -428,8 +474,10 @@ def run_status_by_platform(workspace: str, pbi: str, platforms: list[str]) -> di
             out[platform] = {"status": MISSING, "reason": f"no run decision for {platform}", "approval": None}
             continue
         latest = mine[-1]
-        ctx = context_of(workspace, proj, latest["batch"])
-        out[platform] = check_run(workspace, ctx, entries)
+        try:
+            out[platform] = check_run(workspace, context_of(workspace, proj, latest["batch"]), entries)
+        except (UsageError, run_log.UsageError) as e:       # its plan or its run log cannot be read: said, not hidden
+            out[platform] = {"status": "unreadable", "reason": str(e), "approval": None}
     return out
 
 
@@ -462,11 +510,21 @@ def load_plan(workspace: str, plan: str) -> dict:
     if not os.path.isfile(full):
         raise UsageError(f"the plan {rel} is not a file of the workspace")
     try:
-        import yaml
-        with open(full, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-    except (OSError, ValueError, UnicodeDecodeError) as e:
-        raise UsageError(f"the plan {rel} cannot be read ({e})") from None
+        with open(full, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise UsageError(f"the plan {rel} cannot be read ({e.strerror or e})") from None
+    return _parse_plan_bytes(raw, rel)
+
+
+def _parse_plan_bytes(raw: bytes, rel: str) -> dict:
+    import yaml
+    try:
+        data = yaml.safe_load(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError as e:
+        raise UsageError(f"the plan {rel} cannot be read: not UTF-8 text (byte {e.start})") from None
+    except (yaml.YAMLError, ValueError, RecursionError) as e:
+        raise UsageError(f"the plan {rel} cannot be read: not valid YAML, {yaml_problem(e)}") from None
     if not isinstance(data, dict):
         raise UsageError(f"the plan {rel} is not a mapping (a batches/<name>.yaml)")
     return data
@@ -597,6 +655,14 @@ def plan_problems(workspace: str, proj: dict, batch: str, plan: str, data: dict,
     if "notes" in data and not isinstance(data["notes"], (str, list)):
         out.append("`notes:` must be text or a list of texts")
     name = run_log.batch_id(batch)
+    if str(run.get("platform") or "").strip():
+        try:
+            other = _other_platform(proj, name, run_log.read_log(run_log.run_log_path(workspace, name)),
+                                    run["platform"])
+        except run_log.UsageError as e:
+            other = str(e)
+        if other:
+            out.append(f"run.platform {str(run['platform'])!r}: {other}")
     try:
         known, source = run_log.batch_library(workspace, proj, name, run_log.read_log(run_log.run_log_path(workspace,
                                                                                                            name)))
@@ -715,6 +781,11 @@ def review_plan(workspace: str, batch: str, draft: str, pbi: str | None = None, 
     import run_log
     proj = read_project(workspace)
     rel = _rel(workspace, draft)
+    stem = re.sub(r"\.ya?ml$", "", os.path.basename(rel))
+    path = _rel(workspace, out) if out else f"analysis/{stem}.review.md"
+    if not (path.startswith(DRAFT_DIRS) and path.lower().endswith(".md")):
+        raise UsageError(f"--out {out}: the review is a Markdown file in analysis/ (analysis/<name>.review.md); no "
+                         "other file of the workspace is written over")
     data = load_plan(workspace, rel)
     canonical = canonical_plan(data)
     name = run_log.batch_id(batch)
@@ -729,23 +800,10 @@ def review_plan(workspace: str, batch: str, draft: str, pbi: str | None = None, 
               "previous": previous, "diff": plan_diff((previous or {}).get("coverage"), canonical) if previous else [],
               "problems": plan_problems(workspace, proj, batch, rel, data, pbi, build)}
     text = review_markdown(review)
-    stem = re.sub(r"\.ya?ml$", "", os.path.basename(rel))
-    path = _rel(workspace, out) if out else f"analysis/{stem}.review.md"
     atomic_write(os.path.join(workspace, *path.split("/")), text.encode("utf-8"))
     review["review"] = path
     review["markdown"] = text
     return review
-
-
-def _parse_plan_bytes(raw: bytes, rel: str) -> dict:
-    try:
-        import yaml
-        data = yaml.safe_load(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as e:
-        raise UsageError(f"the plan {rel} cannot be read ({e})") from None
-    if not isinstance(data, dict):
-        raise UsageError(f"the plan {rel} is not a mapping (a batches/<name>.yaml)")
-    return data
 
 
 def _logs_with_results(workspace: str, name: str, target: str) -> list[str]:
@@ -822,17 +880,30 @@ def approve_plan(workspace: str, pbi: str, batch: str, draft: str, sha: str, dec
         if where:
             raise Refused(f"{name} was already {where}: a new version of the plan is a new batch: nothing was written")
         target_full = os.path.join(workspace, *target.split("/"))
-        current = plan_digest(workspace, target)[1] if os.path.isfile(target_full) else None
-        if current is not None and current != now_sha:
-            followed = _logs_with_results(workspace, name, target)
-            if followed:
-                raise Refused(f"{target} already has results ({', '.join(followed)}) following its approved content "
-                              f"(coverage {current[:12]}…): it is never replaced by another version, and those results "
-                              f"stay as they are. Plan the new version as a new batch, e.g. "
-                              f"{run_log.next_name(workspace, proj, name)}: nothing was written")
+        current, current_raw = None, None
+        if os.path.isfile(target_full):
+            current = plan_digest(workspace, target)[1]
+            with open(target_full, "rb") as f:
+                current_raw = f.read()
+        followed = _logs_with_results(workspace, name, target) if current_raw not in (None, raw) else []
+        if current is not None and current != now_sha and followed:
+            raise Refused(f"{target} already has results ({', '.join(followed)}) following its approved content "
+                          f"(coverage {current[:12]}…): it is never replaced by another version, and those results "
+                          f"stay as they are. Plan the new version as a new batch, e.g. "
+                          f"{run_log.next_name(workspace, proj, name)}: nothing was written")
         entries = read(workspace)
         revoked = {e["revokes"] for e in entries if e.get("revokes")}
-        if rel != target and current != now_sha:
+        note = None
+        if followed:        # the same coverage: only what is not part of it differs (comments, run.build)
+            note = (f"{target} already has results ({', '.join(followed)}): it stays as it is; the draft differs only in "
+                    "what is not coverage (comments, formatting, run.build)")
+        elif rel != target and current_raw != raw:
+            ended = [e["id"] for e in entries if e.get("gate") == GATE_RUN and e["id"] not in revoked
+                     and e.get("workspace") == ident and e.get("plan") == target and current_raw is not None
+                     and e.get("plan_sha256") == hashlib.sha256(current_raw).hexdigest()]
+            if ended:
+                note = (f"the file {target} changed, so the run decision {', '.join(ended)} no longer matches it: ask "
+                        "the QA to authorise the run again, then record-run")
             atomic_write(target_full, raw)                   # 1. the approved version at the batch's path
             if plan_digest(workspace, target)[1] != now_sha:
                 raise Refused(f"{target} does not read back with the approved coverage {now_sha[:16]}…: no decision "
@@ -841,7 +912,7 @@ def approve_plan(workspace: str, pbi: str, batch: str, draft: str, sha: str, dec
             if (old.get("gate") == GATE_PLAN and old["id"] not in revoked and old.get("workspace") == ident
                     and old.get("pbi") == str(pbi).strip() and old.get("batch") == name and old.get("plan") == target
                     and old.get("plan_sha256") == now_sha):
-                return {**old, "repeated": True}
+                return {**old, "repeated": True, **({"note": note} if note else {})}
         entry = {"id": _next_id(entries), "gate": GATE_PLAN, "workspace": ident, "pbi": str(pbi).strip(),
                  "batch": name, "platform": str(data["run"]["platform"]).strip().lower(),
                  "environment": str(data["run"]["environment"]).strip(), "plan": target,
@@ -855,11 +926,12 @@ def approve_plan(workspace: str, pbi: str, batch: str, draft: str, sha: str, dec
                  **({"quote": quote.strip()} if quote and quote.strip() else {}),
                  "limitation": PLAN_LIMITATION, "recorded_by": "assistant", "recorded_at": _now(now)}
         _append(workspace, entry)
-    return entry
+    return {**entry, "note": note} if note else entry        # the note is for the output, never in the register
 
 
 def check_plan(workspace: str, batch: str, platform: str | None = None, environment: str | None = None,
-               build: str | None = None, plan: str | None = None, doc: dict | None = None) -> dict:
+               build: str | None = None, plan: str | None = None, doc: dict | None = None,
+               proj: dict | None = None) -> dict:
     """Is the batch's plan approved, as it is now, by a decision of this workspace, and do its quarantine decisions and
     build assumptions still hold in the effective context? Reads only; LedgerError when the register cannot be read.
     {status: valid|missing|legacy|stale|revoked, reason, approval, plan, plan_sha256, diff, next, context}"""
@@ -889,7 +961,8 @@ def check_plan(workspace: str, batch: str, platform: str | None = None, environm
     run = doc.get("run") if isinstance(doc.get("run"), dict) else {}
     planned = data.get("run") if isinstance(data.get("run"), dict) else {}
     observed = run.get("build") or build
-    ctx = {"platform": str(run.get("platform") or platform or planned.get("platform") or "").lower() or None,
+    own = run_log._platform_of(read_project(workspace) if proj is None else proj, name, doc)
+    ctx = {"platform": str(own or platform or planned.get("platform") or "").lower() or None,
            "environment": run.get("environment") or environment or planned.get("environment"),
            "build": observed or planned.get("build"), "build_observed": bool(observed)}
     out["context"] = ctx
@@ -966,13 +1039,15 @@ def gate_for_plan(workspace: str, proj: dict, name: str, doc: dict, environment:
     """Why the batch must not go on under `policy.approvals.plan: required`, or None (also None without the policy)."""
     if not plan_required(proj):
         return None
+    if _policy_refusal(proj):
+        return _policy_refusal(proj)
     if not workspace_identity.identity(proj):
         return "policy.approvals.plan: required needs the workspace's identity (workspace: {id, kind})"
     if not (plan or doc.get("plan")):
         return ("policy.approvals.plan: the batch's plan is not recorded in its run log: record it first "
                 "(run_log.py plan), so it can be checked against the QA's plan decision")
     try:
-        result = check_plan(workspace, name, None, environment, build, plan, doc)
+        result = check_plan(workspace, name, None, environment, build, plan, doc, proj)
     except LedgerError as e:
         return f"policy.approvals.plan: {e}"
     if result["status"] == VALID:
@@ -988,7 +1063,8 @@ def plan_status_by_platform(workspace: str, pbi: str, platforms: list[str]) -> d
         entries = read(workspace)
     except LedgerError as e:
         return {p: {"status": "unreadable", "reason": str(e), "approval": None} for p in platforms}
-    ident = workspace_identity.read(workspace)
+    import run_log
+    ident, proj = workspace_identity.read(workspace), read_project(workspace)
     out = {}
     for platform in platforms:
         mine = [e for e in entries if e.get("gate") == GATE_PLAN and e.get("pbi") == pbi
@@ -996,8 +1072,10 @@ def plan_status_by_platform(workspace: str, pbi: str, platforms: list[str]) -> d
         if not mine:
             out[platform] = {"status": MISSING, "reason": f"no plan decision for {platform}", "approval": None}
             continue
-        result = check_plan(workspace, mine[-1]["batch"])
-        out[platform] = result
+        try:
+            out[platform] = check_plan(workspace, mine[-1]["batch"], proj=proj)
+        except run_log.UsageError as e:                     # its run log cannot be read: said, not hidden
+            out[platform] = {"status": "unreadable", "reason": str(e), "approval": None}
     return out
 
 
@@ -1066,6 +1144,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    import run_log
     a = parser().parse_args(argv)
     ws = os.path.abspath(a.workspace)
     try:
@@ -1099,6 +1178,8 @@ def main(argv=None) -> int:
                              tickets)
             print(("already recorded: " if e.get("repeated") else "recorded: ") + _line(e))
             print(f"approved plan: {e['plan']} (coverage {e['plan_sha256']})")
+            if e.get("note"):
+                print(f"note: {e['note']}")
             print(f"note: {PLAN_LIMITATION}")
             return 0
         if a.command == "check-plan":
@@ -1154,13 +1235,13 @@ def main(argv=None) -> int:
             if not run_per_platform(proj):
                 print("  (policy.approvals.run is not per-platform here: this answer is information, not a gate)")
         return 0 if result["status"] == VALID else 1
-    except Refused as e:
+    except (Refused, run_log.Refused) as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 1
     except LedgerError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
-    except UsageError as e:
+    except (UsageError, run_log.UsageError, ProjectError, OutsideWorkspace) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except WorkspaceBusy as e:

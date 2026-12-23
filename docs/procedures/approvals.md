@@ -14,7 +14,8 @@ policy:
 Opt-in per project; `plan: required | with-request` (increment 2B, section 5) is independent of `run`. Without them
 nothing changes (rules.md §5 and §8, the project's own CLAUDE.md and context.md apply as
 before). With `run: per-platform` the workspace must declare its identity (`workspace: {id, kind}`, technique-workspaces.md
-§4.1); `validate_project.py` reports the option without it. `run` and `plan` exist in this version: the bug review, the workbook
+§4.1); `validate_project.py` reports the option without it. A misspelt key or value under `policy:` never turns a gate
+off: both gates refuse and name it until project.yaml is corrected. `run` and `plan` exist in this version: the bug review, the workbook
 writes and the publication of reports keep their current controls (the write guard's hashes, the Excel token, the
 explicit request).
 
@@ -34,14 +35,16 @@ approved), `declared_by`, `confirmation: declared-in-chat`, `message_ref` (the Q
 - A revocation is a new line (`revokes: AP-…`, reason, who declared it): the decision stays for consultation.
 
 - **What a decision is for.** `record-run` refuses a plan that is not the batch's own (the one its run log follows,
-  else `batches/<batch>.yaml`), and a PBI, platform or environment that the plan itself declares differently. The same
+  else `batches/<batch>.yaml`), and a PBI, platform or environment that the plan itself declares differently. A platform
+  other than the batch's own (its run block's, else the one `report.platforms` gives its name) is refused too. The same
   decision recorded twice (same workspace, PBI, batch, platform, environment, build and plan hash, not revoked) is one
   line: the second call returns the existing id.
 
 ## 3. The check and the resume
 
 `approvals.py <ws> check --batch <b>` reads only. The batch's context is its run log's run block, else the values given,
-else the plan's `run:`; the plan is the one recorded in the run log, hashed now.
+else the plan's `run:` (for the platform, `report.platforms` comes right after the run block); the plan is the one
+recorded in the run log, hashed now.
 
 | Answer | Meaning | What the skill does |
 |---|---|---|
@@ -51,7 +54,8 @@ else the plan's `run:`; the plan is the one recorded in the run log, hashed now.
 | `revoked` | the matching decision was revoked | ask again |
 
 A register that cannot be read (a line that is not JSON) is an error: the operation subject to the policy is refused
-and the line is named; nothing is repaired automatically.
+and the line is named; nothing is repaired automatically. A plan that cannot be read (not UTF-8, not valid YAML) is an
+error too, never "no plan".
 
 ### Where each value comes from
 
@@ -60,7 +64,7 @@ and the line is named; nothing is repaired automatically.
 | workspace | the path given; its identity from project.yaml | the checkout of the workspace; its identity |
 | PBI | the plan's `pbi:` when it declares one (else not compared) | the same, from `batches/<batch>.yaml` |
 | batch | the batch named; a remote run log `<batch>_r<digits>` also carries its base batch's decision (only that form) | `<batch>` then `<batch>_r<run id>` |
-| platform | the run block, else `report.platforms`, else the plan's `run:` | `android` (the runner is an Android emulator) |
+| platform | the run block, else `report.platforms`, else `--platform`, else the plan's `run:` | `android` (the runner is an Android emulator) |
 | environment | the run block, else `--environment`, else the plan's `run:` | `test` (or the first environment) |
 | build | **observed**: the run block (the first result's `--build`, from device.py check), else `--build`; the plan's build is only the intended one and is refused as a source | «Resolve the batch»: `mobile.build.version` (declared); then the **APK's own manifest** (versionName and versionCode) after the fetch, before the emulator: a difference or no valid decision for it stops the job |
 | plan hash | SHA-256 of the plan recorded in the run log | SHA-256 of `batches/<batch>.yaml` |
@@ -112,7 +116,8 @@ serialised as sorted JSON and hashed with SHA-256. Formatting and comments are n
    `approvals.py <ws> review-plan --batch <batch> --draft analysis/<name>.yaml --pbi <pbi> [--build <observed>]`: it
    writes the readable review `analysis/<name>.review.md` (the content, the hash, the difference from the coverage
    approved before for the batch, the problems). Exit 1: a problem keeps it from being approved (cases repeated or not
-   in the library nor proposed in cases/, no platform or environment, another PBI, a quarantine choice missing).
+   in the library nor proposed in cases/, no platform or environment, a platform other than the batch's, another PBI, a
+   quarantine choice missing). `--out` names another Markdown file, in `analysis/` only.
 2. The skill presents the draft and its review and STOPS: an approval exists only in the QA's explicit message.
 3. `approvals.py <ws> approve-plan --pbi <pbi> --batch <batch> --draft analysis/<name>.yaml --sha <the hash shown>
    --declared-by <QA> --message-ref <session · time> [--quote <words>] [--review analysis/<name>.review.md]
@@ -125,7 +130,9 @@ serialised as sorted JSON and hashed with SHA-256. Formatting and comments are n
    read back with that hash before the decision is appended, and two approvals at once are serialised (the plan on
    disk is always the one of the last decision). A plan already followed by results (the batch's run log, or a run
    log such as a remote `<batch>_r<id>` that follows the same file) is never replaced by another version: the results
-   stay, and the new version is a new batch (the refusal names one).
+   stay, and the new version is a new batch (the refusal names one). A draft with the same coverage and other bytes
+   (comments, `run.build`) is saved as well; a run decision is bound to the file's bytes, so the output names the one
+   that no longer matches. With results already recorded the file stays as it is, and the output says so.
 4. A plan saved before 2B with an `approval:` block is `legacy`: `review-plan --draft batches/<batch>.yaml`, the QA's
    confirmation, `approve-plan --draft batches/<batch>.yaml` (the file is not changed).
 
@@ -147,8 +154,8 @@ run decision (`declared_by`, `confirmation: declared-in-chat`, `message_ref`, `m
 | `stale` | the coverage changed (each difference listed), another workspace's decision, or the same coverage whose quarantine decision or build assumption no longer holds here | back to the QA's review of the plan with the difference; a new version is approved again |
 | `revoked` | the decision was revoked | ask again |
 
-The effective context is the run log's run block, else the values given, else the plan's `run:` (the intended build
-only for the quarantine check when nothing was observed). A build observed that is not an assumption of the coverage
+The effective context is the run log's run block, else the values given, else the plan's `run:` (the platform as in
+section 3; the intended build only for the quarantine check when nothing was observed). A build observed that is not an assumption of the coverage
 does not reopen the plan: it is the run decision's business.
 
 **Where it is enforced** (each refuses writing nothing, exit 1): `run_log.py plan` (only an approved plan is recorded),

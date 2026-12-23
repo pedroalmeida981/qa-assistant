@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from common import read_project, read_workspace_env
+from common import ProjectError, read_project, read_workspace_env
 
 from adapters.tracker.config import _Check
 from adapters.tracker.errors import ConfigError
@@ -218,7 +218,7 @@ def _from_tracker(proj: dict) -> dict | None:
 def load(workspace: str) -> TicketsConfig:
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise ConfigError(str(e)) from None
     problems, _ = validate_section(proj)
     if problems:
@@ -227,6 +227,12 @@ def load(workspace: str) -> TicketsConfig:
     if not section:
         raise ConfigError("no ticket source: this project has no tickets: section in project.yaml, and its tracker "
                           f"({proj.get('tracker')!r}) is not jira or azure-devops (docs/technique-tickets.md section 2)")
+    if not proj.get("tickets"):
+        problems, _ = validate_section({"tickets": section})
+        if problems:
+            raise ConfigError(f"the {proj['tracker']} section of project.yaml cannot be used as the ticket source "
+                              f"({len(problems)} problem(s)): complete it, or add a tickets: section "
+                              "(docs/technique-tickets.md section 2)", problems)
     sources = {str(sid): Source(str(sid), s["service"], s.get("access") or "api",
                                 {**s, "api_version": str(s.get("api_version") or API_VERSION)})
                for sid, s in section["sources"].items()}

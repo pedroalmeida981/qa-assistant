@@ -29,6 +29,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.dirname(os.path.abs
 
 import workspace_ci as wc
 import workspace_git as wg
+from apk_kit import make_apk
 from test_workspace_git import isolate_git, restore_git
 from tracker_kit import JIRA
 
@@ -753,3 +754,212 @@ class PlanCheckedBeforeTheRun(Base):
                 self.assertNotIn("failure()", cond, s.get("name"))
         execution = [n for n in names[resolve + 1:] if n in ("Maestro flows", "Claude Code headless (conversational mode)")]
         self.assertEqual(len(execution), 2)
+
+
+ODD = 'fic"tio&nal<pass>çã9'           # JSON and XML write it in another way than .env
+
+
+class Hardening(Base):
+    """Production audit, December 2026: what reaches the artifact, the run log and the pull request."""
+
+    def write(self, *parts, text=""):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    # --- the diagnostics artifact (Maestro writes every MAESTRO_<VAR> in clear text)
+
+    def maestro_folder(self):
+        folder = os.path.join(self.tmp.name, "home", "tests")
+        self.write(self.ws, ".env", text=f"SHOP_APP_USER={USER_EMAIL}\nSHOP_P={ODD}\n")
+        self.write(folder, "2026", "commands.json", text=json.dumps({"MAESTRO_SHOP_P": ODD, "MAESTRO_SHOP_APP_USER": USER_EMAIL}))
+        self.write(folder, "2026", "maestro.log", text=f"typed {ODD} and {USER_EMAIL}")
+        self.write(folder, "2026", "shot.png", text="pixels")
+        self.write(folder, "2026", "report.bin", text=f"other {USER_EMAIL}")
+        return folder
+
+    def test_the_diagnostics_copy_has_no_value_of_env_and_the_original_stays(self):
+        folder, to = self.maestro_folder(), os.path.join(self.tmp.name, "rt", "maestro-tests")
+        code, out = self.run_(FakeGh(), "redact-diagnostics", "--from", folder, "--to", to)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(os.listdir(os.path.join(to, "2026"))), ["commands.json", "maestro.log", "shot.png"])
+        self.assertIn("report.bin", out)                    # not a text file and it holds a value: left out, named
+        for name in ("commands.json", "maestro.log"):
+            with open(os.path.join(to, "2026", name), encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("«SHOP_P»", text)
+            self.assertNotIn(USER_EMAIL, text)
+            self.assertNotIn("tio", text)
+        self.assertNotIn(USER_EMAIL, out)
+        with open(os.path.join(folder, "2026", "maestro.log"), encoding="utf-8") as f:
+            self.assertIn(USER_EMAIL, f.read())
+
+    def test_a_redaction_that_fails_leaves_no_copy(self):
+        import run_mobile
+        folder, to = self.maestro_folder(), os.path.join(self.tmp.name, "rt", "maestro-tests")
+        with mock.patch.object(run_mobile, "redact_tree", side_effect=OSError("disk full")):
+            code, out = self.run_(FakeGh(), "redact-diagnostics", "--from", folder, "--to", to)
+        self.assertEqual(code, 1, out)
+        self.assertFalse(os.path.exists(to))
+        self.assertEqual(self.run_(FakeGh(), "redact-diagnostics", "--from", folder + "x", "--to", to)[0], 0)   # nothing ran
+
+    def test_the_agents_own_result_is_redacted_in_place_and_stays_json(self):
+        folder, to = self.maestro_folder(), os.path.join(self.tmp.name, "rt", "maestro-tests")
+        result = self.write(self.tmp.name, "claude.json", text=json.dumps({"subtype": "success", "result": f"typed {ODD}"}))
+        # also when Maestro never ran, and a result that is not there is no error
+        code, out = self.run_(FakeGh(), "redact-diagnostics", "--from", folder + "x", "--to", to, "--file", result,
+                              "--file", result + ".none")
+        self.assertEqual(code, 0, out)
+        with open(result, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"subtype": "success", "result": "typed «SHOP_P»"})
+        import run_mobile
+        with mock.patch.object(run_mobile.FormsRedactor, "text", side_effect=OSError("no space")):
+            code, out = self.run_(FakeGh(), "redact-diagnostics", "--from", folder + "x", "--to", to, "--file", result)
+        self.assertIn("left out: claude.json", out)
+        self.assertFalse(os.path.exists(result))
+
+    def test_a_planned_batch_that_cannot_be_read_is_a_usage_error(self):
+        for data in (b"cases: [TC-MOB-001]\ncreated: 2026-02-30\n", b"cases: [TC-MOB-001] # \xe7\xe3\xff\n", b"cases: [\n"):
+            path = os.path.join(self.ws, "batches", "broken.yaml")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+            with self.assertRaisesRegex(wc.UsageError, "batches/broken.yaml is not valid YAML"):
+                wc.resolve_batch(self.ws, "broken")
+
+    def test_the_workflow_uploads_only_the_redacted_copy(self):
+        with open(os.path.join(CI_DIR, "mobile.yml"), encoding="utf-8") as f:
+            steps = yaml.safe_load(f)["jobs"]["run"]["steps"]
+        names = [x.get("name", "") for x in steps]
+        redact = next(i for i, x in enumerate(steps) if "redact-diagnostics" in x.get("run", ""))
+        self.assertIn("always()", steps[redact]["if"])
+        self.assertIn('--file "$RUNNER_TEMP/claude.json"', steps[redact]["run"])
+        self.assertLess(redact, names.index("Diagnostics"))
+        self.assertNotIn(".maestro", steps[names.index("Diagnostics")]["with"]["path"])
+        self.assertIn("maestro-tests", steps[names.index("Diagnostics")]["with"]["path"])
+
+    def test_an_escaped_value_of_env_in_a_file_to_commit_is_found(self):
+        self.write(self.ws, ".env", text=f"SHOP_P={ODD}\n")
+        for text in (json.dumps({"x": ODD}, ensure_ascii=False), "<a>" + ODD.replace("&", "&amp;").replace("<", "&lt;") + "</a>",
+                     '<a b="' + ODD.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;") + '"/>'):
+            self.write(self.ws, "runs", "x.json", text=text)
+            self.assertEqual(wc.leaks(self.ws, ["runs/x.json"]), ["runs/x.json: SHOP_P"], text)
+
+    # --- the build that really runs
+
+    def test_the_run_log_says_the_build_that_runs_when_it_is_not_the_declared_one(self):
+        apk = os.path.join(self.tmp.name, "b.apk")
+        make_apk(apk, package="com.demoshop.app", version_name="1.5.0", version_code=151)
+        self.run_(FakeGh(), "batch", "--input", "TC-MOB-001", "--run-id", "9")
+        path = os.path.join(self.ws, "runs", "batch_adhoc_r9.json")
+        code, out = self.run_(FakeGh(), "build-check", "--run-log", "batch_adhoc_r9", "--apk", apk)
+        self.assertEqual(code, 0, out)
+        self.assertIn("warning: the APK to install is com.demoshop.app 1.5.0 (151)", out)
+        with open(path, encoding="utf-8") as f:
+            log = json.load(f)
+        self.assertEqual(log["run"], {"environment": "test", "build": "1.5.0 (151)"})
+        # results already there belong to the build they were seen on
+        log["run"]["build"], log["results"] = "1.4.0 (140)", [{"tc": "TC-MOB-001", "status": "Pass", "actual_result": "ok"}]
+        self.write(path, text=json.dumps(log))
+        self.assertEqual(self.run_(FakeGh(), "build-check", "--run-log", "batch_adhoc_r9", "--apk", apk)[0], 0)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["run"]["build"], "1.4.0 (140)")
+
+    # --- .env, project.yaml and the pull request's body
+
+    def test_a_secret_of_several_lines_is_refused_by_name(self):
+        os.environ["QA_SECRETS_JSON"] = json.dumps({"SHOP_APP_USER": "first-half\nsecond-half"})
+        code, out = self.run_(FakeGh(), "write-env")
+        self.assertEqual(code, 2)
+        self.assertIn("SHOP_APP_USER", out)
+        self.assertNotIn("half", out)
+        self.assertFalse(os.path.exists(os.path.join(self.ws, ".env")))
+        os.environ["QA_SECRETS_JSON"] = json.dumps({"SHOP_APP_USER": USER_EMAIL + "\n"})     # pasted with its line end
+        self.assertEqual(self.run_(FakeGh(), "write-env")[0], 0)
+
+    def test_a_project_yaml_or_a_batch_that_is_not_yaml_is_a_usage_error(self):
+        self.write(self.ws, "batches", "smoke.yaml", text="cases: [")
+        code, out = self.run_(FakeGh(), "batch", "--input", "smoke", "--run-id", "9")
+        self.assertEqual(code, 2, out)
+        self.assertIn("smoke.yaml", out)
+        self.write(self.ws, "project.yaml", text="ci: [")
+        for args in (("batch", "--input", "TC-MOB-001", "--run-id", "9"), ("write-env",),
+                     ("blocked", "--run-log", "batch_x", "--cases", "TC-MOB-001", "--reason", "x")):
+            with self.subTest(command=args[0]):
+                code, out = self.run_(FakeGh(), *args)
+                self.assertEqual(code, 2, out)
+                self.assertIn("project.yaml", out)
+
+    def test_the_body_fits_githubs_limit_and_an_evidence_link_with_spaces_works(self):
+        self.assertEqual(self.run_(FakeGh(), "install", "--yes")[0], 0)
+        item = {"tc": "TC-MOB-001", "status": "Fail", "actual_result": "x", "evidence": ["evidence/b/shot (1) ção.png"],
+                "new_defect": {"title": "Wrong total", "expected": "1", "observed": "2", "proposed": True}}
+        self.write(self.ws, "runs", "batch_chat_r1.json", text=json.dumps(
+            {"run": {"environment": "test", "build": "1"}, "remote": {"run_id": "1", "batch": "chat"}, "results": [item]}))
+        self.write(self.ws, "runs", "batch_chat_r1.summary.md", text="ç🙂" * 60000)
+        code, out = self.run_(FakeGh(), "pr-body", "--run-log", "chat_r1", "--branch", "run/chat-1")
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(out.encode("utf-16-le")) // 2, 65536)
+        self.assertIn("[shot (1) ção.png](https://github.com/demo-shop/demo-shop-qa/blob/run/chat-1/evidence/b/"
+                      "shot%20%281%29%20%C3%A7%C3%A3o.png)", out)
+        self.assertIn("runs/batch_chat_r1.summary.md", out)                    # where the rest is
+        self.assertIn("Review the run log `runs/batch_chat_r1.json`", out)     # the end of the template is kept
+
+
+@unittest.skipIf(sys.platform == "win32", "the bash blocks of a Linux runner")
+class MobileBlocks(unittest.TestCase):
+    """The shell blocks of mobile.yml, run with bash and fake tools."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(os.path.join(CI_DIR, "mobile.yml"), encoding="utf-8") as f:
+            self.steps = yaml.safe_load(f)["jobs"]["run"]["steps"]
+
+    def step(self, start):
+        return next(x for x in self.steps if x.get("name", "").startswith(start))
+
+    def sh(self, script, **env):
+        bindir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        python = os.path.join(bindir, "python")
+        if not os.path.exists(python):
+            os.symlink(sys.executable, python)
+        return subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, check=False, timeout=60,
+                              env={**os.environ, "PATH": bindir + os.pathsep + os.environ["PATH"],
+                                   "RUNNER_TEMP": self.tmp.name, **env})
+
+    def test_an_agent_that_failed_turns_the_job_red_and_a_limit_does_not(self):
+        last = self.steps[-1]
+        self.assertIn("always()", last["if"])
+        self.assertIn("steps.agent.outputs.exit", last["if"])
+        self.assertIn("124 = the time left ran out", self.step("Claude Code headless")["run"])
+        result = os.path.join(self.tmp.name, "claude.json")
+        for code, doc, ok in (("0", '{"subtype": "success"}', True), ("124", "", True), ("137", "", True),
+                              ("1", '{"subtype": "error_max_turns"}', True), ("1", "", False),
+                              ("1", '{"subtype": "success", "is_error": true}', False), ("127", None, False)):
+            with self.subTest(code=code, doc=doc):
+                if doc is None:
+                    os.remove(result)
+                else:
+                    with open(result, "w", encoding="utf-8") as f:
+                        f.write(doc)
+                r = self.sh(last["run"], CODE=code)
+                self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
+                self.assertEqual("::error::" in r.stdout, not ok)
+
+    def test_a_second_attempt_of_a_run_has_its_own_run_id(self):
+        qa = os.path.join(self.tmp.name, "qa", "scripts")
+        os.makedirs(qa)
+        with open(os.path.join(qa, "workspace_ci.py"), "w", encoding="utf-8") as f:
+            f.write("import sys\nprint(sys.argv[sys.argv.index('--run-id') + 1])\n")
+        for attempt, expected in (("1", "4242"), ("2", "4242-2")):
+            r = self.sh(self.step("Resolve the batch")["run"], QA=os.path.dirname(qa), WS="ws", BATCH_INPUT="x", MODE="both",
+                        GITHUB_RUN_ID="4242", GITHUB_RUN_ATTEMPT=attempt)
+            self.assertEqual(r.stdout.strip(), expected, r.stderr)
+        self.assertIn("github.run_attempt", self.step("Diagnostics")["with"]["name"])
+
+    def test_the_reason_of_a_blocked_login_does_not_guess_the_cause(self):
+        self.assertNotIn("no link was pasted", self.step("No login")["run"])

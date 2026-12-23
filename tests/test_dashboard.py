@@ -20,7 +20,7 @@ from unittest import mock
 import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path[:0] = [ROOT, os.path.join(ROOT, "tests", "golden"), os.path.join(ROOT, "scripts")]
+sys.path[:0] = [ROOT, os.path.join(ROOT, "tests"), os.path.join(ROOT, "tests", "golden"), os.path.join(ROOT, "scripts")]
 
 import build_dashboard
 from build_fixture import build
@@ -207,6 +207,91 @@ class CommandLine(unittest.TestCase):
         self.assertIn("tracker", err)
         self.assertFalse(opened.called)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "dashboard.html")))
+
+
+class BuiltFile(unittest.TestCase):
+    """Where the page goes, and what stops it (audit 23.12.2026)."""
+    def setUp(self):
+        import workspace_kit as kit
+        self.kit = kit
+        self.tmp = kit.workspace()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = self.tmp.name
+        with open(os.path.join(self.ws, "project.yaml"), encoding="utf-8") as f:
+            self.proj = yaml.safe_load(f)
+
+    def build(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = build_dashboard.main([self.ws, *args])
+        return code, out.getvalue()
+
+    def test_the_output_never_leaves_the_workspace_nor_replaces_another_file(self):
+        os.makedirs(os.path.join(self.ws, "history"), exist_ok=True)
+        kept = {name: os.path.join(self.ws, *name.split("/")) for name in ("history/old.html", "context.md")}
+        for path in kept.values():
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("KEPT")
+        outside = os.path.join(os.path.dirname(self.ws), os.path.basename(self.ws) + "_out.html")
+        for output in ("history/old.html", "context.md", "../" + os.path.basename(outside), outside):
+            with self.subTest(output=output):
+                code, text = self.build("--output", output)
+                self.assertEqual(code, 2, text)
+                self.assertIn("ERROR", text)
+        self.assertFalse(os.path.exists(outside))
+        for path in kept.values():
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "KEPT")
+        self.assertEqual(self.build("--output", "exports/new/x.html")[0], 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.ws, "exports", "new", "x.html")))
+
+    def test_what_cannot_be_read_is_a_configuration_error(self):
+        book = os.path.join(self.ws, self.kit.EXCEL["file"])
+        with open(book, "rb") as f:
+            whole = f.read()
+        for data in (b"cut", whole[:len(whole) // 2]):
+            with open(book, "wb") as f:
+                f.write(data)
+            code, text = self.build()
+            self.assertEqual(code, 2, text)
+            self.assertIn(self.kit.EXCEL["file"], text)
+        with open(book, "wb") as f:
+            f.write(whole)
+        for bad in ({"states": ["Pass"]}, ["Pass"], {"states": {"Pass": ["ok"]}}):
+            self.kit.write_project(self.ws, {**self.proj, "dashboard": bad})
+            code, text = self.build()
+            self.assertEqual(code, 2, text)
+            self.assertIn("dashboard", text)
+        for text in ("a: [b\nc: d", "- a\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            code, out = self.build()
+            self.assertEqual(code, 2, out)
+            self.assertIn("project.yaml", out)
+        self.assertFalse(os.path.exists(os.path.join(self.ws, "dashboard.html")))
+
+    def test_a_case_with_no_status_is_not_run(self):
+        import openpyxl
+        book = os.path.join(self.ws, self.kit.EXCEL["file"])
+        _, before = self.build()
+        run = re.search(r"\((\d+)/(\d+) cases run", before)
+        wb = openpyxl.load_workbook(book)
+        sheet = wb["Shop"]
+        col = [c.value for c in sheet[1]].index(self.kit.EXCEL["cases"]["columns"]["status"]) + 1
+        blanked = next(r for r in range(2, sheet.max_row + 1) if sheet.cell(r, col).value == "To Do")
+        sheet.cell(blanked, col).value = None
+        wb.save(book)
+        _, after = self.build()
+        self.assertIn(f"({run.group(1)}/{run.group(2)} cases run", after)
+        with open(os.path.join(self.ws, "dashboard.html"), encoding="utf-8") as f:
+            self.assertIn("(no status) <b>1</b>", f.read())
+
+    def test_one_case_not_run_in_300_is_not_100_percent(self):
+        data = {"statuses": ["To Do", "Pass"], "types": {"To Do": "pending", "Pass": "ok"},
+                "cases": {"total": 300, "run": 299, "by_status": {"To Do": 1, "Pass": 299}, "by_area": []},
+                "defects": {"open": 0, "closed": 0, "by_severity": {}, "list": []},
+                "context": {"updated": None, "sections": []}, "project": "x", "workbook": "x.xlsx", "built": "now"}
+        self.assertIn("run (&gt;99%)", build_dashboard.render(data))
 
 
 class MinimalMarkdown(unittest.TestCase):

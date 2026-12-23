@@ -189,5 +189,32 @@ class TwoWorkbooks(Base):
         self.assertNotIn("PBI (ID)", self.headers(CFG["file"]))
 
 
+class SeveralWorkbooks(Base):
+    two_workbooks = True
+
+    def test_a_cross_check_problem_in_one_workbook_stops_all_and_a_half_done_write_is_finished(self):
+        f = self.write("cols.json", COLUMNS)
+        path = os.path.join(self.ws, CFG["file"])
+        wb = openpyxl.load_workbook(path)
+        old, wb["Shop"]["C2"].value = wb["Shop"]["C2"].value, "Unknown"
+        wb.save(path)
+        code, out = self.run_tool(cols, f, "--platform", "both", "--dry-run")
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("PBI (ID)", self.headers(IOS_FILE))
+        wb["Shop"]["C2"].value = old
+        wb.save(path)
+        for platform in ("ios", "both"):            # one first, then the rest
+            code, out = self.run_tool(cols, f, "--platform", platform, "--dry-run")
+            self.assertEqual(code, 0, out)
+            token = re.findall(r"v1-[0-9a-f]{16}", out)[-1]
+            code, out = self.run_tool(cols, f, "--platform", platform, "--expect", token)
+            self.assertEqual(code, 0, out)
+        for file in (CFG["file"], IOS_FILE):
+            self.assertEqual(self.headers(file).count("PBI (ID)"), 1)
+        code, out = self.run_tool(cols, f, "--platform", "both", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("already added", out)
+
+
 if __name__ == "__main__":
     unittest.main()

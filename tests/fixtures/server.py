@@ -91,6 +91,19 @@ class _SiteHandler(SimpleHTTPRequestHandler):
 
     def _special(self) -> bool:
         path = urlsplit(self.path).path
+        planted = self.server.routes.get((self.command, path)) or self.server.routes.get(path)
+        if planted:
+            status, headers, body = planted
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            self.send_response(status)
+            for name, value in {"Content-Type": "text/html; charset=utf-8", **headers}.items():
+                self.send_header(name, value)
+            if status != 204:
+                self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.command != "HEAD" and status != 204:
+                self.wfile.write(data)
+            return True
         if path.startswith("/account/") and SESSION_COOKIE not in (self.headers.get("Cookie") or ""):
             self._redirect("/login.html")
             return True
@@ -148,6 +161,7 @@ class FixtureSite:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(_SiteHandler, directory=SITE))
         self.httpd.requests = []
         self.httpd.variant = False
+        self.httpd.routes = {}
         self.port = self.httpd.server_address[1]
         self._tmp = None
         if tls:
@@ -165,6 +179,11 @@ class FixtureSite:
     @property
     def requests(self) -> list[tuple[str, str]]:
         return self.httpd.requests
+
+    @property
+    def routes(self) -> dict:
+        """Answers one test plants: {path or (method, path): (status, headers, body)}."""
+        return self.httpd.routes
 
     @property
     def variant(self) -> bool:

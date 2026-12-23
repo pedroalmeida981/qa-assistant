@@ -50,6 +50,7 @@ every value comes from the workspace's `project.yaml` (`ci:` and `mobile:`). The
      and the checks first, not only deleting the secret;
    - every name in `ci.secrets` of `project.yaml`: the `.env` variables the runner needs (e.g. the test account's
      e-mail for the login helper flow; with Jira / Azure DevOps, the tracker's credentials for `qa-apply.yml`).
+     One line each: a value of several lines is refused.
 4. **Variables** (same page, tab Variables): `QA_ASSISTANT_REPOSITORY` = `<owner>/qa-assistant` and, optionally,
    `QA_ASSISTANT_REF` (default `main`).
 5. **Spending limit at 0** (above).
@@ -67,7 +68,8 @@ every value comes from the workspace's `project.yaml` (`ci:` and `mobile:`). The
    decisions, stop the run there, before the emulator, the flows and the agent (`procedures/quarantine.md` §4).
 4. When the login issue appears (you are mentioned), copy the link from the e-mail **as text** and paste it as a
    comment — nothing else in the comment. Do not open it in your own browser first (that spends it). The runner opens
-   it on the emulator, deletes your comment and closes the issue.
+   it on the emulator, deletes your comment and closes the issue. If the issue says that the comment could not be
+   deleted, delete it by hand.
 5. Review the pull request: the run log, the evidence, the proposed bugs and the questions. Edit the run log in the
    pull request (drop or change a proposed bug, remove `"proposed"` to approve it, answer each `Question` with the
    final status), then merge. Applying it is a separate, manual step: see "Applying a run log" below.
@@ -81,8 +83,12 @@ What the runner cannot do (a camera, a microphone, biometrics, a login nobody pa
 Fail. The time each run took and the agent's turns are in the pull request.
 
 Every run uploads a **diagnostics** artifact (7 days): the emulator's output, Maestro's logs and screenshots, the
-agent's result and the checks. A run that stops before any case opens no pull request: the artifact and the job's
-log say why.
+agent's result and the checks. Maestro's logs go in as a copy without the values of `.env`; the screenshots show what
+was on the screen. A run that stops before any case opens no pull request: the artifact and the job's log say why.
+
+A **red job with a pull request** means that the agent ended with an error (the last step, "The agent ended normally"):
+review what was recorded, the batch may be incomplete. Reaching the limit of time or turns is not an error. "Re-run
+jobs" uses a new branch and a new artifact, both ending in the attempt's number.
 
 ## Applying a run log
 

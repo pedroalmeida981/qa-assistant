@@ -62,8 +62,9 @@ qa-audit https://new-project.example --config qa-audit.yaml
 
 The terminal shows the plan (target, browser, modules, limits), one line per page, one line per module and the
 summary; the report path is at the end. Exit codes: `0` ok · `1` problems at or above `--fail-on` (default `high`) ·
-`2` usage or configuration · `3` target unreachable · `4` browser could not start. In CI:
-`--fail-on medium` to be stricter, `--fail-on none` to never fail.
+`2` usage or configuration · `3` target unreachable or login failed · `4` the audit could not be completed (the browser
+did not start, an internal error, or a module that worked on no page: a clean result would be false, §2). In CI:
+`--fail-on medium` to be stricter, `--fail-on none` to ignore the findings (2, 3 and 4 still fail the job).
 
 Safety defaults you can rely on (§5, §6): GET navigation only, same origin only, no clicks, no typing, no form
 submitted; logout/delete-style links and `robots.txt`-disallowed paths are never requested; 500 ms between pages;

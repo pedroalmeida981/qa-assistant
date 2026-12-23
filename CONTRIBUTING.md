@@ -19,7 +19,7 @@ This repository is public but proprietary (see `LICENSE`). These are the rules f
 - `qa-audit` output (`qa-output/`) is ignored by Git twice: the repository `.gitignore`, and a `.gitignore`
   with `*` that the engine writes into every output root.
 - Two pre-commit guards block a commit: **detect-secrets** (with `.secrets.baseline`) and the personal
-  **denylist** (`~/.qa-denylist.txt`, outside the repository; it also reads Office files and file names).
+  **denylist** (`~/.qa-denylist.txt`, outside the repository; it also reads file names, Office files and archives).
   A blocked commit is fixed by changing the content, never by skipping the hook (`--no-verify`).
 
 ## Set up
@@ -46,8 +46,11 @@ The denylist is the owner's private list (`~/.qa-denylist.txt`), one entry per l
 whole word: a letter or a digit next to it makes it part of another word, while hyphen, underscore, dot, slash and other
 punctuation separate, so it blocks `shopx-sim-q1` and `qa_shopx_id` but not `shopxes` or `KEY_SHOPXY`. Without one the guard says `NOT CONFIGURED` and checks
 nothing; to make that a failure on your computer: `git config --global qa-assistant.denylistRequired true` (or
-`QA_DENYLIST_REQUIRE=1`). An unreadable list, or a file it cannot read, is a failure; a PDF or a legacy `.doc/.xls/.ppt` has its
-name checked and is listed as not inspected. The guard never prints a term of the list: a match names its line in the list.
+`QA_DENYLIST_REQUIRE=1`). An unreadable list, or a file it cannot read, is a failure. It opens Office and OpenDocument files and
+any ZIP, gzip or tar, also one inside another, and reads UTF-8, UTF-16 and cp1252 text; accents match in both Unicode forms, and
+a term that Office splits over several runs is put together again. An archive over a limit (100 MB once decompressed, 5 levels,
+20 000 files) is `NOT INSPECTED`, which is a failure: commit its content apart, or leave it out. A PDF, a legacy
+`.doc/.xls/.ppt`, a 7z, rar, xz, bz2 or zstd file has its name checked and is listed as not inspected. The guard never prints a term of the list: a match names its line in the list.
 
 ## Tests
 

@@ -349,6 +349,112 @@ class WorkspaceGit(unittest.TestCase):
         self.assertIn(".env is tracked", out)
         self.assertEqual(git(bare, "rev-list", "--all").strip(), "")
 
+    def test_push_refused_while_a_commit_being_sent_holds_the_secrets(self):
+        self.run_("init")
+        bare = self.bare_remote()
+        self.run_("remote", "--set", bare)
+        for name in (".env", ".api-session.env"):
+            with self.subTest(name=name):
+                with open(os.path.join(self.ws, name), "w", encoding="utf-8") as f:
+                    f.write(f"A={ENV_VALUE}\n")
+                git(self.ws, "add", "-f", name)
+                git(self.ws, "commit", "-q", "-m", "oops")
+                sha = git(self.ws, "rev-parse", "--short", "HEAD").strip()
+                git(self.ws, "rm", "-q", "--cached", name)
+                git(self.ws, "commit", "-q", "-m", "take it out")
+                code, out = self.run_("push", "--i-confirm-private")
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{name} is in {sha}", out)
+                self.assertNotIn(ENV_VALUE, out)
+                self.assertEqual(git(bare, "rev-list", "--all").strip(), "")
+                self.assertIn(f"WARNING: {name} is in", self.run_("status")[1])
+                self.assertEqual(git(self.ws, "rev-parse", "--short", "HEAD~1").strip(), sha)     # nothing rewritten
+                git(self.ws, "reset", "-q", "--soft", "HEAD~2")
+        code, out = self.run_("push", "--i-confirm-private")
+        self.assertEqual(code, 0, out)
+
+    def test_a_secret_renamed_in_a_later_commit_is_still_sent(self):
+        self.run_("init")
+        bare = self.bare_remote()
+        self.run_("remote", "--set", bare)
+        git(self.ws, "add", "-f", ".env")
+        git(self.ws, "commit", "-q", "-m", "oops")
+        git(self.ws, "mv", ".env", "aaa.txt")
+        git(self.ws, "commit", "-q", "-m", "another name")
+        code, out = self.run_("push", "--i-confirm-private")
+        self.assertEqual(code, 1, out)
+        self.assertIn(".env is in", out)
+        self.assertEqual(git(bare, "rev-list", "--all").strip(), "")
+
+    def test_a_secret_the_remote_already_has_does_not_stop_the_later_pushes(self):
+        # an old workspace pushed .env once and took it out: refusing every later push would undo nothing
+        self.run_("init")
+        bare = self.bare_remote()
+        self.run_("remote", "--set", bare)
+        git(self.ws, "add", "-f", ".env")
+        git(self.ws, "commit", "-q", "-m", "oops")
+        git(self.ws, "push", "-q", "-u", "origin", "HEAD")
+        git(self.ws, "rm", "-q", "--cached", ".env")
+        git(self.ws, "commit", "-q", "-m", "take it out")
+        code, out = self.run_("push", "--i-confirm-private")
+        self.assertEqual(code, 0, out)
+
+    def test_a_tracked_api_session_is_refused_like_env(self):
+        self.run_("init")
+        self.run_("remote", "--set", self.bare_remote())
+        with open(os.path.join(self.ws, ".api-session.env"), "w", encoding="utf-8") as f:
+            f.write("SESSION=x\n")
+        git(self.ws, "add", "-f", ".api-session.env")
+        for args in (("init",), ("push", "--i-confirm-private")):
+            code, out = self.run_(*args)
+            self.assertEqual(code, 1, out)
+            self.assertIn("git rm --cached .api-session.env", out)
+        self.assertIn("WARNING: .api-session.env is tracked", self.run_("status")[1])
+
+    def test_a_credential_in_the_url_is_never_printed(self):
+        self.run_("init")
+        url = "https://demo-user:" + "s3cr3t-token" + "@git.demo.invalid/o/n.git"
+        texts = [self.run_("remote", "--set", url), self.run_("remote", "--set", url), self.run_("status"),
+                 self.run_("push"), self.run_("remote", "--set", "https://git.demo.invalid/o/other.git")]
+        failed = subprocess.CompletedProcess([], 128, "", f"fatal: unable to access '{url}/': no host")
+        real = wg.git
+        with mock.patch.object(wg, "git", lambda ws, *a: failed if a[0] == "push" else real(ws, *a)):
+            texts.append(self.run_("push", "--i-confirm-private"))
+        self.assertEqual(texts[-1][0], 3)
+        for _, out in texts:
+            self.assertNotIn("s3cr3t-token", out)
+            self.assertIn("https://git.demo.invalid/o/n.git", out)
+        self.assertEqual(wg.remote_url(self.ws), url)       # only the text changes
+        self.assertEqual(wg.shown("https://u:" + "p@ss" + "@h/o ssh://git@h/o ssh://git:" + "pw" + "@h/o git@h:o/n"),
+                         "https://h/o ssh://git@h/o ssh://git@h/o git@h:o/n")
+
+    def test_the_visibility_of_every_push_url_is_checked(self):
+        self.run_("init")
+        bare = self.bare_remote()
+        self.run_("remote", "--set", "https://github.com/demo-user/private.git")
+        git(self.ws, "remote", "set-url", "--push", "origin", bare)
+        self.gh.visibility = "PRIVATE"
+        code, out = self.run_("push")
+        self.assertEqual(code, 1, out)
+        self.assertIn(bare, out)
+        self.assertEqual(git(bare, "rev-list", "--all").strip(), "")
+        git(self.ws, "remote", "set-url", "--push", "origin", "https://github.com/demo-user/public.git")
+
+        def gh(*args):
+            return SimpleNamespace(returncode=0, stderr="", stdout='{"visibility": "%s"}' % (
+                "PUBLIC" if "demo-user/public" in args else "PRIVATE"))
+        with mock.patch.object(wg, "gh", gh):
+            code, out = self.run_("push", "--i-confirm-private")
+        self.assertEqual(code, 1, out)
+        self.assertIn("demo-user/public.git is PUBLIC", out)
+
+    def test_a_project_file_that_cannot_be_used_is_a_configuration_error(self):
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write("a: [b\nc: d")
+        code, out = self.run_("init")
+        self.assertEqual(code, 2, out)
+        self.assertIn("not valid YAML", out)
+
     def test_push_without_origin_and_never_force(self):
         self.run_("init")
         self.assertEqual(self.run_("push", "--i-confirm-private")[0], 2)

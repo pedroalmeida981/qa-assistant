@@ -277,6 +277,91 @@ class Migrate(unittest.TestCase):
         self.assertIn("uncommitted changes", out)
         self.assertTrue(os.path.exists(os.path.join(self.ws, "projeto.yaml")))
 
+    @unittest.skipUnless(shutil.which("git"), "no git")
+    def test_a_worktree_is_checked_like_the_main_checkout(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], check=True,
+                           capture_output=True)
+        git("init", "-q", self.ws)
+        git("-C", self.ws, "add", "-A")
+        git("-C", self.ws, "commit", "-q", "-m", "x")
+        with tempfile.TemporaryDirectory() as other:
+            main, self.ws = self.ws, os.path.join(other, "tree")
+            git("-C", main, "worktree", "add", "-q", self.ws)
+            with open(os.path.join(self.ws, "projeto.yaml"), "a", encoding="utf-8") as f:
+                f.write("# mine\n")
+            rc, out = self.run_it("--apply")
+            self.assertEqual(rc, 2, out)
+            self.assertIn("uncommitted changes", out)
+            self.assertIn("# mine", self.read("projeto.yaml"))
+
+    def test_a_repository_git_cannot_read_is_refused(self):
+        with open(os.path.join(self.ws, ".git"), "w", encoding="utf-8") as f:
+            f.write("gitdir: /nowhere/at/all\n")
+        rc, out = self.run_it("--apply")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("git", out)
+        self.assertTrue(os.path.exists(os.path.join(self.ws, "projeto.yaml")))
+
+    def test_an_interrupted_migration_goes_on(self):
+        def tree():
+            return {os.path.relpath(os.path.join(d, f), self.ws): sha(os.path.join(d, f)) for d, _, files in os.walk(self.ws)
+                    for f in files}
+        with tempfile.TemporaryDirectory() as copy:
+            shutil.copytree(self.ws, copy, dirs_exist_ok=True)
+            self.assertEqual(self.run_it("--apply")[0], 0)
+            whole = tree()
+            converted = self.read("project.yaml")
+            shutil.rmtree(self.ws)
+            shutil.copytree(copy, self.ws)
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write(converted)                                      # stopped right after the first write
+        rc, out = self.run_it("--apply")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(tree(), whole)
+
+    def test_two_project_files_are_refused(self):
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write("project: newer\n")
+        rc, out = self.run_it("--apply")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("project.yaml", out)
+        self.assertEqual(self.read("project.yaml"), "project: newer\n")
+
+    def test_the_urls_paths_and_line_endings_of_the_project_are_kept(self):
+        kept = ("https://shop.example/painel", "/admin/painel?x=1", "/painel/clientes", "`/painel?tab=2`",
+                "{base}/painel", "https://shop.example/#/painel")
+        with open(os.path.join(self.ws, "CLAUDE.md"), "w", encoding="utf-8", newline="") as f:
+            f.write("".join(f"- {k}\r\n" for k in kept) + "- /painel, `/painel` e (/registar-bug)?\r\n")
+        with open(os.path.join(self.ws, ".gitignore"), "w", encoding="utf-8", newline="") as f:
+            f.write(".env\r\npainel.html\r\n")
+        self.assertEqual(self.run_it("--apply")[0], 0)
+        with open(os.path.join(self.ws, "CLAUDE.md"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), "".join(f"- {k}\r\n" for k in kept)
+                             + "- /qa-report, `/qa-report` e (/manage-bugs)?\r\n")
+        with open(os.path.join(self.ws, ".gitignore"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), ".env\r\ndashboard.html\r\n")
+
+    def test_a_file_that_cannot_be_read_is_refused_by_name(self):
+        path = os.path.join(self.ws, "projeto.yaml")
+        for data in (b"a: [b\nc: d", b"- a\n", b"projeto: \xff\n"):
+            with open(path, "wb") as f:
+                f.write(data)
+            for args in ((), ("--apply",)):
+                rc, out = self.run_it(*args)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("projeto.yaml", out)
+        os.rename(path, os.path.join(self.ws, "project.yaml"))
+        rc, out = self.run_it()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("project.yaml", out)
+
+    def test_the_dry_run_says_that_the_comments_are_not_carried_over(self):
+        self.assertNotIn("comments", self.run_it()[1])
+        with open(os.path.join(self.ws, "projeto.yaml"), "a", encoding="utf-8") as f:
+            f.write("# why: the shop closes at night\n")
+        self.assertIn("comments", self.run_it()[1])
+
     def test_not_a_workspace(self):
         with tempfile.TemporaryDirectory() as empty, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(mw.main([empty, "--apply"]), 2)

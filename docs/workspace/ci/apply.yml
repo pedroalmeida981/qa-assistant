@@ -233,20 +233,21 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           branch="qa-apply/${BATCH}-${GITHUB_RUN_ID}"
           test "$branch" != main
-          changed=$(git status --porcelain | awk '{print $2}')
+          # one name per entry (-z), read line by line: a name may have spaces and accents
+          changed=$(git status --porcelain -z --untracked-files=all --no-renames | tr '\0' '\n' | cut -c4-)
           printf 'changed by the apply:\n%s\n' "$changed"
-          unexpected=""
-          for f in $changed; do
-            ok=no
-            for a in $allowed; do
-              case "$f" in "$a"|"$a"*) ok=yes;; esac
-            done
-            [ "$ok" = yes ] || unexpected="$unexpected $f"
-          done
-          [ -z "$unexpected" ] || { echo "::error title=QA apply::unexpected files changed:$unexpected"; exit 1; }
           [ -n "$changed" ] || { echo "::error title=QA apply::the apply changed nothing"; exit 1; }
+          unexpected=""
+          while IFS= read -r f; do
+            ok=no
+            while IFS= read -r a; do
+              case "$f" in "$a"|"$a"*) ok=yes;; esac
+            done <<< "$allowed"
+            [ "$ok" = yes ] || unexpected="$unexpected '$f'"
+          done <<< "$changed"
+          [ -z "$unexpected" ] || { echo "::error title=QA apply::unexpected files changed:$unexpected"; exit 1; }
           git switch -c "$branch"
-          for a in $allowed; do git add -- "$a" 2>/dev/null || true; done
+          while IFS= read -r f; do git --literal-pathspecs add -- "$f"; done <<< "$changed"
           git commit -q -m "QA apply: $BATCH (${EXPECT:-reviewed dry run})"
           git push origin "refs/heads/$branch:refs/heads/$branch"
           {

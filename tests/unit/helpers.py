@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+import sys
+import types
+from unittest import mock
 
 from qa_audit.browser.discovery import PageInfo
 from qa_audit.core import config
@@ -57,3 +60,19 @@ def fake_result(run_folder: str, findings: list[Finding] | None = None) -> RunRe
                   "unit": "", "threshold": "", "result": "n/a", "source": "=cmd"}],
         manual_checks={"accessibility": [{"id": "sr", "title": "Screen reader <b>walk</b>", "how": "NVDA"}]},
         errors=[], notes=[], config=copy.deepcopy(config.DEFAULTS), run_folder=run_folder, run=None)
+
+
+def fake_playwright(sync_playwright=None):
+    """A stand-in for playwright.sync_api (the CI unit job does not install Playwright): patch it with `with`.
+    The browser itself is tested in tests/integration."""
+    class Error(Exception):
+        pass
+
+    class TimeoutError(Error):
+        pass
+
+    api = types.ModuleType("playwright.sync_api")
+    api.Error, api.TimeoutError, api.sync_playwright = Error, TimeoutError, sync_playwright
+    pkg = types.ModuleType("playwright")
+    pkg.sync_api = api
+    return mock.patch.dict(sys.modules, {"playwright": pkg, "playwright.sync_api": api})

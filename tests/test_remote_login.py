@@ -271,12 +271,94 @@ class RemoteLogin(unittest.TestCase):
         self.assertEqual(len(device.of("shell", "am", "start")), 1)
         self.assertEqual(device.of("shell", "content", "call"), [])     # never the driver
 
+    # --- GitHub that fails for a moment (production audit, December 2026)
+
+    def failing(self, github, method, part, times):
+        """The fake GitHub, failing the first `times` calls of one kind."""
+        left = [times]
+
+        def call(m, path, fields=None):
+            if m == method and part in path and left[0] > 0:
+                left[0] -= 1
+                raise rlg.Blocked(f"GitHub API {m} {path}: HTTP 502")
+            return github(m, path, fields)
+        return call
+
+    def test_a_reading_that_fails_is_tried_again_until_the_deadline(self):
+        github = self.requested([(0, "demo-shop", LINK)])
+        code, out = self.run_(self.failing(github, "GET", "/comments", 3), "wait")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("HTTP 502"), 1)                      # said once
+        self.assertEqual(github.issues[1]["state"], "closed")
+        github = self.requested([])
+        code, out = self.run_(self.failing(github, "GET", "/comments", 10 ** 6), "wait")
+        self.assertEqual(code, 3)
+        self.assertIn("no link by @demo-shop in 30 minutes", out)
+        self.assertEqual([i["state"] for i in github.issues.values()], ["closed"])
+
+    def test_a_failed_delete_is_tried_again_and_never_changes_the_login(self):
+        github = self.requested([(0, "demo-shop", LINK)])
+        code, out = self.run_(self.failing(github, "DELETE", "/comments/", 1), "wait")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(github.deleted), 1)
+        github = self.requested([(0, "demo-shop", LINK)])
+        code, out = self.run_(self.failing(github, "DELETE", "/comments/", 10 ** 6), "wait")
+        self.assertEqual(code, 0, out)
+        self.assertIn("could not be deleted", out)
+        self.assertIn("delete it by hand", out)
+        self.assertNotIn("comment with the link: deleted", out)
+        self.assertNotIn("fictional-one-time-77", out)
+        self.assertEqual(github.issues[1]["state"], "closed")
+
+    def test_the_issue_is_closed_on_every_exit(self):
+        github = self.requested([(0, "demo-shop", LINK)])
+        with mock.patch.object(dv, "open_link", side_effect=dv.UsageError("no package")):
+            code, out = self.run_(github, "wait")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(github.issues[1]["state"], "closed")
+        github = self.requested([(0, "demo-shop", LINK)])
+        code, out = self.run_(self.failing(github, "PATCH", "/issues/", 10 ** 6), "wait")
+        self.assertEqual(code, 0, out)                                  # logged in: the open issue is only a warning
+        self.assertIn("close it by hand", out)
+
+    def test_a_screen_with_nothing_on_it_is_not_a_login_done(self):
+        github = self.requested([(0, "demo-shop", LINK)])
+        code, out = self.run_(github, "wait", device=FakeDevice([screen()]))
+        self.assertEqual(code, 3, out)
+        github = self.requested([(0, "demo-shop", LINK)])
+        self.assertEqual(self.run_(github, "wait", device=FakeDevice([screen(), HOME]))[0], 0)
+
+    def test_on_a_computer_wait_finds_the_request_of_some_minutes_before(self):
+        from datetime import datetime
+        os.environ.pop("GITHUB_RUN_ID")
+        ids = []
+        for minute in (1, 9):
+            with mock.patch.object(rlg, "datetime") as d:
+                d.now.return_value = datetime(2026, 12, 23, 10, minute)
+                ids.append(rlg.configuration(self.ws, None)["run_id"])
+        self.assertEqual(ids[0], ids[1])
+        # a login that ended leaves no number behind for the next one of the day
+        github = self.requested([(0, "demo-shop", LINK)])
+        self.assertEqual(self.run_(github, "wait")[0], 0)
+        self.assertFalse(os.path.exists(rlg.issue_file({"run_id": rlg.configuration(self.ws, None)["run_id"]})))
+
+    def test_a_project_yaml_that_cannot_be_used_is_a_usage_error(self):
+        for text in ("ci: [", "- a list\n", "ci: {login: {mode: manual-issue, timeout_minutes: soon}}\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            with self.subTest(text=text):
+                self.assertEqual(self.run_(FakeGitHub(self.clock), "wait")[0], 2)
+
     def test_link_in(self):
         hosts = ["auth.demoshop.example", "shop.demo"]
         for body, found in [(f"<{LINK}>", LINK), (f"{LINK}.", LINK), (f"[a]({LINK}) and more", LINK),
                             ("https://login.shop.demo/x?t=1", "https://login.shop.demo/x?t=1"),   # a subdomain
                             ("https://shop.demo.evil.example/x", None), ("https://evilshop.demo/x", None),
-                            ("no link at all", None), ("ftp://shop.demo/x", None)]:
+                            ("no link at all", None), ("ftp://shop.demo/x", None),
+                            (LINK + "_", LINK + "_"), (LINK + "_.", LINK + "_"),      # a token may end in "_"
+                            (f"_{LINK}_", LINK), (f"**{LINK}**.", LINK), (f"*{LINK}_*", LINK + "_"),
+                            (f"**Link: {LINK}**", LINK), (f"*_{LINK}_*", LINK),
+                            ("https://www.google.com/url?q=https%3A%2F%2F%5Bshop.demo%2Fx", None)]:
             with self.subTest(body=body):
                 self.assertEqual(rlg.link_in(body, hosts), found)
 

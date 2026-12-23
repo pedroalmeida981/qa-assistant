@@ -312,8 +312,25 @@ class Collect(LinearBase):
                           "DS-21": "related", "DS-22": "related"})
         self.assertEqual(self.ticket(check, "DS-12")["suggested_situation"]["blockers"], ["DS-20"])
 
+    def test_a_comment_inside_a_code_block_does_not_end_a_section(self):
+        text = "## AC\n- one\n```bash\n# run it\n## AC\n```\n- two\n~~~\n## x\n~~~\n## Notes\nz"
+        found = linear.sections(text, ["AC"])
+        self.assertEqual([(s["start"], s["end"]) for s in found], [(2, 10)])
+        # a block that is never closed hides no heading: the rest of the ticket is not one block of code
+        self.assertEqual(linear.sections("## AC\n- one\n```\n## Notes\nz", ["AC"])[0]["text"], "- one\n```")
+
 
 class FailuresAndPartialReads(LinearBase):
+    def test_a_refused_filter_is_exit_2_and_records_nothing(self):
+        fake = self.fake()
+        self.write_project({"sources": {"lin": LINEAR}, "scopes": {"s": {"source": "lin", "query": '{"nope": {"eq": 1}}'}}})
+        fake.faults[("Issues", "*")] = gql_error("GRAPHQL_VALIDATION_FAILED", "Field nope is not defined", 400)
+        self.assertEqual(self.run_cli(fake, "collect", "--scope", "s", "--now", T1), 2)
+        self.assertIn("refused the filter", "\n".join(self.lines))
+        self.assertEqual(self.snapshot_of_files(), {})
+        fake.faults[("Issues", "*")] = gql_error("INTERNAL_SERVER_ERROR", "try later")
+        self.assertEqual(self.run_cli(fake, "collect", "--scope", "s", "--now", T1), 3)
+
     def test_a_failure_in_the_middle_keeps_what_was_read_and_removes_nothing(self):
         fake = self.fake()
         self.collect_lin(fake, "DS-12")
@@ -544,7 +561,7 @@ class SkillPath(LinearBase):
             a, b = (int(x) for x in c["origin"]["where"].rsplit(" ", 1)[1].split("-"))
             self.assertEqual("\n".join(lines[a - 1:b]), c["text"])
         from unittest import mock
-        with mock.patch.object(ac_coverage, "_library", return_value=({}, "Not run", ["Pass", "Not run"])):
+        with mock.patch.object(ac_coverage, "_library", return_value=({}, "Not run")):
             rendered = ac_coverage.render(ac_coverage.report(self.ws, amap, run_logs=False))
         self.assertIn("see: DS-40 · AC2 · description, lines 12-15", rendered)
         for c in amap["criteria"][:3]:                                                  # shown by reference: each line

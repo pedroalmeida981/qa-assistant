@@ -3,6 +3,7 @@ Adds a dated note to the Notes column of cases that already have a result, WITHO
 observed result (technique-excel.md section 4.2; plan Q10 of 10.11.2026):
 
     python -m adapters.excel.annotate <workspace> <annotations.json>
+        [--platform android|ios|<a platform of the project>] [--workbook <path>]
         [--dry-run] [--label "[2026-11-10, annotations_20261110_01]"] [--no-recalc]
         [--now 2026-11-10T10:00:00] [--expect <token of the dry run>]
 
@@ -11,6 +12,10 @@ note is appended to the case's notes after a blank line, as "<label> <note>", an
 the status and the observed result are compared before and after and a difference stops the write. It is the way to
 record that a result is UNDER REVIEW (or any later remark) when the project's workbook cannot hold that state and the
 workbook is never edited by hand: the history stays, the remark is visible to anyone who opens the workbook.
+
+The destination is resolved as in add_cases (technique-excel.md section 1.2): `--platform` names the platform's workbook, an
+explicit path (`--workbook`, else $QA_WORKBOOK) is validated and never ignored, without either it is excel.file. `both` is
+refused: a note belongs to the case of one workbook.
 
 The dry run prints a preview token (`v1-<hash>`): the annotations file, the workbook (path and content),
 project.yaml, the plan (case, sheet, row, the notes now and the note) and the options that change what is written. With
@@ -34,20 +39,44 @@ import os
 import sys
 from datetime import datetime
 
+from .add_cases import notice_default_workbook, resolve_targets
 from .apply import _resolve, _sha
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
-from common import WorkspaceBusy, atomic_write, workspace_lock, workspace_path
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    WorkspaceBusy,
+    atomic_write,
+    workspace_lock,
+    workspace_path,
+)
 
-from .base import ConfigError, ExcelAdapter, InvalidBatch, batch_hash
+from .base import (
+    ConfigError,
+    ExcelAdapter,
+    InvalidBatch,
+    batch_hash,
+    cell_problem,
+    put_value,
+    read_json,
+)
+from .package import refusal
+from .writing import (
+    check_name,
+    fence,
+    repeat,
+    save_and_recalculate,
+    shell_word,
+    warning_lines,
+)
 
 TOKEN_VERSION = "v1"
 MAX_NOTE = 2000
 
 
 def read_annotations(path: str) -> list:
-    with open(path, encoding="utf-8-sig") as f:
-        data = json.load(f)
+    data = read_json(path)
     if not isinstance(data, dict) or not isinstance(data.get("annotations"), list):
         raise InvalidBatch([(f"{path}: expected {{\"annotations\": [{{\"case\": ..., \"note\": ...}}]}} "
                              "(technique-excel.md section 4.2)")])
@@ -57,7 +86,7 @@ def read_annotations(path: str) -> list:
 def _find_case(ad: ExcelAdapter, case_id: str):
     for sheet, ws, h in ad._case_sheets():
         for r, v in ad._case_rows(ws, h):
-            if str(v) == case_id:
+            if str(v).strip() == case_id.strip():
                 return sheet, ws, h, r
     return None
 
@@ -91,6 +120,7 @@ def plan_annotations(ad: ExcelAdapter, annotations: list, label: str) -> list[di
         if len(note) > MAX_NOTE:
             problems.append(f"{where} ({case}): the note has {len(note)} characters (limit {MAX_NOTE})")
             continue
+        case = case.strip()
         if case in seen:
             problems.append(f"{where}: {case} appears twice (one annotation per case in a file)")
             continue
@@ -110,6 +140,10 @@ def plan_annotations(ad: ExcelAdapter, annotations: list, label: str) -> list[di
             continue
         text = f"{label} {note.strip()}"
         after = (existing_text.rstrip() + "\n\n" + text).strip() if existing_text else text
+        problem = cell_problem(ws, row, h[notes_col], after)
+        if problem:
+            problems.append(f"{where} ({case}): {problem}")
+            continue
         plan.append({"case": case, "sheet": sheet, "row": row, "note": note.strip(), "before": existing_text,
                      "after": after, "status": ws.cell(row, h[cols["status"]]).value})
     if problems:
@@ -141,17 +175,15 @@ def apply_annotations(ad: ExcelAdapter, annotations: list, label: str, batch_id:
         snapshot[p["case"]] = [ws.cell(p["row"], h[c]).value for c in guarded if c in h]
     for p in plan:
         ws, h = sheets[p["sheet"]]
-        ws.cell(p["row"], h[cols["notes"]]).value = p["after"]
+        put_value(ws.cell(p["row"], h[cols["notes"]]), p["after"])
     for p in plan:         # the guarantee of this command: nothing but the notes changed
         ws, h = sheets[p["sheet"]]
         if [ws.cell(p["row"], h[c]).value for c in guarded if c in h] != snapshot[p["case"]]:
             raise InvalidBatch([(f"{p['case']}: the status or the observed result changed while writing: stopped, "
                                  "nothing was saved")])
-    ctl = ad._control_ws(create=True)
-    record = {"hash": h_batch, "applied_at": ad._now().isoformat(timespec="seconds"), "label": label,
-              "items": len(annotations), "new_defects": "", "batch_id": batch_id,
-              "result_keys": "[]"}            # a row of notes: it applies no results
-    ctl.append([record.get(name) for name in ad._control_names(ctl)])
+    ad._record_write(hash=h_batch, applied_at=ad._now().isoformat(timespec="seconds"), label=label,
+                     items=len(annotations), new_defects="", batch_id=batch_id,
+                     result_keys="[]")            # a row of notes: it applies no results
     return {"added": True, "hash": h_batch, "plan": plan}
 
 
@@ -169,10 +201,6 @@ def annotations_token(workspace: str, ad: ExcelAdapter, path: str, plan: list, l
     return f"{TOKEN_VERSION}-" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
 
 
-def _fence(text: str) -> str:
-    return "~~~~" if "~~~" in text else "~~~"
-
-
 def review_text(workspace: str, ad: ExcelAdapter, path: str, plan: list, token: str, command: str, label: str | None,
                 recalc: bool, now: datetime | None) -> str:
     out = [f"# Dry run of annotating with {os.path.basename(path)}: complete review", "",
@@ -181,6 +209,7 @@ def review_text(workspace: str, ad: ExcelAdapter, path: str, plan: list, token: 
            "## What the token covers", "",
            f"- **Token: `{token}`**: the write with `--expect` is refused, writing nothing, if any of this changes",
            f"- Target: `{os.path.relpath(ad.path, workspace)}` (SHA-256 `{_sha(ad.path)}`)",
+           f"- Target, absolute path: `{os.path.realpath(ad.path)}`",
            f"- Annotations file `{os.path.relpath(path, workspace)}` (SHA-256 `{_sha(path)}`)",
            f"- SHA-256 of project.yaml: `{_sha(os.path.join(workspace, 'project.yaml'))}`",
            (f"- Options: label {label!r}, recalculation {'on' if recalc else 'off'}, "
@@ -191,42 +220,60 @@ def review_text(workspace: str, ad: ExcelAdapter, path: str, plan: list, token: 
         for block, title in ((p["note"], None), (p["before"], "Notes now"), (p["after"], "Notes after (with the label of this review)")):
             if title:
                 out += [f"- **{title}**", ""]
-            fence = _fence(block or "")
-            out += [fence, block if block else "(empty)", fence, ""]
-    return "\n".join(out + ["## Command (only after the user approves THIS review)", "", "~~~", command, "~~~", ""])
+            out += [fence(block or "(empty)"), ""]
+    warnings = warning_lines(ad)
+    if warnings:
+        out += ["## Warnings to read before approving", ""] + [f"- {w}" for w in warnings] + [""]
+    return "\n".join(out + ["## Command (only after the user approves THIS review)", "", fence(command), ""])
 
 
 def annotate(workspace: str, path: str, dry_run: bool = False, label: str | None = None, recalc: bool = True,
-             now: datetime | None = None, expect: str | None = None) -> int:
+             now: datetime | None = None, expect: str | None = None, platform: str | None = None,
+             workbook: str | None = None) -> int:
     if dry_run and expect:
         raise ConfigError("--expect goes with the real write, not with --dry-run")
     path = _resolve(workspace, path, "annotations file")
+    targets = resolve_targets(workspace, platform, workbook)
+    if len(targets) > 1:
+        raise ConfigError("--platform both: a note belongs to the case of one workbook; annotate one platform at a time. "
+                          "Nothing was written.")
+    file = targets[0][1] if targets else None
+    chosen = (f" --platform {shell_word(platform)}" if platform else "") + (f" --workbook {shell_word(file)}" if workbook else "")
     if dry_run:
-        return _annotate(workspace, path, True, label, recalc, now, None)
+        return _annotate(workspace, path, True, label, recalc, now, None, file, chosen)
     try:
         with workspace_lock(workspace):         # one writer at a time, as the apply does
-            return _annotate(workspace, path, False, label, recalc, now, expect)
+            return _annotate(workspace, path, False, label, recalc, now, expect, file, chosen)
     except WorkspaceBusy as e:
         raise ConfigError(f"{e} Nothing was written.") from None
 
 
 def _annotate(workspace: str, path: str, dry_run: bool, label: str | None, recalc: bool, now: datetime | None,
-              expect: str | None) -> int:
-    ad = ExcelAdapter.from_project(workspace)
+              expect: str | None, file: str | None = None, chosen: str = "") -> int:
+    ad = ExcelAdapter.from_project(workspace, file=file)
     ad.now = now
     ad.load()
     annotations = read_annotations(path)
     file_id = os.path.splitext(os.path.basename(path))[0]
     shown_label = label or f"[{ad._now().date().isoformat()}, {file_id}]"
-    print(f"Workbook: {ad.path}")
+    notice_default_workbook(workspace, file)
+    print(f"Workbook: {os.path.realpath(ad.path)}")
     print(f"Annotations: {path} ({len(annotations)})")
+    h_batch = batch_hash([{"annotate": annotations}])
+    already = next((x for x in ad.applied_batches() if x["hash"] == h_batch), None)
+    if already:         # a repeat is harmless: it needs no token and adds nothing
+        return repeat(ad, f"Nothing written: these annotations were already written at {already['applied_at']}", recalc, dry_run)
+    if refusal(ad.path):
+        raise ConfigError(f"{refusal(ad.path)}. Nothing was written.")
 
     if dry_run:
+        check_name(ad, file_id)
         plan = plan_annotations(ad, annotations, shown_label)
         token = annotations_token(workspace, ad, path, plan, label, recalc, now)
-        options = (f" --label {json.dumps(label)}" if label else "") + (" --no-recalc" if not recalc else "") \
+        options = chosen + (f" --label {shell_word(label)}" if label else "") + (" --no-recalc" if not recalc else "") \
             + (f" --now {now.isoformat()}" if now else "")
-        command = f"python -m adapters.excel.annotate {workspace} {os.path.relpath(path, workspace)}{options} --expect {token}"
+        command = (f"python -m adapters.excel.annotate {shell_word(workspace)} {shell_word(os.path.relpath(path, workspace))}"
+                   f"{options} --expect {token}")
         review = workspace_path(workspace, *os.path.relpath(
             os.path.join(os.path.dirname(path), f"{file_id}.dryrun.md"), workspace).replace(os.sep, "/").split("/"))
         atomic_write(review, review_text(workspace, ad, path, plan, token, command, label, recalc, now))
@@ -234,15 +281,13 @@ def _annotate(workspace: str, path: str, dry_run: bool, label: str | None, recal
         print(f"Target: {os.path.relpath(ad.path, workspace)} · token {token}")
         for p in plan:
             print(f"  {p['case']} -> '{p['sheet']}' row {p['row']} (status kept: {p['status']})")
+        for line in warning_lines(ad):
+            print(line)
         print(f"Review (every note in full, before and after, hashes, token): {os.path.relpath(review, workspace)}")
         print(f"Write, after approving THAT review: {command}")
         return 0
 
-    h_batch = batch_hash([{"annotate": annotations}])
-    already = next((x for x in ad.applied_batches() if x["hash"] == h_batch), None)
-    if already:         # a repeat is harmless: it needs no token and changes nothing
-        print(f"Nothing written: these annotations were already written at {already['applied_at']}. The workbook was not changed.")
-        return 0
+    ad.check_writable()
     if expect is not None:
         plan = plan_annotations(ad, annotations, shown_label)
         if not str(expect).startswith(TOKEN_VERSION + "-"):
@@ -258,38 +303,21 @@ def _annotate(workspace: str, path: str, dry_run: bool, label: str | None, recal
     if not r["added"]:
         print(f"Nothing written: {r['reason']}. The workbook was not changed.")
         return 0
+    for line in warning_lines(ad):
+        print(line)
     print("Notes added (status and observed result untouched):")
     for p in r["plan"]:
         print(f"  {p['case']} -> '{p['sheet']}' row {p['row']}")
-    out = ad.save_if_clean()
-    if not out["saved_original"]:
-        print(f"\nCross-check: {len(out['problems'])} problem(s) -- ORIGINAL UNTOUCHED.")
-        print(f"Result saved separately in: {out['file']}")
-        for p in out["problems"]:
-            print(" -", p)
-        return 2
-    print("Cross-check: 0 problems. Saved.")
-    if not recalc:
-        return 0
-    rc = ad.recalc()
-    print(f"Recalculation ({rc['mechanism']}):", "OK" if rc["ok"] else f"FAILED -- {rc['error']}")
-    if not rc["ok"]:
-        return 3
-    vr = ad.check_summary()
-    if vr["checked"] and vr["problems"]:
-        print(f"\nSummary vs direct count: {len(vr['problems'])} difference(s) -- fix the summary's FORMULAS:")
-        for p in vr["problems"]:
-            print(" -", p)
-        return 5
-    if vr["checked"]:
-        print("Summary vs direct count: it matches.")
-    return 0
+    return save_and_recalculate(ad, recalc)
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Adds a dated note to the Notes column of cases, keeping status and result")
     ap.add_argument("workspace")
     ap.add_argument("annotations")
+    ap.add_argument("--platform", metavar="PLATFORM", help="android | ios | a platform of the project: its workbook")
+    ap.add_argument("--workbook", metavar="PATH", help="an explicit destination inside the workspace (instead of "
+                                                       "$QA_WORKBOOK): never ignored (technique-excel.md 1.2)")
     ap.add_argument("--dry-run", action="store_true", help="validate and show the notes, write nothing")
     ap.add_argument("--label", help="text before each note (default: [date, file name])")
     ap.add_argument("--no-recalc", action="store_true")
@@ -300,8 +328,9 @@ def main(argv=None) -> int:
                     help="instant recorded instead of the clock")
     a = ap.parse_args(argv)
     try:
-        return annotate(a.workspace, a.annotations, a.dry_run, a.label, not a.no_recalc, a.now, a.expect)
-    except (InvalidBatch, ConfigError, FileNotFoundError, json.JSONDecodeError) as e:
+        return annotate(a.workspace, a.annotations, a.dry_run, a.label, not a.no_recalc, a.now, a.expect,
+                        platform=a.platform, workbook=a.workbook)
+    except (InvalidBatch, ConfigError, ProjectError, OutsideWorkspace, FileNotFoundError) as e:
         print(f"\nNOTHING WRITTEN -- {e}", file=sys.stderr)
         return 4
 

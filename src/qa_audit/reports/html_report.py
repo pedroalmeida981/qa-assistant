@@ -10,6 +10,7 @@ import html
 from urllib.parse import urlsplit
 
 from ..core.findings import SEVERITIES
+from . import write_text
 
 CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' file: data:; base-uri 'none'; form-action 'none'"
 
@@ -86,7 +87,7 @@ def _finding(f) -> str:
             p = _local_path(e.path)
             if p:
                 shots.append(f'<a href="{esc(p)}"><img class="shot" src="{esc(p)}" alt="{esc(e.label or "screenshot")}"'
-                             '>/a>')
+                             '></a>')
         elif e.value and not (e.kind == "html" and e.value == f.element.get("snippet")):
             texts.append(f"<pre>{esc(e.kind)}: {esc(e.value)}</pre>")
     if texts or shots:
@@ -178,5 +179,4 @@ def render(result) -> str:
 
 
 def write(result, path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(render(result))
+    write_text(path, render(result))

@@ -55,6 +55,28 @@ class Common(unittest.TestCase):
         self.write("project.yaml", "project: shop\napi:\n  base_url: https://shop.demo/\n", encoding="utf-8-sig")
         self.assertEqual(common.read_project(self.ws)["api"]["base_url"], "https://shop.demo/")
 
+    def test_a_project_that_cannot_be_used_is_one_error_that_never_shows_its_content(self):
+        for text, encoding, said in (("project: shop\n  token: hunter2\n", "utf-8", "line 2, column 8"),
+                                     ("project: Loja Demonstração\n", "latin-1", "is not UTF-8 text (byte"),
+                                     ("- shop\n- hunter2\n", "utf-8", "it holds a list"),
+                                     ("hunter2\n", "utf-8", "it holds a str"),
+                                     ("since: 2026-02-30\n", "utf-8", "is not valid YAML")):
+            with self.subTest(text=text):
+                self.write("project.yaml", text, encoding=encoding)
+                with self.assertRaises(common.ProjectError) as e:
+                    common.read_project(self.ws)
+                self.assertIn(said, str(e.exception))
+                self.assertIn("project.yaml", str(e.exception))
+                self.assertNotIn("hunter2", str(e.exception))
+        self.assertTrue(issubclass(common.ProjectError, ValueError))
+        self.assertTrue(issubclass(common.ProjectError, common.yaml.YAMLError))
+
+    def test_a_yaml_problem_says_where_and_an_error_without_a_place_says_its_kind(self):
+        with self.assertRaises(common.yaml.YAMLError) as e:
+            common.yaml.safe_load("a: [1, 2\nb: 3\n")
+        self.assertRegex(common.yaml_problem(e.exception), r"^line \d+, column \d+: \S")
+        self.assertEqual(common.yaml_problem(RecursionError("deep")), "RecursionError")
+
     def test_a_workspace_from_before_the_translation_says_how_to_convert_it(self):
         self.write("projeto.yaml", "projeto: shop\n")
         with self.assertRaises(FileNotFoundError) as e:
@@ -288,12 +310,62 @@ class WorkspaceLock(unittest.TestCase):
         proc.wait()
 
     def test_a_reused_process_id_does_not_hold_the_lock(self):
-        self.hold(started="the start of another process")
+        self.hold(**{common.STARTED: "the start of another process"})
         with common.workspace_lock(self.ws, wait=0.5), open(self.path, encoding="utf-8") as f:
-            self.assertEqual(json.load(f)["started"], common.process_started(os.getpid()))
+            held = json.load(f)
+        self.assertEqual(held[common.STARTED], common.process_started(os.getpid()))
+        self.assertNotIn("started", held)       # an older version compares that key with its own local time
+
+    def test_a_live_lock_of_an_older_version_is_not_taken_over(self):
+        self.hold(started="Qua 23 Dez 10:00:00 2026")       # its zone and language: not comparable
+        with self.assertRaises(common.WorkspaceBusy), common.workspace_lock(self.ws, wait=0.2):
+            pass
+        old = time.time() - 2 * common.LOCK_STALE_SECONDS   # that version touches its lock too: this one stopped
+        os.utime(self.path, (old, old))
+        with common.workspace_lock(self.ws, wait=0.5):
+            pass
+
+    @unittest.skipIf(os.name == "nt", "the start time comes from ps or /proc")
+    def test_the_start_of_a_process_reads_the_same_in_every_session(self):
+        # `ps` writes the local time in the session's language: two terminals named one process in two ways, and the
+        # lock of a live writer was taken over as if its id had been reused
+        with mock.patch.dict(os.environ, {"TZ": "UTC", "LC_ALL": "C"}):
+            one = common.process_started(os.getpid())
+        with mock.patch.dict(os.environ, {"TZ": "Asia/Tokyo", "LC_ALL": "pt_PT.UTF-8"}):
+            other = common.process_started(os.getpid())
+        self.assertTrue(one)
+        self.assertEqual(one, other)
+
+    def test_a_start_that_cannot_be_read_in_time_is_not_known(self):
+        with mock.patch.object(common.os.path, "exists", return_value=False), \
+                mock.patch.object(common.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 5)):
+            if os.name != "nt":
+                self.assertIsNone(common.process_started(os.getpid()))
+
+    def test_a_takeover_that_does_not_go_through_still_ends_at_the_deadline(self):
+        self.hold(**{common.STARTED: "the start of another process"})
+        with open(self.path + ".takeover", "w", encoding="utf-8"):       # another waiter died while taking it over
+            pass
+        start = time.monotonic()
+        with self.assertRaises(common.WorkspaceBusy), common.workspace_lock(self.ws, wait=0.3):
+            pass
+        self.assertLess(time.monotonic() - start, 5)
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0, "folder permissions (not root)")
+    def test_a_folder_that_cannot_be_written_is_said_and_not_another_writer(self):
+        os.chmod(self.ws, 0o555)
+        try:
+            start = time.monotonic()
+            with self.assertRaises(PermissionError) as e, common.workspace_lock(self.ws, wait=30):
+                pass
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertIn("cannot be written", str(e.exception))
+            self.assertNotIn("another process", str(e.exception))
+        finally:
+            os.chmod(self.ws, 0o755)
 
     def test_a_live_holder_is_never_taken_over_however_old(self):
-        self.hold(started=common.process_started(os.getpid()))
+        self.hold(**{common.STARTED: common.process_started(os.getpid())})
         old = time.time() - 100 * common.LOCK_STALE_SECONDS
         os.utime(self.path, (old, old))
         with self.assertRaises(common.WorkspaceBusy), common.workspace_lock(self.ws, wait=0.2):
@@ -399,6 +471,21 @@ class WorkspaceLock(unittest.TestCase):
     def test_a_lock_in_a_workspace_that_does_not_exist_is_an_error_not_a_hang(self):
         with self.assertRaises(FileNotFoundError), common.workspace_lock(os.path.join(self.ws, "missing"), wait=0.2):
             pass
+
+
+class Times(unittest.TestCase):
+    """The order of two moments (run_log.py: the window of an execution)."""
+
+    def test_two_times_with_a_zone_are_compared_as_instants(self):
+        # the hour that repeats when the clocks go back: 01:50+01:00 is before 01:10+00:00, whatever the local clock says
+        self.assertTrue(common.earlier("2026-10-25T01:50:00+01:00", "2026-10-25T01:10:00+00:00"))
+        self.assertFalse(common.earlier("2026-10-25T01:10:00+00:00", "2026-10-25T01:50:00+01:00"))
+        self.assertFalse(common.earlier("2026-10-25T01:10:00+00:00", "2026-10-25T01:10:00+00:00"))
+
+    def test_a_time_without_a_zone_is_this_machines_clock_as_before(self):
+        self.assertTrue(common.earlier("2026-11-05T10:00:00", "2026-11-05T10:00:01"))
+        self.assertFalse(common.earlier("2026-11-05T10:00:01", "2026-11-05T10:00:00"))
+        self.assertTrue(common.earlier("", "2026-11-05T10:00:00"))
 
 
 class ExtendedLengthPaths(unittest.TestCase):

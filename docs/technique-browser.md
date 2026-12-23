@@ -277,10 +277,15 @@ default and the alternative.
 Every command goes through `python scripts/pw_cli.py run <workspace> [--batch B] -- <command ...>`, so that:
 
 - the CLI that runs is the one installed in `e2e/` (no `npx` that could fetch another);
-- each workspace has its own session (`-s=qa-<folder>`) with the profile **in memory**: `--persistent` is refused for the
-  same reason `--isolated` is in §1;
+- each workspace has its own session, `-s=qa-<project>-<id>`, with the profile **in memory**: `--persistent` is refused for
+  the same reason `--isolated` is in §1. `<project>` is the project's folder (the one above `repo/`) and `<id>` comes from the
+  full path, so two projects never share a browser nor its login. Until 23.12.2026 the name was `qa-<folder>`, the same
+  `qa-repo` for every standard workspace: a login kept in that session is asked **once more** after the update (close the old
+  one with `--session qa-repo -- close`);
+- a command that does not end in 10 minutes is stopped (exit 1); `show` has no limit;
 - **the assistant never reads a credential** (§3): in `fill` it writes `{{SHOP_BO_ADMIN_PASS}}`, the door puts the value
-  of that `.env` variable in the command, and every `.env` secret is redacted in the output and in the files written;
+  of that `.env` variable in the command, and every `.env` secret is redacted in the output and in the file written, also
+  one you name yourself with `--filename` (its path is not printed: evidence is what the door names, §16.3);
   a name that is not in `.env` stops the command;
 - `run-code` and `eval` (code of your own in the page) are refused unless the user approved it (`--allow-eval`); they
   are the CLI's way round the rule of §5 against `element.click()` for a click that does not arrive: that case is Blocked;

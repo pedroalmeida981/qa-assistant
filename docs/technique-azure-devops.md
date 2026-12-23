@@ -97,9 +97,9 @@ azure_devops:
 
 `technique-jira-xray.md` §2 applies as written, with these specific points:
 
-- **Markers** are tags: `qa-batch-<batch_id>` on everything created, `qa-case-<case id>` on bugs; a test run carries the marker at the start of its **comment** (`qa-batch-<batch_id> · environment … · build …`; a run's tags are limited to 5 alphanumeric names under 30 characters, so a tag cannot carry it), and the batch id in its default name. The marker search of a run (`GET _apis/test/runs?planId=…&automated=false&includeRunDetails=true`, paged with `$skip`/`$top`) runs only when a record exists without a run: a run can only exist if an earlier `--yes` started the record. The marker search of a bug or a case is one WIQL on the tag, before any create.
+- **Markers** are tags: `qa-batch-<batch_id>` on everything created, `qa-case-<case id>` on bugs; a test run carries the marker at the start of its **comment** (`qa-batch-<batch_id> · environment … · build …`, compared as a whole, so `…-1` is never taken for `…-10`; a run's tags are limited to 5 alphanumeric names under 30 characters, so a tag cannot carry it), and the batch id in its default name. The marker search of a run (`GET _apis/test/runs?planId=…&automated=false&includeRunDetails=true`, paged with `$skip`/`$top`) runs only when a record exists without a run: a run can only exist if an earlier `--yes` started the record. The marker search of a bug or a case is one WIQL on the tag, before any create.
 - **Retries**: Azure DevOps throttles by usage and answers `429` (or delays) with `Retry-After` and `X-RateLimit-*` headers; the client honours them as in §2.7 of the Jira technique. Work item updates are `PATCH` with a JSON Patch body (`application/json-patch+json`) and a `test` operation on `/rev` when changing an existing work item, so a concurrent edit is a conflict (`412`, exit 2) instead of a silent overwrite.
-- **Record** (`tracker/sent/<batch_id>.json`) keeps, in order: `bug` (the ids of the bugs created or reused), `state` (a `bug_status` sent), `run` (the test run id), `results` (per chunk of 100, case → result id), `attachment`, `run_completed`, `comment`. For `export-cases`: `case` (`NEW-1` → work item id) and `suite`.
+- **Record** (`tracker/sent/<batch_id>.json`) keeps, in order: `bug` (the ids of the bugs created or reused), `state` (a `bug_status` sent), `run` (the test run id), `results` (per chunk of 100, case → result id), `attachment` (with the file's path under `evidence/`; an older record has only the name, still honoured), `run_completed`, `comment`. For `export-cases`: `case` (`NEW-1` → work item id) and `suite`.
 
 ---
 
@@ -161,7 +161,7 @@ A status mapped to `skip` or left empty (unmapped) is **not sent**, as in `techn
    1. new bugs (`POST _apis/wit/workitems/$Bug`, §5.2);
    2. `bug_status` state changes on existing bugs (`PATCH _apis/wit/workitems/<id>` with `test` on `/rev` — the revision read at the resolution — and `System.State`). They go **right after the new bugs**: associating a bug with a test result and commenting on it add revisions to it, so after those the `test` would fail against the adapter's own writes;
    3. **one test run per batch**: `POST _apis/test/runs` (`name` from `run_name`, `plan: {id}`, `pointIds` of the items sent, `automated: false`, `comment` with the marker, `run.environment` and `run.build`) — the run creates one result per point. The build goes in the name and the comment: the run's `build`/`buildReference` refer to a pipeline build, which a manual run of a tester usually does not have. No dates are sent: Azure DevOps stamps the run and the results when they are written (a result's completed date must follow its started date, which is the run's creation), and the run log keeps each item's `ts`;
-   4. `GET _apis/test/Runs/<run>/results` (the result id of each point, `testPoint.id`), then `PATCH _apis/test/Runs/<run>/results` in chunks of 100, each result with `outcome`, `state: Completed`, `comment` (the actual result, redacted, at most 1000 characters) and `associatedBugs` (`[{id}]`: the item's `bug` and the new bug) — the documented way a bug is linked to a test result;
+   4. `GET _apis/test/Runs/<run>/results` (the result id of each point, `testPoint.id`), then `PATCH _apis/test/Runs/<run>/results` in chunks of 100, each result with `outcome`, `state: Completed`, `comment` (the actual result, redacted, at most 1000 characters; the dry run says when a longer one is cut) and `associatedBugs` (`[{id}]`: the item's `bug` and the new bug) — the documented way a bug is linked to a test result;
    5. evidence (§8 of the Jira technique) on the test **result**: `POST _apis/test/Runs/<run>/Results/<result>/attachments` (`stream` in base64, `fileName`, `attachmentType: GeneralAttachment`); a resumed send lists the result's attachments first;
    6. `PATCH _apis/test/runs/<run>` with `state: Completed`;
    7. a comment on each existing bug (§5.2).
@@ -187,7 +187,9 @@ WHERE [System.TeamProject] = @project AND [System.WorkItemType] = 'Bug'
   AND ([System.Title] CONTAINS WORDS 'coupon expired' OR [Microsoft.VSTS.TCM.ReproSteps] CONTAINS WORDS 'coupon expired')
 ```
 
-Values are escaped (single quotes doubled); the relaxed passes and the output are those of the Jira technique; the user decides.
+Values are escaped (single quotes doubled); the relaxed passes and the output are those of the Jira technique; the user decides. The 50 newest matches are shown, and the output says how many older ones are not.
+
+A search that reaches the most ids WIQL gives in one answer is refused (exit 4: narrow the query), because what was cut would be missed in silence. So is a query that does not return a flat list (a tree or a one-hop query).
 
 ### 5.2 Create and update
 
@@ -200,7 +202,7 @@ Values are escaped (single quotes doubled); the relaxed passes and the output ar
 ## 6. Importing cases (`import-cases`)
 
 1. The test cases of the plan's suites (`suite_ids`, or every suite of `GET _apis/testplan/Plans/<plan>/suites`; for each `GET …/Suites/<suite>/TestCase`, following `x-ms-continuationtoken`), or a WIQL (`--query`) for cases outside a plan (flagged when they have no test point).
-2. Their fields in groups of 200 (`POST _apis/wit/workitemsbatch`), including `Microsoft.VSTS.TCM.Steps` and `Microsoft.VSTS.TCM.Parameters`; shared steps (`<compref ref=…>`) are expanded to text from the shared steps work item and flagged `shared_steps`; parameters are flagged `parameters` (not expanded).
+2. Their fields in groups of 200 (`POST _apis/wit/workitemsbatch`), including `Microsoft.VSTS.TCM.Steps` and `Microsoft.VSTS.TCM.Parameters`; shared steps (`<compref ref=…>`) are expanded to text from the shared steps work item, also when they are inside other shared steps, and flagged `shared_steps` (what could not be read is flagged too); parameters are flagged `parameters` (not expanded).
 3. The points and their latest outcome (`TestPoint`), mapped back to the project's vocabulary into `last_status` (the point of the case's platform when it has several; points that disagree leave it empty, flagged).
 4. `tracker/cases.json` (`key` is the work item id) and `ids.yaml` (`{id, points: {configuration: point}}`), with the same model and flags as the Jira technique §6.
 

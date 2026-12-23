@@ -9,20 +9,27 @@ write with `--expect`, a second apply refused) with the workbook recalculated, o
 python -m unittest tests.test_excel_recalc_flows   (from the root of qa-assistant)
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import unittest
+from unittest import mock
+
+import openpyxl
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests")]
 
 import workspace_kit as kit
 
-from adapters.excel import ExcelAdapter
+from adapters.excel import ExcelAdapter, recalc
+from adapters.excel import apply as ap
+from adapters.excel import reconcile as rec
 from adapters.excel.recalc import find_soffice
 
 NEW = {"cases": [{"id": "TC-SHOP-005", "title": "Pay with an expired card", "expected": "The payment is refused",
@@ -45,8 +52,7 @@ def sha(path: str) -> str:
 TOKEN = re.compile(r"\b(v[12]-[0-9a-f]{16})\b")
 
 
-@unittest.skipUnless(soffice(), "needs LibreOffice (the workbook's recalculation)")
-class RecalculatedWrites(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = kit.workspace()
         self.addCleanup(self.tmp.cleanup)
@@ -57,6 +63,9 @@ class RecalculatedWrites(unittest.TestCase):
         return subprocess.run([sys.executable, *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
                               check=False)
 
+
+@unittest.skipUnless(soffice(), "needs LibreOffice (the workbook's recalculation)")
+class RecalculatedWrites(Fixture):
     def test_approved_cases_are_added_once_through_the_adapter(self):
         path = os.path.join(self.ws, "cases_new.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -118,6 +127,71 @@ class RecalculatedWrites(unittest.TestCase):
         again = self.run_("-m", "adapters.excel.apply", self.ws, batch, "--expect", TOKEN.findall(repeat.stdout)[-1])
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)                 # the same batch: no effect
         self.assertEqual(sha(self.book), written)
+
+
+@unittest.skipUnless(soffice(), "needs LibreOffice (the workbook's recalculation)")
+class CalculatedValues(Fixture):
+    """The calculated values of the workbook after a write that failed, a repeat and a reconcile (audit of 23.12.2026)."""
+
+    def batch(self):
+        path = os.path.join(self.ws, "runs", "batch_a.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"run": {"environment": "test", "build": "1.0"}, "results": [
+                {"tc": "TC-SHOP-001", "status": "Fail", "actual_result": "= 3 items, expected 4",
+                 "ts": "2026-11-08T19:20:00"}]}, f)
+        return "runs/batch_a.json"
+
+    def main(self, module, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+            return module.main([self.ws, *args]), out.getvalue()
+
+    def value(self, sheet, where):
+        return openpyxl.load_workbook(self.book, data_only=True)[sheet][where].value
+
+    def contents(self):
+        """{cell: (type, value)} with content. LibreOffice may write a formula with other quotes around a sheet name
+        (Shop!A2, 'Shop'!A2): the same formula, so formulas are compared without quotes and spaces."""
+        return {(ws.title, c.coordinate): (c.data_type, re.sub(r"[' ]", "", c.value) if c.data_type == "f" else c.value)
+                for ws in openpyxl.load_workbook(self.book) for row in ws.iter_rows() for c in row if c.value is not None}
+
+    def test_a_repeat_after_a_failed_recalculation_recalculates_and_applies_nothing_twice(self):
+        batch = self.batch()
+        token = TOKEN.findall(self.main(ap, batch, "--dry-run")[1])[-1]
+        with mock.patch.object(recalc, "_recalc_libreoffice", side_effect=RuntimeError("no LibreOffice")):
+            code, out = self.main(ap, batch, "--expect", token)
+        self.assertEqual(code, 3, out)
+        self.assertIsNone(self.value("Summary", "B2"))
+        code, out = self.main(ap, batch, "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("only recalculates them", out)
+        code, out = self.main(ap, batch, "--expect", TOKEN.findall(out)[-1])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.value("Summary", "B2"), 4)
+        self.assertEqual(self.value("Shop", "D2"), "= 3 items, expected 4")
+        ad = ExcelAdapter.from_project(self.ws)
+        ad.load()
+        self.assertEqual(len(ad.applied_batches()), 1)
+
+    def test_a_reconcile_leaves_the_calculated_values(self):
+        batch = self.batch()
+        self.main(ap, batch, "--expect", TOKEN.findall(self.main(ap, batch, "--dry-run")[1])[-1])
+        ad = ExcelAdapter.from_project(self.ws)
+        ad.load()
+        ctl = ad.wb["_qa_batches"]
+        keys = [c.value for c in ctl[1]].index("result_keys") + 1
+        ctl.cell(2, keys).value = None
+        ad.save()
+        os.rename(os.path.join(self.ws, batch), os.path.join(self.ws, "restored.json"))
+        code, out = self.main(rec, "batch_a", "--from", "restored.json", "--dry-run")
+        self.assertEqual(code, 0, out)
+        before = self.contents()
+        code, out = self.main(rec, "batch_a", "--from", "restored.json", "--expect", TOKEN.findall(out)[-1])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.value("Summary", "B2"), 4)
+        after = self.contents()
+        self.assertEqual([k for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)],
+                         [("_qa_batches", ctl.cell(2, keys).coordinate)])        # nothing else changed its meaning
 
 
 if __name__ == "__main__":

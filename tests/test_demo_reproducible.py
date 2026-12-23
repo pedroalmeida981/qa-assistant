@@ -104,5 +104,14 @@ class Demo(unittest.TestCase):
                                                 "(python examples/demo/rebuild_workbook.py)")
 
 
+class BuildTheDemo(unittest.TestCase):
+    def test_a_name_without_a_folder_is_built_in_the_current_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run([sys.executable, os.path.join(DEMO, "build_workbook.py"), "bare.xlsx"], capture_output=True,
+                               text=True, encoding="utf-8", cwd=tmp, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr[-1000:])
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "bare.xlsx")))
+
+
 if __name__ == "__main__":
     unittest.main()

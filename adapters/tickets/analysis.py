@@ -25,7 +25,6 @@ EMPTY = {"qa_situation": None, "facts": [], "statements": [], "inferences": [], 
 _COMMENT = re.compile(r"^comments?\s*:\s*\S*\d|^comment\s*:|#comment-?\d|\bcomments?\s*[#:-]?\s*\d|"
                       r"\bcoment[aá]rios?\s*[#:-]?\s*\d|/comments/\d", re.IGNORECASE)
 READY, PARTIAL, BLOCKED = "ready", "partial", "blocked"
-READINESS = (READY, PARTIAL, BLOCKED)
 BLOCKS = ("all", "part")
 RELATIONS = ("confirmed", "candidate", "manual")
 # what stands for "we do not know": refused as a value, so nothing unknown passes as known. Also what people write in
@@ -212,7 +211,7 @@ def _validate_prompt(prompt, known: set[str], check: dict, skills: set[str] | No
         keys = {c.get("key") for t in check.get("tickets") or [] for c in t.get("changes") or []}
         for n, change in enumerate(changes):
             if isinstance(change, dict) and change.get("key"):
-                if change["key"] not in keys:
+                if str(change["key"]) not in keys:
                     problems.append(f"{where}.changes[{n}]: {change['key']} is not a change of this check")
             elif not (isinstance(change, dict) and change.get("text") and change.get("source")):
                 problems.append(f"{where}.changes[{n}]: a change of the check's (key), or a text with its source")
@@ -257,6 +256,10 @@ def _validate_cases(prompt: dict, check: dict, where: str, problems: list[str]) 
         impact = t.get("impact") or {}
         found["confirmed"] |= {str(c.get("case")) for c in impact.get("confirmed") or []}
         found["candidate"] |= {str(c.get("case")) for c in impact.get("candidates") or []}
+    for name in ("existing_cases", "proposed_cases"):
+        if not isinstance(prompt.get(name) or [], list):
+            problems.append(f"{where}.{name}: must be a list")
+            prompt = {**prompt, name: []}
     for n, case in enumerate(prompt.get("existing_cases") or []):
         if not (isinstance(case, dict) and case.get("id")):
             problems.append(f"{where}.existing_cases[{n}]: needs its id")
@@ -304,7 +307,7 @@ def merge(current: dict | None, entry: dict, check_ref: dict, analysis_file: str
                     # the same text from another source keeps both: an origin is never replaced (audit 06.11.2026)
                     old = stored["source"] if isinstance(stored["source"], list) else [stored["source"]]
                     new = item["source"] if isinstance(item["source"], list) else [item["source"]]
-                    merged["source"] = list(dict.fromkeys(old + new))
+                    merged["source"] = old + [s for n, s in enumerate(new) if s not in old and s not in new[:n]]
                 by_key[key] = merged
         out[name] = list(by_key.values())
     out["comment_classes"] = {**out["comment_classes"], **{str(k): v for k, v in (entry.get("comments") or {}).items()}}

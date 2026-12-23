@@ -34,7 +34,7 @@ from common import WorkspaceBusy, read_workspace_env
 
 from adapters.tracker.base import Context
 from adapters.tracker.config import TrackerConfig
-from adapters.tracker.errors import Conflict, InvalidInput, TrackerError
+from adapters.tracker.errors import Conflict, InvalidInput, TrackerError, Unavailable
 from adapters.tracker.http import SecretRedactor, urllib_transport
 
 from . import azure_devops, jira, linear, memory
@@ -81,6 +81,10 @@ def _print_summary(check: dict, path: str, printer) -> None:
     printer(f"Check {check['id']}: outcome {check['outcome']}, conclusion {check['conclusion']}, "
             f"{len(check['tickets'])} ticket(s), {sum(len(t['changes']) for t in check['tickets'])} change(s), "
             f"{len(check['omitted'])} omitted, {len(check['content_not_read'])} link(s)/attachment(s) not read.")
+    scope = check.get("scope")
+    if scope and scope["status"] != COMPLETE:
+        printer(f"Listing of {one_line(scope['name'], 80)}: {scope['status']}"
+                + (f" ({one_line(scope['detail'], 300)})" if scope.get("detail") else ""))
     source = check["impact_source"]
     confirmed = sum(len(t["impact"]["confirmed"]) for t in check["tickets"])
     candidates = sum(len(t["impact"]["candidates"]) for t in check["tickets"])
@@ -109,7 +113,7 @@ def run_collect(a, config, transport, sleep, now, printer, sanitizer, redactor) 
         try:
             text = reader.current_iteration_query() if spec.get("current_iteration") else spec["query"]
             ids, status, detail = reader.query(text)
-        except Conflict:
+        except (Conflict, InvalidInput):      # the query is wrong, not the access: nothing is recorded
             raise
         except (TrackerError, ValueError) as e:
             ids, status, detail = [], FAILED, str(e)
@@ -120,7 +124,10 @@ def run_collect(a, config, transport, sleep, now, printer, sanitizer, redactor) 
         scope = {"name": name, "source": source.id, "query": text, "ids": ids, "status": status, "detail": detail}
         roots = list(ids)
         if status == COMPLETE:      # who left is read directly: leaving a sprint is not being deleted
-            roots += [i for i in memory.previous_members(config.workspace, source.id, name) if i not in ids]
+            # first the ones an earlier check had no budget to read, so they are not left for later again
+            waiting = [i for i in memory.left_unread(config.workspace, source.id, name, text) if i not in ids]
+            before = memory.previous_members(config.workspace, source.id, name, text)
+            roots = waiting + roots + [i for i in before if i not in ids]
         follow = bool(a.expand or spec.get("expand"))
         request = {"kind": "scope", "text": f"{name}: {text}", "source": source.id}
     else:
@@ -165,7 +172,8 @@ def _read_bundle(path: str):
     except FileNotFoundError:
         raise InvalidInput(f"bundle not found: {path}") from None
     except OSError as e:
-        raise InvalidInput(f"bundle {path} cannot be read ({e.strerror or e}): give the file the browser tool saved")             from None
+        raise InvalidInput(f"bundle {path} cannot be read ({e.strerror or e}): give the file the browser tool "
+                           "saved") from None
     except ValueError as e:
         raise InvalidInput(f"{path}: not valid JSON ({e})") from None
     if isinstance(doc, list) and doc and isinstance(doc[0], dict) and isinstance(doc[0].get("text"), str):
@@ -179,21 +187,30 @@ def _read_bundle(path: str):
     return doc
 
 
+def _as_the_service_gave_it(what: str, read, *args):
+    """A bundle comes from outside: a part of another shape is the bundle's problem (exit 4), said with its ticket."""
+    try:
+        return read(*args)
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        raise InvalidInput(f"{what} of the bundle does not have the shape of the service's answers ({type(e).__name__}: "
+                           f"{e}): keep each part as the service returned it (technique section 4.3)") from None
+
+
 def run_ingest(a, config, now, printer, sanitizer) -> int:
     doc = _read_bundle(a.bundle)
-    source = config.sources.get(doc.get("source")) if isinstance(doc, dict) else None
-    if source is None or not isinstance(doc.get("tickets"), list):
+    source = config.sources.get(str(doc.get("source"))) if isinstance(doc, dict) else None
+    if source is None or not isinstance(doc.get("tickets"), list) or not all(isinstance(t, dict) for t in doc["tickets"]):
         raise InvalidInput(f"a bundle is {{\"source\": one of {sorted(config.sources)}, \"tickets\": [...]}}")
     normalize, from_raw = SOURCES[source.service][1], SOURCES[source.service][2]
     raw: dict[str, dict] = {}
     direct: list[dict] = []
     for t in doc["tickets"]:
         if "normalized" in t:
-            direct.append(validate_snapshot(t["normalized"]))
+            direct.append(_as_the_service_gave_it("a normalized ticket", validate_snapshot, t["normalized"]))
         else:
             if not t.get("id"):
                 raise InvalidInput("a ticket of a bundle needs its id")
-            raw[str(t["id"])] = from_raw(t)
+            raw[str(t["id"])] = _as_the_service_gave_it(f"ticket {t['id']}", from_raw, t)
     scope = doc.get("scope")
     if scope:
         if not (isinstance(scope, dict) and scope.get("name") and isinstance(scope.get("ids"), list)
@@ -202,8 +219,11 @@ def run_ingest(a, config, now, printer, sanitizer) -> int:
         scope = {"name": scope["name"], "source": source.id, "query": scope.get("query"),
                  "ids": [str(i) for i in scope["ids"]], "status": COMPLETE if scope["complete"] else "partial",
                  "detail": str(scope.get("detail") or "")}
+    if not isinstance(doc.get("roots") or [], list):
+        raise InvalidInput("roots in a bundle: a list of ids")
     roots = [str(r) for r in doc.get("roots") or (scope["ids"] if scope else list(raw))]
-    reader = _Sanitized(BundleSource(raw, lambda b: normalize(source, b)), sanitizer)
+    reader = _Sanitized(BundleSource(raw, lambda b: _as_the_service_gave_it(f"ticket {b['id']}", normalize, source, b)),
+                        sanitizer)
     entries, omitted = expand(reader, roots, config.limits, not doc.get("no_expand"))
     read = {e["snapshot"]["ref"]["id"] for e in entries}
     for tid, bundle in raw.items():
@@ -231,11 +251,12 @@ def run_sources(a, config, transport, sleep, printer, redactor) -> int:
         if a.online and source.access == "api":
             reader = api_source(config, source, redactor, transport, sleep)
             check = getattr(reader, "online_check", None)
-            if check:
-                for line in check():
-                    printer(f"  {redactor.text(line)}")
-            else:
-                printer(f"  identity of @Me / currentUser(): {reader.identity()}")
+            try:
+                lines = check() if check else [f"identity of @Me / currentUser(): {reader.identity()}"]
+            except ValueError as e:
+                raise Unavailable(f"source {source.id!r}: the answer is not the one expected ({e})") from None
+            for line in lines:
+                printer(f"  {redactor.text(line)}")
         elif source.access == "api":
             printer("  configuration only: access not confirmed (sources --online asks the tracker)")
     printer("Scopes: " + (", ".join(f"{k} ({v.get('source')})" for k, v in config.scopes.items()) or "none configured"))

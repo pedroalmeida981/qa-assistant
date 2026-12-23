@@ -2067,10 +2067,28 @@ in worktrees, configuration dropped in silence, a second workbook that stopped o
 | 22.6 Web route of Claude's browser | `web.driver: claude`: the preflight asks for no MCP and says the session's tools are to be confirmed (`technique-browser.md` §16.5) | Done (17.12.2026) |
 | 22.7 Absolute evidence paths | `common.evidence_local`: `run_log.py` writes `evidence/...`; the audit and the tracker adapters read old absolute paths, also of a removed worktree (`technique-workspaces.md` §7.1) | Done (17.12.2026) |
 
+## Phase 23 — Audit and hardening of the whole framework (23.12.2026)
+
+Goal: read every script, adapter and the engine in full, reproduce each defect, fix it with a regression test. 229 defects, by area
+below; what a user notices is in `CHANGELOG.md`.
+
+| Task | Scope | State |
+|---|---|---|
+| 23.1 Shared | `common.ProjectError` and `yaml_problem`; the lock's start time in UTC | Done, not merged (23.12.2026) |
+| 23.2 Run records | `run_log`, `approvals`, `quarantine`, `ac_coverage`, `spec_guard`, `spec_refs` | Done, not merged (23.12.2026) |
+| 23.3 Workspaces, report, sync | `sync_skills`, `workspace_*`, `migrate_workspace`, `qa_report`, `build_dashboard`, `compact_context` | Done, not merged; `install.ps1` only read |
+| 23.4 Mobile and remote run | `device`, `run_mobile`, `remote_login`, `workspace_ci`, the workflow templates | Done, not merged; no real device, emulator or GitHub runner used. Open: the actions of `mobile.yml` are not pinned to a commit |
+| 23.5 Excel | `adapters/excel/` (`package.py`, `writing.py` are new) | Done, not merged; not tried in real Excel |
+| 23.6 Trackers | `adapters/tracker`, `jira`, `azure_devops`, `ado_write_guard` 1.3.0 | Done, not merged; fictional servers only |
+| 23.7 Tickets, guards, API | `adapters/tickets`, `guard_destructive`, `check_denylist`, `api_request`, `pw_cli`, `audit_a11y` | Done, not merged |
+| 23.8 Engine | `src/qa_audit` (`browser/robots.py` is new) | Done, not merged |
+| 23.9 Adversarial review | two reviews of the finished change: 24 findings, several made by the fixes themselves, each with a regression test; WebKit on macOS | Done, not merged |
+
 ## Change log of this plan
 
 | Date | Change |
 |---|---|
+| 2026-12-23 | Phase 23: audit and hardening of the whole framework, 23.1–23.9 done with fictional fixtures; not merged. |
 | 2026-12-17 | 22.7: removing a worktree made the audit report kept captures as missing (absolute paths in the run log). |
 | 2026-12-17 | Phase 22 registered; 22.1–22.6 done with fictional fixtures. |
 | 2026-12-11 | 21.7: scenarios 22–27 run (24 runs, Sonnet ×3 and Opus ×1 each); routing and `/manage-bugs` review pass, §19 for specs and flows not yet exercised. |

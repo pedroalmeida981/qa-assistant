@@ -8,6 +8,10 @@ is read as its text and `from_adf` reports it as simplified (the `rich_text_simp
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
+INLINE = ("mention", "emoji", "inlineCard", "status", "date")
+CARDS = ("blockCard", "embedCard")
 WRITTEN = {"doc", "paragraph", "text", "bulletList", "listItem", "codeBlock", "hardBreak"}
 
 
@@ -66,6 +70,18 @@ def to_adf(text) -> dict:
     return {"type": "doc", "version": 1, "content": content}
 
 
+def _leaf(node) -> str:
+    """The text of a node that keeps it in its attributes: a mention, an emoji, a status, a date, a card, a title."""
+    attrs = node.get("attrs") or {}
+    if node.get("type") == "date":
+        stamp = str(attrs.get("timestamp") or "")
+        try:
+            return datetime.fromtimestamp(int(stamp) / 1000, UTC).date().isoformat()     # milliseconds, midnight UTC
+        except (ValueError, OverflowError, OSError):
+            return stamp
+    return str(attrs.get("text") or attrs.get("shortName") or attrs.get("url") or attrs.get("title") or "")
+
+
 def _inline(nodes, simplified: list) -> str:
     parts = []
     for n in nodes or []:
@@ -76,11 +92,8 @@ def _inline(nodes, simplified: list) -> str:
             parts.append(n.get("text", ""))
         elif t == "hardBreak":
             parts.append("\n")
-        elif t == "mention":
-            parts.append(n.get("attrs", {}).get("text", ""))
-        elif t in ("emoji", "inlineCard"):
-            attrs = n.get("attrs", {})
-            parts.append(attrs.get("text") or attrs.get("shortName") or attrs.get("url") or "")
+        elif t in INLINE:
+            parts.append(_leaf(n))
         elif n.get("content"):
             parts.append(_inline(n["content"], simplified))
     return "".join(parts)
@@ -101,11 +114,14 @@ def _block(node, simplified: list) -> str:
         return "```\n" + _inline(node.get("content"), simplified) + "\n```"
     if t == "text":
         return node.get("text", "")
+    if t in CARDS or t in INLINE:
+        return _leaf(node)
     # anything else (heading, table, panel, orderedList...): its text, one block per child
     children = node.get("content") or []
-    if children and all(c.get("type") in ("text", "hardBreak", "mention", "emoji", "inlineCard") for c in children):
+    if children and all(c.get("type") in ("text", "hardBreak", *INLINE) for c in children):
         return _inline(children, simplified)
-    return "\n".join(x for x in (_block(c, simplified) for c in children) if x != "")
+    title = _leaf(node) if t in ("expand", "nestedExpand") else ""
+    return "\n".join(x for x in (title, *(_block(c, simplified) for c in children)) if x != "")
 
 
 def from_adf(doc) -> tuple[str, bool]:

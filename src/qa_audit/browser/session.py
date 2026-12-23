@@ -5,7 +5,7 @@ Playwright is imported lazily so the core and its unit tests never need it.
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from .. import __version__
 from ..core.config import ConfigError
@@ -57,11 +57,17 @@ class BrowserError(RuntimeError):
     """The browser could not start (exit code 4)."""
 
 
+def url_host(parts) -> str:
+    """The host of a split URL as it is written in one: lower case, an IPv6 address in brackets."""
+    host = (parts.hostname or "").lower()
+    return f"[{host}]" if ":" in host else host
+
+
 def origin(url: str) -> str:
     p = urlsplit(url)
     port = p.port
     default = {"http": 80, "https": 443}.get(p.scheme)
-    host = (p.hostname or "").lower()
+    host = url_host(p)
     return f"{p.scheme}://{host}" + (f":{port}" if port and port != default else "")
 
 
@@ -91,6 +97,8 @@ class Session:
         self.firefox_prefs = {**FIREFOX_PREFS, **(firefox_prefs or {})}
         self.engine = cfg["browser"]["engine"]
         self.blocked: list[str] = []          # third-party requests blocked (--block-third-party)
+        # requests that a redirect took to a third party: the browser follows them without asking (§8)
+        self.redirected_out: list[str] = []
         # cookie name -> SameSite declared in a Set-Cookie header ("" = header without it); values never kept
         self.declared_cookies: dict[str, str] = {}
         self.version = ""
@@ -131,6 +139,7 @@ class Session:
         self.context.set_default_navigation_timeout(int(b.get("timeout_ms", 30000)))
         if self.cfg["network"].get("block_third_party"):
             self.context.route("**/*", self._only_target_origin)
+            self.context.on("request", self._record_redirect_out)
         if str(self.cfg["evidence"].get("trace")) != "off":
             self.context.tracing.start(screenshots=True, snapshots=True)
             self._tracing = True
@@ -222,11 +231,21 @@ class Session:
 
     def _only_target_origin(self, route):
         url = route.request.url
-        if url.startswith(("data:", "blob:")) or origin(url) == origin(self.target):
+        if url.startswith(("data:", "blob:")) or self._own(url):
             route.continue_()
         else:
             self.blocked.append(url)
             route.abort("blockedbyclient")
+
+    def _own(self, url: str) -> bool:
+        try:
+            return origin(url) == origin(self.target)
+        except ValueError:          # an address Python cannot read is not the target's
+            return False
+
+    def _record_redirect_out(self, request) -> None:
+        if request.redirected_from is not None and not request.is_navigation_request() and not self._own(request.url):
+            self.redirected_out.append(request.url)
 
     def retarget(self, new_target: str) -> None:
         """The start page redirected (e.g. http -> https): the audited origin follows it."""
@@ -238,3 +257,17 @@ class Session:
     def request(self):
         """The context's HTTP client: same user agent and cookies as the pages."""
         return self.context.request
+
+    def get_on_origin(self, url: str, method: str = "GET", max_redirects: int = 3):
+        """(response, its URL), following redirects only inside the target's origin (§5, §8). When one leaves it, the
+        response is that redirect and the URL is where it points: nothing was requested there."""
+        for _ in range(max_redirects + 1):
+            resp = self.request().fetch(url, method=method, max_redirects=0,
+                                        timeout=self.cfg["browser"]["timeout_ms"])
+            location = resp.headers.get("location", "") if 300 <= resp.status < 400 else ""
+            if not location:
+                return resp, url
+            url = urljoin(url, location)
+            if origin(url) != origin(self.target):
+                return resp, url
+        raise RuntimeError(f"more than {max_redirects} redirects")

@@ -69,6 +69,14 @@ class ReviewGate(unittest.TestCase):
         rc, _ = self.add()
         self.assertNotEqual(rc, 0)
 
+    def test_a_review_that_is_not_utf_8_names_nobody(self):
+        self.review("")
+        with open(os.path.join(self.ws, "runs", "g1_review.md"), "wb") as f:
+            f.write(b"\xff\xfe" + CASE.encode("utf-16-le"))
+        rc, out = self.add()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("nothing was written", out)
+
     def test_a_question_is_always_allowed(self):
         rc, out = self.add(status="Question")
         self.assertEqual(rc, 0, out)

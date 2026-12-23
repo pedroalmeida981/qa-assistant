@@ -56,8 +56,8 @@ technique-mobile.md §1.3), for the conversational mode (technique-mobile.md §2
   field in one call: any Unicode, no chunks, no Maestro), for a device that
   refuses `adb shell input` (INJECT_EVENTS). `check` pings it. Reading the
   screen is the same for both inputs. `clear` sets the empty text with the
-  driver; with adb it moves to the end and deletes (as many characters as the
-  field shows with --field, else CLEAR_KEYS).
+  driver; with adb it moves to the end and deletes CLEAR_KEYS characters (more
+  when the field named by --field shows a longer text).
 
 - iPhone (technique-mobile.md §1.5): with --platform ios (or $QA_MOBILE_PLATFORM, or mobile.platform) the section
   mobile.ios gives app_id (the bundle id), udid and wda_url ($QA_WDA_URL; default http://localhost:8100). The
@@ -111,6 +111,7 @@ from common import (
     WDA_URL_DEFAULT,
     WDA_URL_ENV,
     OutsideWorkspace,
+    ProjectError,
     find_adb,
     mobile_platform,
     mobile_target,
@@ -125,6 +126,7 @@ from common import (
 DRIVER_SERVICE = "io.qaassistant.driver/"
 PERMISSION_DIALOGS = ("com.google.android.permissioncontroller", "com.android.permissioncontroller")
 SEND_LABELS = ("Send", "Send message", "Submit")
+HIERARCHY = re.compile(r"<hierarchy\b.*</hierarchy>|<hierarchy\b[^<>]*/>", re.DOTALL)    # a whole one, never cut
 DUMP_PATH = "/sdcard/qa-device-dump.xml"
 BURST_MAX_FILES, BURST_MIN_INTERVAL, BURST_MAX_SECONDS, BURST_MAX_MB = 200, 0.5, 600, 200
 POLL_S, SETTLE_MIN_S = 5, 15
@@ -135,9 +137,11 @@ SHELL_SPECIAL = set("\\'\"()<>|;&*~$`!?[]{}#")
 # control characters XML 1.0 forbids, raw or as a reference; uiautomator sometimes writes them and ElementTree
 # refuses the whole dump
 XML_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+XML_NONCHAR = re.compile("[\ufffe\uffff]")
+XML_PAIR = re.compile(r"&#(5[5-7]\d{3});&#(5[5-7]\d{3});")     # an emoji written as its two UTF-16 halves
 XML_REF = re.compile(r"&#(x[0-9a-fA-F]+|[0-9]+);")
 MIN_SECRET_LEN = 4  # a .env value shorter than this is only refused when it is the whole text
-CLEAR_KEYS = 250    # deletions of `clear` through adb when the field's text is not known
+CLEAR_KEYS = 250    # deletions of `clear` through adb, at least: a field's label says nothing of what it holds
 CHUNK = 300         # characters per `adb shell input text` call and per Maestro inputText step
 IME_NOT_ACTIVE = "IME is not active"
 INPUTS = MOBILE_INPUTS
@@ -152,6 +156,10 @@ class UsageError(Exception):
 
 class NoTarget(Exception):
     """No device, app not installed or not in the foreground, screen not readable, timeout (code 3)."""
+
+
+class NoAnswer(NoTarget):
+    """adb did not answer in time: what it was asked to do may or may not have happened (code 3)."""
 
 
 class NotFound(Exception):
@@ -206,6 +214,7 @@ class Node:
     x2: int
     y2: int
     text: str
+    field: bool = False         # an editable field or the element with the focus (Android): where a text is typed
 
     @property
     def centre(self) -> tuple[int, int]:
@@ -228,8 +237,10 @@ def adb(serial: str | None, *args: str, binary: bool = False, timeout: int = 60)
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        raise NoTarget(f"adb did not answer in {timeout} s") from None
-    if r.returncode != 0 and not r.stdout:
+        raise NoAnswer(f"adb did not answer in {timeout} s") from None
+    # exec-out gives a file (the dump, a PNG): half of it is not a result. A `shell` command that failed may say why on
+    # stdout, and its callers read it (`am start`)
+    if r.returncode != 0 and (not r.stdout or args[:1] == ("exec-out",)):
         err = r.stderr.decode("utf-8", errors="replace").strip().splitlines()
         raise NoTarget(f"adb failed: {hide_urls(err[0]) if err else f'exit {r.returncode}'}")
     return r.stdout if binary else r.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -254,9 +265,11 @@ def configuration(workspace: str, serial: str | None, input_: str | None = None,
                   platform: str | None = None) -> dict:
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     m = proj.get("mobile") or {}
+    if not isinstance(m, dict):
+        raise UsageError("mobile: in project.yaml must be a map")
     try:
         platform = mobile_platform(m, platform)
     except ValueError as e:
@@ -562,12 +575,34 @@ def describe_personal(found: dict[str, int]) -> str:
 
 # --- reading the screen -----------------------------------------------------------------------------------------
 
+def one_line(text: str) -> str:
+    """A text as the lines of a screen show it: line breaks as ' / '."""
+    return " / ".join(p.strip() for p in text.replace("\r", "").split("\n") if p.strip())
+
+
+def message_key(text: str) -> str:
+    """What a node must contain to show the message: its first 40 characters, written as the nodes are."""
+    return one_line(text)[:40].casefold()
+
+
 def parse_nodes(xml_text: str) -> list[Node]:
-    """Nodes with a text (or, without one, a content-desc) and a size; entities decoded, line breaks as ' / '."""
+    """Nodes with a text (or, without one, a content-desc) and a size; entities decoded, line breaks as ' / '. A dump
+    that is not XML is NoTarget: the screen could not be read."""
     def legal(m):
         code = int(m.group(1)[1:], 16) if m.group(1)[0] in "xX" else int(m.group(1))
-        return m.group(0) if code >= 0x20 or code in (0x9, 0xA, 0xD) else ""
-    root = ET.fromstring(XML_REF.sub(legal, XML_CONTROL.sub("", xml_text)))
+        ok = code in (0x9, 0xA, 0xD) or 0x20 <= code < 0xD800 or 0xE000 <= code < 0xFFFE or 0x10000 <= code <= 0x10FFFF
+        return m.group(0) if ok else ""
+
+    def joined(m):
+        high, low = int(m.group(1)), int(m.group(2))
+        if 0xD800 <= high < 0xDC00 <= low < 0xE000:
+            return f"&#{0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)};"
+        return m.group(0)
+    clean = XML_NONCHAR.sub("", XML_CONTROL.sub("", xml_text))
+    try:
+        root = ET.fromstring(XML_REF.sub(legal, XML_PAIR.sub(joined, clean)))
+    except ET.ParseError as e:
+        raise NoTarget(f"the dump of the screen could not be read ({e}): run the command again") from None
     nodes = []
     for n in root.iter("node"):
         label = (n.get("text") or "").strip() or (n.get("content-desc") or "").strip()
@@ -577,19 +612,20 @@ def parse_nodes(xml_text: str) -> list[Node]:
         x1, y1, x2, y2 = map(int, b.groups())
         if x2 <= x1 or y2 <= y1:   # [0,0][0,0] and other nodes off the screen
             continue
-        label = " / ".join(p.strip() for p in label.replace("\r", "").split("\n") if p.strip())
-        nodes.append(Node(x1, y1, x2, y2, label))
+        nodes.append(Node(x1, y1, x2, y2, one_line(label),
+                          "EditText" in (n.get("class") or "") or n.get("focused") == "true"))
     return nodes
 
 
 def dump_xml(serial: str, tries: int = 3) -> str:
     for attempt in range(tries):
         try:
+            adb(serial, "shell", "rm", "-f", DUMP_PATH)     # a dump that fails must not leave an older screen to read
             adb(serial, "shell", "uiautomator", "dump", DUMP_PATH)
             out = adb(serial, "exec-out", "cat", DUMP_PATH)
         except NoTarget:
             out = ""
-        if "<hierarchy" in out:
+        if HIERARCHY.search(out):
             try:
                 adb(serial, "shell", "rm", "-f", DUMP_PATH)   # the screen's text does not stay on the device
             except NoTarget:
@@ -615,6 +651,8 @@ def read_screen(cfg: dict, serial: str, allow_dialogs: bool = False) -> list[Nod
 
 def find(nodes: list[Node], text: str, index: int = 0) -> Node:
     """Exact text first (case-insensitive), then contains; index counts among the matches of that kind."""
+    if index < 0:
+        raise UsageError(f"--index {index}: it counts from 0")
     want = text.casefold()
     matches = ([n for n in nodes if n.text.casefold() == want]
                or [n for n in nodes if want in n.text.casefold()])
@@ -641,11 +679,13 @@ def wait_stable(read, timeout: float, interval: float = POLL_S, minimum: float =
 
 
 def after_message(lines: list[str], message: str, ignore: set[str]) -> tuple[list[str], bool]:
-    """The lines after the last one containing the message (its first 40 characters), without the chrome.
+    """The lines after the last one that is the message or, when none is exactly it, that contains it (its first 40
+    characters), without the chrome: an answer that quotes the message is still an answer.
     (lines, message found?); not found = every line."""
-    key = " / ".join(p.strip() for p in message.split("\n") if p.strip())[:40].casefold()
+    key, whole = message_key(message), one_line(message).casefold()
     texts = [ln.split("] ", 1)[1] if "] " in ln else ln for ln in lines]
-    last = max((i for i, t in enumerate(texts) if key and key in t.casefold()), default=None)
+    exact = [i for i, t in enumerate(texts) if key and t.casefold() == whole]
+    last = max(exact or (i for i, t in enumerate(texts) if key and key in t.casefold()), default=None)
     chosen = range(len(lines)) if last is None else range(last + 1, len(lines))
     return [lines[i] for i in chosen if texts[i].casefold() not in ignore], last is not None
 
@@ -659,7 +699,8 @@ def driver(serial: str, method: str, arg: str | None = None) -> dict:
         out = adb(serial, "shell", "content", "call", "--uri", DRIVER_URI, "--method", method,
                   *(["--arg", arg] if arg is not None else []))
     except NoTarget as e:
-        raise NoTarget(f"the driver did not answer ({e}): {DRIVER_HELP}") from None
+        kind = NoAnswer if isinstance(e, NoAnswer) else NoTarget
+        raise kind(f"the driver did not answer ({e}): {DRIVER_HELP}") from None
     m = BUNDLE.search(out)
     if not m:
         first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "no answer")
@@ -716,7 +757,7 @@ def press_back(cfg: dict, serial: str) -> None:
 
 def clear_field(cfg: dict, serial: str, field: str | None) -> str:
     """Empties the focused field (after tapping the field, if given); returns the route used."""
-    known = None
+    known = 0
     if field:
         node = find(read_screen(cfg, serial), field)
         tap_xy(cfg, serial, *node.centre)
@@ -729,7 +770,7 @@ def clear_field(cfg: dict, serial: str, field: str | None) -> str:
     if cfg.get("input") == "driver":
         driver(serial, "text")                    # no argument: the empty text
         return "driver set empty text"
-    n = known if known is not None else CLEAR_KEYS
+    n = max(known, CLEAR_KEYS)          # the text found may be only the field's label, shorter than what it holds
     adb(serial, "shell", "input", "keyevent", "123")                  # KEYCODE_MOVE_END
     adb(serial, "shell", "input", "keyevent", *(["67"] * n))          # KEYCODE_DEL
     return f"adb {n} deletions"
@@ -738,7 +779,10 @@ def clear_field(cfg: dict, serial: str, field: str | None) -> str:
 def type_driver(serial: str, text: str) -> None:
     """The whole text set on the focused field (ACTION_SET_TEXT): base64 of the UTF-8, so no quoting and any
     Unicode."""
-    driver(serial, "text", base64.b64encode(text.encode("utf-8")).decode("ascii"))
+    try:
+        driver(serial, "text", base64.b64encode(text.encode("utf-8")).decode("ascii"))
+    except NoAnswer as e:
+        raise Interrupted(UNCERTAIN, f"{e}; the text may be in the field: look at the app before typing again", 3) from None
 
 
 def input_text_arg(text: str) -> str:
@@ -759,9 +803,19 @@ def chunks(text: str, size: int = CHUNK) -> list[str]:
 
 def type_adb(serial: str, text: str) -> int:
     """`adb shell input text` in chunks (one long call was cut at ~430 characters); returns the number of calls."""
-    parts = chunks(text)
-    for part in parts:
-        adb(serial, "shell", "input", "text", input_text_arg(part))
+    # the device's `input` turns every %s into a space: a literal one goes in two calls, "%" and "s"
+    parts = [piece for part in chunks(text) for piece in re.split(r"(?<=%)(?=s)", part)]
+    for i, part in enumerate(parts):
+        try:
+            adb(serial, "shell", "input", "text", input_text_arg(part))
+        except NoTarget as e:
+            if i:
+                raise Interrupted(PARTLY_TYPED, f"{e}; {i} of {len(parts)} chunks were typed: the field holds part of the "
+                                  "text (clear it before typing again)", 3) from None
+            if isinstance(e, NoAnswer):
+                raise Interrupted(UNCERTAIN, f"{e}; part of the text may be in the field: look at the app before typing "
+                                  "again", 3) from None
+            raise
     return len(parts)
 
 
@@ -789,7 +843,11 @@ def type_maestro(cfg: dict, serial: str, text: str) -> subprocess.CompletedProce
         flow = os.path.join(tmp, "type.yaml")
         with open(flow, "w", encoding="utf-8") as f:
             f.write(flow_text)
-        return run_maestro([maestro, "--device", serial, "test", flow], env)
+        try:
+            return run_maestro([maestro, "--device", serial, "test", flow], env)
+        except subprocess.TimeoutExpired as e:
+            raise Interrupted(UNCERTAIN, f"Maestro did not finish in {e.timeout:.0f} s; part of the text may be in the "
+                              "field: look at the app before typing again", 3) from None
 
 
 def focus_ios(cfg: dict, serial: str, field: str | None, guarded: bool = False) -> str:
@@ -1283,7 +1341,19 @@ def _batch_build(workspace: str, batch: str) -> str | None:
     return str(build) if build else None
 
 
+def check_capture(cfg: dict, a) -> None:
+    """A capture asked for with a wrong name, folder or caption is refused before the command does anything."""
+    if a.capture:
+        check_name(a.capture)
+        check_caption(cfg, getattr(a, "caption", None))
+        try:
+            workspace_path(cfg["workspace"], "evidence", a.batch or cfg["batch"])
+        except OutsideWorkspace as e:
+            raise UsageError(str(e)) from None
+
+
 def cmd_dump(cfg, serial, a) -> int:
+    check_capture(cfg, a)
     for n in read_screen(cfg, serial, allow_dialogs=True):
         print(n.line())
     if a.capture:
@@ -1569,6 +1639,7 @@ def cmd_send(cfg, serial, a) -> int:
     a.text = text_of(a)
     if a.read_hidden and not (ios_on(cfg) and a.samples):
         raise UsageError("--read-hidden goes with --samples on an iPhone")       # before anything is typed
+    check_capture(cfg, a)
     guard(cfg, serial, "send")
     burst = (Burst(cfg, serial, a.capture or "send", a.batch, a.burst, a.burst_seconds, a.burst_interval, a.burst_mb)
              if a.burst else None)          # the limits checked before anything is typed
@@ -1586,14 +1657,13 @@ def cmd_send(cfg, serial, a) -> int:
         except (NoTarget, NotFound) as e:       # typed, and the send control could not even be looked for
             raise Interrupted(NOT_SENT, f"the text was typed but the screen could not be read to find the send control "
                               f"({e}); it was not sent: look at the app", 4) from None
+    key = message_key(a.text)
     control = next((n for lab in labels for n in nodes if n.text.casefold() == lab.casefold()), None)
     if control is None:   # contains, never the field that still shows the message
-        key = a.text[:40].casefold()
         control = next((n for lab in labels for n in nodes
-                        if lab.casefold() in n.text.casefold() and key not in n.text.casefold()), None)
-    baseline = {n.text for n in nodes if a.text[:40].casefold() not in n.text.casefold()}
-    held = any(a.text[:40].casefold() in n.text.casefold() for n in nodes)     # the field shows what was typed
-    held_at = {(n.x1, n.y1, n.x2, n.y2) for n in nodes if a.text[:40].casefold() in n.text.casefold()}   # where
+                        if lab.casefold() in n.text.casefold() and not (key and key in n.text.casefold())), None)
+    baseline = {n.text for n in nodes if not (key and key in n.text.casefold())}
+    showing = [n for n in nodes if key and key in n.text.casefold()]    # the field with what was typed, or an earlier message
     if typed_tree is not None:          # the field's own label comes back once it is emptied: not the answer
         baseline |= {f["label"] for f in wda.editable_fields(typed_tree, cfg.get("field_labels") or ()) if f["label"]}
     if control is None:
@@ -1627,8 +1697,19 @@ def cmd_send(cfg, serial, a) -> int:
             burst.start()
         else:
             burst.take()
-    outcome = (confirm_sent_ios(cfg, a.text, held=held) if ios_on(cfg)
-               else confirm_sent_android(cfg, serial, a.text, held_at))
+
+    def keep_burst(reason: str) -> None:
+        if burst:
+            burst.stop(reason)
+            print(burst.line())
+            print(f"manifest: {burst.write()}")
+
+    try:
+        outcome = (confirm_sent_ios(cfg, a.text, held=bool(showing)) if ios_on(cfg)
+                   else confirm_sent_android(cfg, serial, a.text, *typed_at(nodes, showing)))
+    except Interrupted:
+        keep_burst("interrupted")       # what was captured is the evidence of what happened
+        raise
     print(f"outcome: {outcome}")
 
     last: dict = {}
@@ -1647,6 +1728,19 @@ def cmd_send(cfg, serial, a) -> int:
     sampler = (Sampler(a.text, cfg["ignore"], a.samples, a.sample_seconds, a.sample_interval, baseline=baseline,
                        content=content if ios_on(cfg) else None, hidden=hidden if a.read_hidden else None)
                if a.samples else None)
+
+    def keep_samples() -> None:
+        if not sampler:
+            return
+        s = sampler.summary()
+        path = sampler.write(cfg, a.capture or "send", a.batch)
+        seen = {True: "yes", False: "no", None: "not known"}[s["partial_text_observed"]]
+        print(f"samples: {s['reads']} read, {s['failed_captures']} capture-failed, {s['app_not_in_foreground']} "
+              f"app-not-foreground; evidence: {s['evidence']} (partial text observed: {seen}) ({path})")
+        if s["evidence"] in (ANSWER_NOT_READABLE, SAMPLING_INSUFFICIENT):
+            print("NOTE: the readings cannot show whether the answer was streamed (a limit of the reading, not a "
+                  "result of the app): use --burst for timed screenshots and judge their content", file=sys.stderr)
+
     reader = read if not burst or burst.threaded else burst.wrap(read)
     try:
         if sampler:
@@ -1657,6 +1751,8 @@ def cmd_send(cfg, serial, a) -> int:
             lines, stable = wait_stable(reader, a.timeout,
                                         interval=a.burst_interval if burst and not burst.threaded else POLL_S)
     except (NoTarget, NotFound) as e:           # the message went (or may have): never end with a bare NO TARGET
+        keep_samples()
+        keep_burst("interrupted")
         raise Interrupted(SENT if outcome.startswith(SENT) else UNCERTAIN,
                           f"the answer could not be read ({e}); the message outcome was {outcome!r}: look at the app "
                           "before sending again", 3) from None
@@ -1668,33 +1764,36 @@ def cmd_send(cfg, serial, a) -> int:
         print("NOTE: the sent message is not on the screen (scrolled away?): every line follows", file=sys.stderr)
     for ln in new:
         print(ln)
-    if a.capture:
-        print(f"capture: {shot(cfg, serial, a.capture, a.batch, **capture_options(a))}")
-    if sampler:
-        s = sampler.summary()
-        path = sampler.write(cfg, a.capture or "send", a.batch)
-        seen = {True: "yes", False: "no", None: "not known"}[s["partial_text_observed"]]
-        print(f"samples: {s['reads']} read, {s['failed_captures']} capture-failed, {s['app_not_in_foreground']} "
-              f"app-not-foreground; evidence: {s['evidence']} (partial text observed: {seen}) ({path})")
-        if s["evidence"] in (ANSWER_NOT_READABLE, SAMPLING_INSUFFICIENT):
-            print("NOTE: the readings cannot show whether the answer was streamed (a limit of the reading, not a "
-                  "result of the app): use --burst for timed screenshots and judge their content", file=sys.stderr)
-    if burst:
-        print(burst.line())
-        print(f"manifest: {burst.write()}")
+    try:
+        if a.capture:
+            print(f"capture: {shot(cfg, serial, a.capture, a.batch, **capture_options(a))}")
+    finally:                                    # a capture refused or failed loses neither the samples nor the burst
+        keep_samples()
+        keep_burst("settled")
     if not stable:
         raise NoTarget(f"the screen did not settle in {a.timeout:.0f} s (answer still streaming?): "
                        "the lines above are the last reading")
     return 0
 
 
-def confirm_sent_android(cfg: dict, serial: str, text: str, held_at: set) -> str:
+def typed_at(nodes: list[Node], showing: list[Node]) -> tuple[set, int, bool]:
+    """Where the text was typed, read before the tap on send: (bounds of the field that shows it, how many other nodes
+    show it already, is the field known as one?). An earlier message with the same text is not the field: with an
+    editable field on the screen only it counts; without one (a screen that does not say which is), the only node with
+    the text does, and among several nobody knows."""
+    known = any(n.field for n in nodes)
+    held = [n for n in showing if n.field] if known else showing if len(showing) == 1 else []
+    return {(n.x1, n.y1, n.x2, n.y2) for n in held}, len(showing) - len(held), known
+
+
+def confirm_sent_android(cfg: dict, serial: str, text: str, held_at: set, before: int = 0, known: bool = False) -> str:
     """After the tap on send, the Android counterpart of `confirm_sent_ios`: `sent` once the message is no longer in the
-    field where it was typed (`held_at`: the bounds of the nodes that showed it) or, when no field showed it, once it is
-    shown on the screen; the text still in the field after SENT_WAIT_S is Interrupted (typed, not sent); a message
-    nowhere to be seen, or a screen that cannot be read, leave it `uncertain` (the answer is still read, nothing is sent
-    again). A dump that fails is a result, not a bare error: the message may have gone."""
-    key = text[:40].casefold()
+    field where it was typed (`held_at`, `before` and `known`: see typed_at; a known field is followed when it moves, as
+    when the keyboard closes) or, when no field showed it, once more nodes than `before` show it; the text still in the
+    field after SENT_WAIT_S is Interrupted (typed, not sent); a message nowhere to be seen, or a screen that cannot be
+    read, leave it `uncertain` (the answer is still read, nothing is sent again). A dump that fails is a result, not a bare
+    error: the message may have gone."""
+    key = message_key(text)
     start = time.monotonic()
     while True:
         try:
@@ -1702,15 +1801,18 @@ def confirm_sent_android(cfg: dict, serial: str, text: str, held_at: set) -> str
         except (NoTarget, NotFound) as e:
             return f"{UNCERTAIN} (the screen could not be read after the tap: {e}; nothing is sent again)"
         showing = [n for n in nodes if key and key in n.text.casefold()]
-        in_field = any((n.x1, n.y1, n.x2, n.y2) in held_at for n in showing)
+        in_field = any(n.field if known else (n.x1, n.y1, n.x2, n.y2) in held_at for n in showing)
         if held_at and not in_field:
             return f"{SENT} (the field no longer holds the message)"
-        if not held_at and showing:
+        if not held_at and len(showing) > before:
             return f"{SENT} (the message is shown on the screen)"
         if time.monotonic() - start >= SENT_WAIT_S:
             if held_at:
                 raise Interrupted(NOT_SENT, f"the message is still in the field {SENT_WAIT_S:.0f} s after the tap on "
                                   "send: look at the app; it is not sent again", 4)
+            if showing:
+                return (f"{UNCERTAIN} (the same text was on the screen before the tap: nothing shows whether this message "
+                        "went; nothing is sent again)")
             return (f"{UNCERTAIN} (the message is not shown {SENT_WAIT_S:.0f} s after the tap; "
                     "nothing is sent again)")
         time.sleep(FOCUS_POLL_S)
@@ -1721,7 +1823,7 @@ def confirm_sent_ios(cfg: dict, text: str, held: bool = True) -> str:
     on the screen outside a field, within SENT_WAIT_S; the text still in the field is Interrupted (typed, not sent);
     a field that never exposes its text and a message not shown leave it `uncertain`, as does a screen that cannot be
     read (the answer is still read, nothing is sent again)."""
-    key = text[:40].casefold()
+    key = message_key(text)
     start = time.monotonic()
     while True:
         try:
@@ -1730,8 +1832,8 @@ def confirm_sent_ios(cfg: dict, text: str, held: bool = True) -> str:
             shown = [t for *_, t in wda.nodes(root)]
         except (wda.Unreachable, wda.NoElement) as e:
             return f"{UNCERTAIN} (the screen could not be read after the tap: {e}; nothing is sent again)"
-        in_field = any(key and key in str(f["value"]).casefold() for f in fields)
-        labels = {str(f["label"]).casefold() for f in fields} | {str(f["value"]).casefold() for f in fields}
+        in_field = any(key and key in one_line(str(f["value"])).casefold() for f in fields)
+        labels = {one_line(str(f[k])).casefold() for f in fields for k in ("label", "value")}
         on_screen = any(key and key in t.casefold() and t.casefold() not in labels for t in shown)
         if held and not in_field:
             return f"{SENT} (the field no longer holds the message)"
@@ -1828,10 +1930,14 @@ def cmd_shot(cfg, serial, a) -> int:
 
 
 def open_link(cfg: dict, serial: str, url: str, package: str | None = None) -> str:
-    """Opens the URL on the device (am start); returns its host. Never writes the URL anywhere (scripts/
-    remote_login.py calls this in-process, so the URL is not on any command line of this computer either)."""
-    url = unwrap(url.strip())
-    host = urlsplit(url).hostname or urlsplit(url).scheme
+    """Opens the URL on the device (am start); returns its host. Never writes the URL to a file, the output or a log.
+    It is an argument of `adb` while the link opens, so whoever can list this computer's processes can see it for that
+    moment (`am start` reads a URL only from its arguments)."""
+    try:
+        url = unwrap(url.strip())
+        host = urlsplit(url).hostname or urlsplit(url).scheme
+    except ValueError:                  # e.g. a "[" without its "]"; the message never has the URL
+        raise UsageError("link: the URL is malformed (scheme://host/...)") from None
     if not host:
         raise UsageError("link needs a URL (scheme://...)")
     package = package or cfg["browser"]

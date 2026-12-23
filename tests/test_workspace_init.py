@@ -45,6 +45,13 @@ class WorkspaceInit(unittest.TestCase):
         self.assertEqual(self.run_cli("Bad Name", "--yes")[0], 2)
         self.assertEqual(os.listdir(os.path.join(self.root, "shop")), [])
 
+    def test_a_name_that_is_not_a_valid_identity_is_refused(self):
+        for name in ("a" * 65, "shop\n"):
+            code, out = self.run_cli(name, "--yes")
+            self.assertEqual(code, 2, out)
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertEqual(self.run_cli("a" * 64, "--yes")[0], 0)
+
     def test_a_missing_root_is_never_created(self):
         gone = os.path.join(self.root, "nope")
         with contextlib.redirect_stdout(io.StringIO()):

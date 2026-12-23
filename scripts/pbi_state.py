@@ -41,6 +41,8 @@ them is read as it is: reading never rewrites it.
 - saved: an intermediate checkpoint (the progress saved with work still open); it changes no step.
 - mark checkpoint done: closes the flow, refused (exit 4) while another step is pending or blocked or an item is open,
   unless --close-with-open --decided-by WHO records the QA's decision to close with them (what stayed open is kept).
+  A closed flow opens again (checkpoint pending, the closing kept only in the history) when a step that was done or
+  skipped goes back (mark, or check --reopen) or a platform is added.
 - start, show and mark print the same state block: the next step that can run, what this session can do, what waits
   on the QA or the team, the blocked steps and what was published; "nothing pending" only when nothing is.
 - The next step respects what each step depends on: a run:<platform> only once the plan is done (or skipped), the bugs
@@ -90,8 +92,10 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 import workspace_identity
 from common import (
     OutsideWorkspace,
+    ProjectError,
     WorkspaceBusy,
     atomic_write,
+    read_project,
     same_build,
     workspace_lock,
     workspace_path,
@@ -132,14 +136,16 @@ def _hosts(workspace: str | None) -> set[str]:
     if not workspace:
         return set()
     try:
-        from common import read_project
         sources = ((read_project(workspace).get("tickets") or {}).get("sources") or {})
-    except (OSError, ValueError, AttributeError):
+    except (OSError, AttributeError):
         return set()
     out = set()
     for s in sources.values() if isinstance(sources, dict) else []:
-        for key in ("organization_url", "site", "workspace_url", "base_url", "url"):
-            host = urlsplit(str((s or {}).get(key) or "")).hostname
+        for key in ("organization_url", "site", "workspace_url", "base_url", "url") if isinstance(s, dict) else ():
+            try:
+                host = urlsplit(str(s.get(key) or "")).hostname
+            except ValueError:          # validate_project.py says it
+                continue
             if host:
                 out.add(host.lower())
     return out
@@ -152,7 +158,10 @@ def pbi_id(text: str, workspace: str | None = None) -> str:
     from urllib.parse import urlsplit
     text = str(text).strip().rstrip("/")
     if "://" in text:
-        host = (urlsplit(text).hostname or "").lower()
+        try:
+            host = (urlsplit(text).hostname or "").lower()
+        except ValueError:
+            raise UsageError(f"not a link that can be read: {text!r}") from None
         allowed = _hosts(workspace)
         if host not in allowed:
             raise UsageError(f"the link's host {host or '?'} is not a ticket source of this project "
@@ -177,6 +186,22 @@ def path_of(workspace: str, pbi: str) -> str:
     return workspace_path(workspace, "memory", "pbi", f"{pbi}.json")
 
 
+def _shape_problem(doc: dict) -> str | None:
+    """The key of a record that does not hold what the steps below go into, or None."""
+    if not isinstance(doc.get("platforms"), list) or not all(isinstance(p, str) for p in doc["platforms"]):
+        return "platforms must be a list of names"
+    if not isinstance(doc.get("steps"), dict) or not all(isinstance(s, dict) for s in doc["steps"].values()):
+        return "steps must be a map {step: {status}}"
+    for key in ("baseline", "published", "open", "closed"):
+        value = doc.get(key)
+        if value and not (isinstance(value, dict)
+                          and (key == "baseline" or all(isinstance(v, dict) for v in value.values()))):
+            return f"{key} must be a map"
+    if not isinstance(doc.get("history", []), list):
+        return "history must be a list"
+    return None
+
+
 def load(workspace: str, pbi: str) -> dict | None:
     path = path_of(workspace, pbi)
     if not os.path.isfile(path):
@@ -188,6 +213,9 @@ def load(workspace: str, pbi: str) -> dict | None:
         raise UsageError(f"{path} cannot be read ({e}): fix it by hand or move it away; nothing was changed") from e
     if not isinstance(doc, dict) or doc.get("pbi") != pbi:
         raise UsageError(f"{path} is not the record of PBI {pbi}")
+    shape = _shape_problem(doc)
+    if shape:
+        raise UsageError(f"{path} cannot be read ({shape}): fix it by hand or move it away; nothing was changed")
     why = workspace_identity.record_conflict(doc.get("workspace"), workspace_identity.read(workspace))
     if why:
         raise WrongWorkspace(f"{path}: {why}")
@@ -203,6 +231,21 @@ def save(workspace: str, doc: dict) -> None:
 
 def _event(doc: dict, text: str) -> None:
     doc.setdefault("history", []).append({"at": now(), "event": text})
+
+
+def _open_again(doc: dict, why: str) -> None:
+    """A flow that was closed is open again once a step has to be done: its closing would say there is nothing to run."""
+    if _status(doc, CLOSING) == "done":
+        doc["steps"][CLOSING] = {"status": "pending", "at": now(), "note": why}
+        _event(doc, f"{CLOSING}: done -> pending: {why}")
+    _drop_closure(doc, why)
+
+
+def _drop_closure(doc: dict, why: str) -> None:
+    if doc.get("closure"):
+        _event(doc, f"closure of {doc['closure'].get('at', '?')} by {doc['closure'].get('decided_by', '?')} "
+                    f"no longer holds: {why}")
+        doc.pop("closure")
 
 
 def _platforms(values) -> list[str]:
@@ -407,6 +450,7 @@ def start(workspace: str, pbi: str, task: str | None, platforms: list[str],
         doc["platforms"] += added
         if added and not created:
             _event(doc, f"platforms added: {', '.join(added)}")
+            _open_again(doc, f"platforms added: {', '.join(added)}")
         for name in step_names(doc["platforms"]):
             doc["steps"].setdefault(name, {"status": "pending"})
         if created or added or new_dev:
@@ -467,10 +511,10 @@ def mark(workspace: str, pbi: str, step: str, status: str, ref: str | None, note
             doc["closure"] = closure
             _event(doc, f"flow closed by the QA's decision ({closure['decided_by']}) with: "
                         + "; ".join(closure["left_open"]))
-        elif step == CLOSING and doc.get("closure"):
-            _event(doc, f"closure of {doc['closure'].get('at', '?')} by {doc['closure'].get('decided_by', '?')} "
-                        f"no longer holds: checkpoint {status}")
-            doc.pop("closure")
+        elif step == CLOSING:
+            _drop_closure(doc, f"checkpoint {status}")
+        elif old.get("status") in SETTLED and status not in SETTLED:
+            _open_again(doc, f"{step} {status}")
         save(workspace, doc)
     return doc, f"{step}: {status}" + (" (closed by the QA's decision, with work open)" if closure else "")
 
@@ -668,6 +712,7 @@ def reopen(workspace: str, pbi: str, steps: list[str], why: str) -> list[str]:
                 _event(doc, f"{step}: done ({old.get('ref', '-')}) -> pending: to review, {why}")
                 done.append(step)
         if done:
+            _open_again(doc, f"to review: {', '.join(done)}")
             save(workspace, doc)
     return done
 
@@ -786,7 +831,7 @@ def _engine_conclusion(workspace: str, check: str) -> str:
     try:
         with open(path, encoding="utf-8") as f:
             return str(json.load(f).get("conclusion") or "unknown")
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, AttributeError) as e:
         raise UsageError(f"--check {check}: {path} cannot be read ({e})") from None
 
 
@@ -824,7 +869,6 @@ def plan_gate(workspace: str, doc: dict) -> list[str]:
     step is not skipped, a plan decision of this workspace for the PBI that is valid now. [] without the policy."""
     try:
         import approvals
-        from common import read_project
         if not approvals.plan_required(read_project(workspace)):
             return []
         steps = doc.get("steps") or {}
@@ -847,7 +891,6 @@ def _approval_lines(workspace: str | None, doc: dict) -> list[str]:
         return []
     try:
         import approvals
-        from common import read_project
         proj = read_project(workspace)
         out = []
         if approvals.plan_required(proj):
@@ -964,6 +1007,7 @@ def main(argv=None) -> int:
             raise WrongWorkspace(workspace_identity.conflict_text(conflict))
         if not os.path.isfile(os.path.join(ws, "project.yaml")):
             raise UsageError(f"{ws} has no project.yaml: not a workspace")
+        read_project(ws)        # one that cannot be used is said here, never as "no identity" or "no ticket source"
         pbi = pbi_id(a.pbi, ws)
         if a.command == "start":
             doc, created = start(ws, pbi, a.task, _platforms(a.platform), _dev_tasks(a.dev_task, ws))
@@ -1059,7 +1103,7 @@ def main(argv=None) -> int:
     except CannotClose as e:
         print(f"NOT CLOSED: {e}", file=sys.stderr)
         return 4
-    except UsageError as e:
+    except (UsageError, ProjectError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except OutsideWorkspace as e:

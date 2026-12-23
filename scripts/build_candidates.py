@@ -15,6 +15,7 @@ named in the message are listed as `mentions` and are never proof that a change 
 
 Nothing is installed, updated or downgraded, and the device is not touched. Usage:
     python scripts/build_candidates.py messages.json --observed "1.0.0 (38)" --platform android [--json]
+Exit codes: 0 done; 2 the messages file cannot be used.
 """
 from __future__ import annotations
 
@@ -30,9 +31,11 @@ ENVIRONMENTS = (("production", r"\b(prod|production|produ[cç][aã]o)\b"),
                 ("dev", r"\b(dev|desenvolvimento|develop)\b"))
 CHANNELS = (("testflight", r"\btestflight\b"), ("apk", r"\bapk\b"), ("play store", r"\b(play\s*store|google\s*play)\b"),
             ("firebase", r"\bfirebase\b"))
-RELEASE = re.compile(r"(?<![\w.])(\d+\.\d+(?:\.\d+)?)(?![\w.]*\d)")
-BUILD_AFTER_RELEASE = re.compile(r"(\d+\.\d+(?:\.\d+)?)\s*\(\s*(\d+)\s*\)")
-BUILD_WORD = re.compile(r"\b(?:build|versionCode|version\s+code|c[oó]digo(?:\s+de\s+build)?|code)\s*[:=#]?\s*(\d+)\b", re.IGNORECASE)
+VERSION = r"(?<![\w.])[vV]?(\d+(?:\.\d+){1,3})"           # two to four parts, never a piece of a longer one
+RELEASE = re.compile(VERSION + r"(?![\w.]*\d)")
+BUILD_AFTER_RELEASE = re.compile(VERSION + r"\s*\(\s*(?:code\s+)?(\d+)\s*\)")      # device.py check: "(code 38)"
+# "code 500" alone is an error code as often as a build: only a code that says what it is of
+BUILD_WORD = re.compile(r"\b(?:build|versionCode|version\s+code|c[oó]digo\s+de\s+build)\s*[:=#]?\s*(\d+)\b", re.IGNORECASE)
 MENTION = re.compile(r"\b(?:AB#\d+|PR\s*#?\d+|#\d{3,})\b")
 
 
@@ -193,8 +196,16 @@ def main(argv=None) -> int:
     ap.add_argument("--deployments", action="store_true",
                     help="also list the release-pipeline notifications (kept apart from the build candidates)")
     a = ap.parse_args(argv)
-    with open(a.messages, encoding="utf-8-sig") as f:
-        messages = json.load(f)
+    try:
+        with open(a.messages, encoding="utf-8-sig") as f:
+            messages = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"[fail] {a.messages}: not readable as JSON ({e})", file=sys.stderr)
+        return 2
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        print(f"[fail] {a.messages}: must be a JSON list of messages, each {{text, channel, ts, author, link}}",
+              file=sys.stderr)
+        return 2
     rows = report(messages, a.observed, a.platform)
     deps = deployments(messages) if a.deployments else []
     if a.json:

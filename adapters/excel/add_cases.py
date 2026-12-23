@@ -49,11 +49,18 @@ import os
 import sys
 from datetime import datetime
 
-from .apply import NEEDS_TOKEN, _resolve, _sha
+from .apply import NEEDS_TOKEN, _project, _resolve, _sha
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
 import output
-from common import WorkspaceBusy, atomic_write, workspace_lock, workspace_path
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    WorkspaceBusy,
+    atomic_write,
+    workspace_lock,
+    workspace_path,
+)
 
 from .base import (
     ConfigError,
@@ -61,16 +68,27 @@ from .base import (
     InvalidBatch,
     batch_hash,
     explicit_workbook,
+    read_json,
     same_workbook,
     workbook_patterns,
+)
+from .package import refusal
+from .writing import (
+    EXIT_CROSS_CHECK,
+    check_name,
+    fence,
+    repeat,
+    save_and_recalculate,
+    shell_word,
+    warning_lines,
+    worst,
 )
 
 TOKEN_VERSION = "v1"
 
 
 def read_cases(path: str) -> list:
-    with open(path, encoding="utf-8-sig") as f:
-        data = json.load(f)
+    data = read_json(path)
     if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
         raise InvalidBatch([f"{path}: expected {{\"cases\": [...]}} (technique-excel.md section 4.1)"])
     return data["cases"]
@@ -79,7 +97,8 @@ def read_cases(path: str) -> list:
 def project_targets(workspace: str) -> list[tuple[str, str]]:
     """(platform, workbook file) of every workbook the project declares: each `excel.workbooks` entry under its `platform`
     (else its key), and `excel.file` for the platforms without an entry of their own (listed as `default`)."""
-    excel = (_project_dict(workspace).get("excel") or {})
+    excel = _project(workspace).get("excel")
+    excel = excel if isinstance(excel, dict) else {}        # a wrong type is refused when the workbook is loaded
     out = []
     for key, file, _pats in workbook_patterns(excel):
         plat = str(((excel.get("workbooks") or {}).get(key) or {}).get("platform") or key).lower()
@@ -125,12 +144,26 @@ def _case_platforms(case: dict) -> set[str]:
     return out
 
 
-def platform_problems(cases: list, label: str) -> list[str]:
-    """Cases that say a platform other than the destination's (`label`; `default` and unknown labels are not checked)."""
+def platform_problems(cases: list, label: str, owned=()) -> list[str]:
+    """Cases that say a platform other than the destination's (technique-excel.md section 4.1). For `android` and `ios`:
+    the case does not name it. For `default` (the workbook of the platforms without one of their own): the case names
+    only one platform and that one is in `owned`, the platforms with their own workbook. Other labels are not checked."""
+    named = [(c, _case_platforms(c)) for c in cases if isinstance(c, dict)]
+    if label == "default":
+        return [f"{c.get('id')}: says platform {c.get('platform')!r}, which has a workbook of its own: it is not added to "
+                f"the default workbook (use --platform {next(iter(said))})"
+                for c, said in named if len(said) == 1 and said <= set(owned)]
     if label not in ("android", "ios"):
         return []
     return [f"{c.get('id')}: says platform {c.get('platform')!r}, not {label}: it is not added to this workbook"
-            for c in cases if _case_platforms(c) and label not in _case_platforms(c)]
+            for c, said in named if said and label not in said]
+
+
+def notice_default_workbook(workspace: str, chosen) -> None:
+    """Said when the project has several workbooks and the command chose none of them."""
+    if not chosen and not os.environ.get("QA_WORKBOOK") and workbook_patterns(_project_dict(workspace).get("excel") or {}):
+        print("Notice: the project has several workbooks and no --platform was given: writing to excel.file "
+              "(use --platform to choose)")
 
 
 def _norm(case: dict) -> str:
@@ -205,10 +238,13 @@ def review_text(workspace: str, ad: ExcelAdapter, cases_path: str, plan: list, t
     for p in plan:
         out += [f"### {p['id']} -> `{p['sheet']}` row {p['row']}", ""]
         for col, value in p["cells"].items():
-            out += [f"- **{col}**", "", "~~~", str(value), "~~~", ""]
+            out += [f"- **{col}**", "", fence(value), ""]
         if p["not_written"]:
             out += [f"Not written (no column in this sheet): {', '.join(p['not_written'])}", ""]
-    return "\n".join(out + ["## Command (only after the user approves THIS review)", "", "~~~", command, "~~~", ""])
+    warnings = warning_lines(ad)
+    if warnings:
+        out += ["## Warnings to read before approving", ""] + [f"- {w}" for w in warnings] + [""]
+    return "\n".join(out + ["## Command (only after the user approves THIS review)", "", fence(command), ""])
 
 
 def combined_token(parts: list[tuple[str, str]]) -> str:
@@ -248,7 +284,8 @@ def add(workspace: str, cases_path: str, dry_run: bool = False, label: str | Non
     plat = targets[0][0] if targets else None
     if plat == "explicit":
         plat = None
-    opts = command_options + (f" --platform {platform}" if platform else "") + (f" --workbook {file}" if workbook else "")
+    opts = command_options + (f" --platform {shell_word(platform)}" if platform else "") \
+        + (f" --workbook {shell_word(file)}" if workbook else "")
     if dry_run:
         return _add(workspace, cases_path, True, label, recalc, now, None, cfg, opts, file, plat)
     try:
@@ -261,48 +298,80 @@ def add(workspace: str, cases_path: str, dry_run: bool = False, label: str | Non
         raise ConfigError(f"{e} Nothing was written.") from None
 
 
-def _targets_state(workspace: str, cases_path: str, targets: list, label, recalc, now) -> list:
-    """Per destination, everything checked BEFORE any write: [(platform, file, adapter, token)]."""
+def _already(ad: ExcelAdapter, cases: list) -> dict | None:
+    """The control row of this same cases file in the workbook, or None."""
+    h = batch_hash([{"add_cases": cases}])
+    return next((x for x in ad.applied_batches() if x["hash"] == h), None)
+
+
+def _targets_state(workspace: str, cases_path: str, targets: list, label, recalc, now) -> tuple[list, list[str]]:
+    """Per destination, everything checked BEFORE any write: ([(platform, file, adapter, token, already added)], the
+    cross-check problems). A destination that already has this file is not checked again: it is what is left of a write to
+    several workbooks that stopped in the middle."""
     cases = read_cases(cases_path)
-    state = []
+    owned = {p for p, f in project_targets(workspace) if p != "default" and f}
+    state, broken = [], []
     for plat, file in targets:
         ad = ExcelAdapter.from_project(workspace, file=file)
         ad.now = now
         ad.load()
-        problems = platform_problems(cases, plat) + reserved_conflicts(workspace, cases_path, cases, ad) \
-            + ad.validate_cases(cases)
-        if problems:
-            raise InvalidBatch([f"[{plat}: {file}] {p}" for p in problems])
-        state.append((plat, file, ad, cases_token(workspace, ad, cases_path, cases, label, recalc, now)))
-    return state
+        already = _already(ad, cases)
+        if not already:
+            if refusal(ad.path):
+                raise ConfigError(f"{refusal(ad.path)}. Nothing was written.")
+            problems = platform_problems(cases, plat, owned) + reserved_conflicts(workspace, cases_path, cases, ad) \
+                + ad.validate_cases(cases)
+            if problems:
+                raise InvalidBatch([f"[{plat}: {file}] {p}" for p in problems])
+            after = ExcelAdapter.from_project(workspace, file=file)      # the add in memory: is the result clean?
+            after.now = now
+            after.load()
+            after.add_cases(cases, batch_id=os.path.splitext(os.path.basename(cases_path))[0])
+            broken += [f"[{plat}: {file}] {p}" for p in after.cross_check()]
+        state.append((plat, file, ad, cases_token(workspace, ad, cases_path, cases, label, recalc, now), bool(already)))
+    return state, broken
+
+
+def _print_broken(broken: list[str]) -> int:
+    print(f"\nCross-check: {len(broken)} problem(s) -- NO workbook was changed. Fix them in the workbook first:")
+    for p in broken:
+        print(" -", p)
+    return EXIT_CROSS_CHECK
 
 
 def _add_both(workspace, cases_path, targets, dry_run, label, recalc, now, expect, cfg, command_options, platform) -> int:
     if len({f for _, f in targets}) != len(targets):
         raise ConfigError("--platform both: two destinations are the same workbook")
     if dry_run:
-        state = _targets_state(workspace, cases_path, targets, label, recalc, now)
-        token = combined_token([(p, t) for p, _f, _ad, t in state])
+        state, broken = _targets_state(workspace, cases_path, targets, label, recalc, now)
+        if broken:
+            return _print_broken(broken)
+        token = combined_token([(p, t) for p, _f, _ad, t, _done in state])
         print(f"DRY RUN add to {len(state)} workbooks ({', '.join(p for p, *_ in state)}): nothing is written")
-        for plat, file, ad, tok in state:
-            print(f"  {plat}: {os.path.relpath(ad.path, workspace)} · token {tok}")
+        for plat, file, ad, tok, done in state:
+            print(f"  {plat}: {os.path.relpath(ad.path, workspace)} · " + ("already added" if done else f"token {tok}"))
         print(f"Combined token: {token}  (add with --platform {platform} --expect {token}: refused if anything changed)")
-        for plat, file, ad, _tok in state:
+        for plat, file, ad, _tok, _done in state:
             _add(workspace, cases_path, True, label, recalc, now, None, cfg,
                  command_options + f" --platform {plat}", file, plat, review_tag=plat)
         return 0
     try:
         with workspace_lock(workspace):
-            state = _targets_state(workspace, cases_path, targets, label, recalc, now)
-            token = combined_token([(p, t) for p, _f, _ad, t in state])
-            if expect is None or str(expect) != token:
+            state, broken = _targets_state(workspace, cases_path, targets, label, recalc, now)
+            if broken:
+                return _print_broken(broken)
+            token = combined_token([(p, t) for p, _f, _ad, t, _done in state])
+            if not all(done for *_x, done in state) and (expect is None or str(expect) != token):
                 raise ConfigError(f"--platform {platform} needs the combined token of a dry run "
                                   f"(now {token}, given {expect}): run --dry-run and review it. Nothing was written.")
-            rc = 0
-            for plat, file, _ad, tok in state:
+            for _plat, _file, ad, _tok, done in state:       # all can be written, or none is
+                if not done:
+                    ad.check_writable()
+            codes = []
+            for plat, file, _ad, tok, _done in state:
                 print(f"\n== {plat} ==")
-                rc = _add(workspace, cases_path, False, label, recalc, now, tok, None, "", file, plat) or rc
-            return rc
+                codes.append(_add(workspace, cases_path, False, label, recalc, now, tok, None, "", file, plat))
+            return worst(codes)
     except WorkspaceBusy as e:
         raise ConfigError(f"{e} Nothing was written.") from None
 
@@ -314,26 +383,31 @@ def _add(workspace: str, cases_path: str, dry_run: bool, label: str | None, reca
     ad.now = now
     ad.load()
     cases = read_cases(cases_path)
-    extra = platform_problems(cases, plat or "") + reserved_conflicts(workspace, cases_path, cases, ad)
-    if extra and not (not dry_run and ad.applied_batches() and any(
-            x["hash"] == batch_hash([{"add_cases": cases}]) for x in ad.applied_batches())):
-        raise InvalidBatch(extra)
-    if not plat and not file and len(workbook_patterns(_project_dict(workspace).get("excel") or {})) >= 1 \
-            and not os.environ.get("QA_WORKBOOK"):
-        print("Notice: the project has several workbooks and no --platform was given: writing to excel.file "
-              "(use --platform android|ios|both to choose)")
     file_id = os.path.splitext(os.path.basename(cases_path))[0]
+    already = _already(ad, cases)
+    if not already:
+        owned = {p for p, f in project_targets(workspace) if p != "default" and f}
+        extra = platform_problems(cases, plat or "", owned) + reserved_conflicts(workspace, cases_path, cases, ad)
+        if extra:
+            raise InvalidBatch(extra)
+        if refusal(ad.path):
+            raise ConfigError(f"{refusal(ad.path)}. Nothing was written.")
+    notice_default_workbook(workspace, plat or file)
     print(f"Workbook: {os.path.realpath(ad.path)}")
     print(f"Cases: {cases_path} ({len(cases)})")
+    if already:         # a repeat is harmless: it needs no token and adds nothing
+        return repeat(ad, f"Nothing added: cases already added at {already['applied_at']}", recalc, dry_run)
 
     if dry_run:
+        check_name(ad, file_id)
         problems = ad.validate_cases(cases)
         if problems:
             raise InvalidBatch(problems)
         plan = ad.plan_cases(cases)
         token = cases_token(workspace, ad, cases_path, cases, label, recalc, now)
         if cfg is not None and output.is_brief(cfg) and cfg["detail_files"]:
-            command = (f"python -m adapters.excel.add_cases {workspace} {os.path.relpath(cases_path, workspace)}"
+            command = (f"python -m adapters.excel.add_cases {shell_word(workspace)} "
+                       f"{shell_word(os.path.relpath(cases_path, workspace))}"
                        f"{command_options} --expect {token}")
             tag = f".{review_tag}" if review_tag else ""
             review = os.path.join(os.path.dirname(cases_path), f"{os.path.splitext(os.path.basename(cases_path))[0]}{tag}.dryrun.md")
@@ -343,13 +417,12 @@ def _add(workspace: str, cases_path: str, dry_run: bool, label: str | None, reca
             return 0
         print("Dry run -- nothing written. It would add:")
         _show(plan)
+        for line in warning_lines(ad):
+            print(line)
         print(f"Preview token: {token}  (add with --expect {token}: refused if anything changed since)")
         return 0
 
-    already = next((x for x in ad.applied_batches() if x["hash"] == batch_hash([{"add_cases": cases}])), None)
-    if already:         # a repeat is harmless: it needs no token and changes nothing
-        print(f"Nothing added: cases already added at {already['applied_at']}. The workbook was not changed.")
-        return 0
+    ad.check_writable()
     if expect is not None:
         problems = ad.validate_cases(cases)
         if problems:
@@ -368,41 +441,16 @@ def _add(workspace: str, cases_path: str, dry_run: bool, label: str | None, reca
     if not r["added"]:
         print(f"Nothing added: {r['reason']}. The workbook was not changed.")
         return 0
+    for line in warning_lines(ad):
+        print(line)
     print("Added:")
     _show(r["cases"])
-
-    out = ad.save_if_clean()
-    if not out["saved_original"]:
-        print(f"\nCross-check: {len(out['problems'])} problem(s) -- ORIGINAL UNTOUCHED.")
-        print(f"Result saved separately in: {out['file']}")
-        for p in out["problems"]:
-            print(" -", p)
-        return 2
-    print("Cross-check: 0 problems. Saved.")
-
-    if not recalc:
-        return 0
-    rc = ad.recalc()
-    print(f"Recalculation ({rc['mechanism']}):", "OK" if rc["ok"] else f"FAILED -- {rc['error']}")
-    if not rc["ok"]:
-        return 3
-    vr = ad.check_summary()
-    if vr["checked"] and vr["problems"]:
-        print(f"\nSummary vs direct count: {len(vr['problems'])} difference(s) -- fix the summary's FORMULAS:")
-        for p in vr["problems"]:
-            print(" -", p)
-        return 5
-    if vr["checked"]:
-        print("Summary vs direct count: it matches.")
-    elif ad.cfg.get("summary"):
-        print(f"Summary not checked: {vr['reason']}.")
-    return 0
+    return save_and_recalculate(ad, recalc)
 
 
 def _project_dict(workspace: str) -> dict:
     try:
-        from common import read_project
-        return read_project(workspace)
+        return _project(workspace)
     except Exception:       # noqa: BLE001 - the command's own configuration errors are reported where they matter
         return {}
 
@@ -418,6 +466,7 @@ def _print_brief(workspace: str, ad: ExcelAdapter, plan: list, token: str, revie
     for sheet, items in per.items():
         ids = ", ".join(p["id"] for p in items)
         lines.append((f"{sheet}: rows {items[0]['row']}-{items[-1]['row']}: {ids}", False))
+    lines += [(w, True) for w in warning_lines(ad)]
     skipped = sorted({f for p in plan for f in p["not_written"]})
     if skipped:
         lines.append((f"Fields without a column (not written): {', '.join(skipped)}", True))
@@ -449,11 +498,11 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     try:
         cfg = output.settings(_project_dict(a.workspace), output.cli_choice(a))
-        options = (f" --label {json.dumps(a.label)}" if a.label else "") + (" --no-recalc" if a.no_recalc else "") \
+        options = (f" --label {shell_word(a.label)}" if a.label else "") + (" --no-recalc" if a.no_recalc else "") \
             + (f" --now {a.now.isoformat()}" if a.now else "")
         return add(a.workspace, a.cases, a.dry_run, a.label, not a.no_recalc, a.now, a.expect, cfg, options,
                    platform=a.platform, workbook=a.workbook, require_token=True)
-    except (InvalidBatch, ConfigError, FileNotFoundError, json.JSONDecodeError) as e:
+    except (InvalidBatch, ConfigError, ProjectError, OutsideWorkspace, FileNotFoundError) as e:
         print(f"\nNOTHING ADDED -- {e}", file=sys.stderr)
         return 4
 

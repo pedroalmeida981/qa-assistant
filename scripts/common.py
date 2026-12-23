@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from urllib.parse import quote, quote_plus
 
 import yaml
 
@@ -179,6 +180,11 @@ class WorkspaceBusy(RuntimeError):
     """Another process holds the workspace's lock: nothing was written."""
 
 
+class WorkspaceNotWritable(WorkspaceBusy, PermissionError):
+    """The lock cannot be created because the folder cannot be written, and nobody holds it: nothing was written. Also
+    a WorkspaceBusy, so a caller that handles that one stops the same way, with this message."""
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this id exists on this computer."""
     if not isinstance(pid, int) or pid <= 0:
@@ -244,10 +250,15 @@ def process_started(pid: int) -> str | None:
         if os.path.exists(f"/proc/{pid}/stat"):
             with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
                 return f.read().rpartition(")")[2].split()[19]
-        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        # ps writes the local time in the session's language: fixed here, or two sessions name one process in two ways
+        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False,
+                              timeout=5, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
         return done.stdout.strip() or None
-    except (OSError, IndexError, ValueError):
+    except (OSError, IndexError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+STARTED = "started_utc"     # the holder's key; it was "started", in local time: neither version reads the other's
 
 
 def _lock_holder(path: str) -> dict:
@@ -277,8 +288,10 @@ def _lock_is_abandoned(path: str, holder: dict) -> bool:
     if holder.get("host") == socket.gethostname() and isinstance(pid, int):
         if not pid_alive(pid):
             return True
+        if "started" in holder and STARTED not in holder:   # a version before 23.12.2026, in its own time zone: its heartbeat tells
+            return _lock_age(path) > LOCK_STALE_SECONDS
         started = process_started(pid)
-        return bool(started and holder.get("started") and started != holder["started"])
+        return bool(started and holder.get(STARTED) and started != holder[STARTED])
     return _lock_age(path) > LOCK_STALE_SECONDS
 
 
@@ -320,7 +333,7 @@ def _create_lock(path: str, token: str) -> None:
     """Creates the lock already naming its holder: the holder is written to a file of its own, then linked to the
     lock's name, which fails if the lock exists. A lock is therefore never seen empty. Where links are not available,
     the lock is created exclusively and named right after. FileExistsError when another holder has it."""
-    holder = json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "started": process_started(os.getpid()),
+    holder = json.dumps({"pid": os.getpid(), "host": socket.gethostname(), STARTED: process_started(os.getpid()),
                          "token": token, "at": time.time()})
     tmp = f"{path}.{token}.new"
     with open(tmp, "x", encoding="utf-8") as f:
@@ -368,12 +381,18 @@ def workspace_lock(workspace: str, wait: float | None = None):
         try:
             _create_lock(path, token)
             break
-        except (FileExistsError, PermissionError):      # PermissionError: Windows, a file being deleted
+        except (FileExistsError, PermissionError) as e:
             holder = _lock_holder(path)
             if os.path.exists(path) and _lock_is_abandoned(path, holder):
                 _take_over(path, holder)
-                continue
-            if time.monotonic() >= deadline:
+                if not os.path.exists(path):
+                    continue
+            late = time.monotonic() >= deadline
+            # on Windows a file being deleted answers PermissionError for a moment: waited out like another writer
+            if isinstance(e, PermissionError) and not os.path.exists(path) and (late or os.name != "nt"):
+                raise WorkspaceNotWritable(f"Nothing was written: {workspace} cannot be written ({e.strerror}). Check "
+                                           "the folder's permissions and run the same command again") from None
+            if late:
                 raise WorkspaceBusy(
                     f"Nothing was written: another process is writing this workspace (pid {holder.get('pid', '?')} on "
                     f"{holder.get('host', '?')}). Wait for it to finish and run the same command again; if that "
@@ -471,16 +490,39 @@ def git_state(root: str) -> dict:
             "dirty": None if status is None else bool(status)}
 
 
+class ProjectError(ValueError, yaml.YAMLError):
+    """project.yaml exists and cannot be used: not UTF-8, not valid YAML, or not a map. Both a ValueError and a
+    YAMLError, so a caller that already handles either one handles this. The message never has the file's content
+    (only the line and the column)."""
+
+
+def yaml_problem(error: Exception) -> str:
+    """"line 3, column 5: <what the parser expected>" of a YAML error, without quoting the file."""
+    mark = getattr(error, "problem_mark", None)
+    where = f"line {mark.line + 1}, column {mark.column + 1}: " if mark else ""
+    return where + (getattr(error, "problem", None) or type(error).__name__)
+
+
 def read_project(workspace: str) -> dict:
     """The workspace's project.yaml ({} if empty). FileNotFoundError if it does not exist (with a hint for a
-    workspace from before the translation, plan 8.11)."""
+    workspace from before the translation, plan 8.11); ProjectError if it is there and cannot be used."""
     path = os.path.join(workspace, "project.yaml")
     if not os.path.isfile(path):
         hint = (": the workspace is from before the translation, convert it with scripts/migrate_workspace.py"
                 if os.path.isfile(os.path.join(workspace, "projeto.yaml")) else "")
         raise FileNotFoundError(f"{path} does not exist{hint}")
-    with open(path, encoding="utf-8-sig") as f:
-        return yaml.safe_load(f) or {}
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            proj = yaml.safe_load(f)
+    except UnicodeDecodeError as e:
+        raise ProjectError(f"{path} is not UTF-8 text (byte {e.start})") from None
+    except (yaml.YAMLError, ValueError, RecursionError) as e:       # ValueError: an impossible date (2026-02-30)
+        raise ProjectError(f"{path} is not valid YAML: {yaml_problem(e)}") from None
+    if proj is None:
+        return {}
+    if not isinstance(proj, dict):
+        raise ProjectError(f"{path} is not a map of keys (it holds a {type(proj).__name__})")
+    return proj
 
 
 def duplicate_keys(workspace: str) -> list[str]:
@@ -697,8 +739,11 @@ class Redactor:
             if sensitive is True or k in sensitive or sensitive_name(k) or \
                     (len(v) >= minimum and v.casefold() not in COMMON_VALUES):
                 kept.append((v, k))
+        # in an address a value is percent-encoded (either case of the hexadecimal, a space also as "+")
+        encoded = [(re.sub(r"%[0-9A-F]{2}", change, form), k) for v, k in kept for form in (quote(v, safe=""), quote(v), quote_plus(v))
+                   for change in (lambda m: m[0], lambda m: m[0].lower())]
         # longest values first, so that a secret containing another is replaced whole
-        self.values = sorted(kept, key=lambda x: -len(x[0]))
+        self.values = sorted(dict.fromkeys(kept + encoded), key=lambda x: -len(x[0]))
         self.patterns = [(re.compile(rf"(?<![0-9A-Za-z]){re.escape(v)}(?![0-9A-Za-z])") if len(v) < WHOLE_WORD else None,
                           v, k) for v, k in self.values]
 
@@ -727,7 +772,7 @@ class Redactor:
             return text
         try:
             return self.json(json.loads(text))
-        except ValueError:
+        except (ValueError, RecursionError):        # not JSON, or nested deeper than it can be read: as text
             t = self.text(text)
             return t if len(t) <= max_chars else t[:max_chars] + f"… (+{len(t) - max_chars} characters)"
 
@@ -776,6 +821,18 @@ def ts_key(value) -> str:
     if when.tzinfo is not None:
         when = when.astimezone().replace(tzinfo=None)
     return when.isoformat(timespec="seconds")
+
+
+def earlier(a, b) -> bool:
+    """Whether the time `a` is before `b`: as instants when both have a zone (the hour that repeats when the clocks go
+    back is not ambiguous then), else as ts_key orders them."""
+    try:
+        x, y = datetime.fromisoformat(str(a)), datetime.fromisoformat(str(b))
+    except ValueError:
+        return ts_key(a) < ts_key(b)
+    if x.tzinfo is not None and y.tzinfo is not None:
+        return x < y
+    return ts_key(a) < ts_key(b)
 
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timezone
 from unittest import mock
@@ -213,6 +214,186 @@ class Attachments(Base):
         with open(p, "w") as f:
             f.write("echo")
         self.assertTrue(self.call(gd, "ado_guard_attach_file", {"work_item_id": 1, "file_path": p})["isError"])
+
+
+class Scripted(FakeHttp):
+    """FakeHttp with chosen answers: `script` is a list of (method, part of the URL, answer); an answer is (status, data) or
+    an exception. The first match wins; a call that reached the service (`stored`) also keeps the comment or the link."""
+
+    def __init__(self, items, comments=None, script=(), stored=False):
+        super().__init__(items, comments)
+        self.script, self.stored = list(script), stored
+
+    def request(self, method, url, body=None, content_type=None, use_write=False, read=False):
+        answer = next((a for m, part, a in self.script if m == method and part in url), None)
+        if self.stored and method == "POST" and "/comments" in url:
+            self.comments.insert(0, {"id": 77, "text": json.loads(body)["text"]})
+        if self.stored and method == "PATCH":
+            wid = int(url.split("/workitems/")[1].split("?")[0])
+            self.items[wid]["relations"] = [json.loads(body)[1]["value"]]
+        if answer is None:
+            return super().request(method, url, body, content_type, use_write, read)
+        self.calls.append((method, url, body, content_type))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+LOST, DOWN = (0, {"error": "no HTTP response (TimeoutError)"}), (503, {"error": "HTTP 503"})
+
+
+class ReadsAndUncertainAnswers(Base):
+    """A read that gave no data never counts as "no duplicate"; an answer that says nothing is never told as "not done"."""
+
+    def scripted(self, *script, **kw):
+        self.http = Scripted({1: wi(1)}, script=script, **kw)
+        return g.Guard("example-org", "EXAMPLE", ME, self.ev, self.http, self.logs.append)
+
+    def comment(self, gd, text="Checked on the Demo Shop"):
+        r = self.call(gd, "ado_guard_add_comment", {"work_item_id": 1, "text": text, "text_sha256": sha(text)})
+        return r, r["content"][0]["text"]
+
+    def attach(self, gd, **over):
+        r = self.call(gd, "ado_guard_attach_file", {"work_item_id": 1, "file_path": self.png, **over})
+        return r, r["content"][0]["text"]
+
+    def test_comments_that_came_without_a_list_block_the_write(self):
+        for data in ({"error": "response was not JSON"}, {"comments": None}, {"comments": {"a": 1}}, {"comments": ["x"]}, []):
+            with self.subTest(data=data):
+                r, text = self.comment(self.scripted(("GET", "/comments", (200, data))))
+                self.assertTrue(r["isError"])
+                self.assertIn("could not be read", text)
+                self.assertEqual(self.http.writes(), [])
+
+    def test_an_uncertain_comment_is_looked_for_and_never_sent_again(self):
+        for answer in (LOST, DOWN, (200, []), (200, {"error": "response was not JSON"})):
+            for stored in (True, False):
+                with self.subTest(answer=answer, stored=stored):
+                    r, text = self.comment(self.scripted(("POST", "/comments", answer), stored=stored))
+                    self.assertNotIn("isError", r)
+                    out = json.loads(text)
+                    self.assertEqual(out["ok"], stored)
+                    self.assertEqual(out["created"], "found after an uncertain answer" if stored else "not found")
+                    self.assertEqual(out.get("comment_id"), 77 if stored else None)
+                    self.assertIn("NOT sent again", out["note"])
+                    self.assertEqual(len(self.http.writes()), 1)
+
+    def test_an_uncertain_comment_that_cannot_be_looked_for_is_unknown(self):
+        gd = self.scripted(("POST", "/comments", LOST))
+        real, reads = self.http.request, []
+
+        def second_read_fails(method, url, *a, **k):
+            if method == "GET" and "/comments" in url:
+                reads.append(url)
+                if len(reads) > 1:
+                    return DOWN
+            return real(method, url, *a, **k)
+        self.http.request = second_read_fails
+        self.assertEqual(json.loads(self.comment(gd)[1])["created"], "unknown")
+        # a list that is not complete cannot say "not found" either
+        gd = self.scripted(("GET", "/comments", (200, {"comments": [], "totalCount": 300})), ("POST", "/comments", LOST))
+        self.assertEqual(json.loads(self.comment(gd)[1])["created"], "unknown")
+
+    def test_a_refused_comment_is_not_created_and_says_why(self):
+        r, text = self.comment(self.scripted(("POST", "/comments", (400, {"error": "HTTP 400", "message": "The text is not valid"}))))
+        self.assertTrue(r["isError"])
+        self.assertIn("comment was not created (HTTP 400: The text is not valid)", text)
+
+    def test_an_uncertain_link_is_looked_for_and_never_sent_again(self):
+        for answer in (LOST, DOWN):
+            for stored in (True, False):
+                with self.subTest(answer=answer, stored=stored):
+                    r, text = self.attach(self.scripted(("PATCH", "/workitems/1", answer), stored=stored))
+                    self.assertNotIn("isError", r)
+                    out = json.loads(text)
+                    self.assertEqual(out["ok"], stored)
+                    self.assertEqual(out["linked"], "found after an uncertain answer" if stored else "not found")
+                    self.assertIn("NOT sent again", out["note"])
+                    self.assertEqual([c[0] for c in self.http.writes()], ["POST", "PATCH"])
+        gd = self.scripted(("PATCH", "/workitems/1", LOST), ("GET", "$expand=relations", DOWN))
+        self.assertEqual(json.loads(self.attach(gd)[1])["linked"], "unknown")
+
+    def test_an_upload_that_answers_something_else_links_nothing(self):
+        for answer in (LOST, DOWN, (200, []), (201, {})):
+            with self.subTest(answer=answer):
+                r, text = self.attach(self.scripted(("POST", "/attachments", answer)))
+                self.assertTrue(r["isError"])
+                self.assertIn("nothing was linked", text)
+
+    def test_nothing_was_written_is_said_only_when_no_write_left(self):
+        r, text = self.comment(self.scripted(("GET", "/workitems/1", RuntimeError("x"))))
+        self.assertTrue(r["isError"])
+        self.assertIn("nothing was written", text)
+        r, text = self.comment(self.scripted(("POST", "/comments", RuntimeError("x"))))
+        self.assertTrue(r["isError"])
+        self.assertNotIn("nothing was written", text)
+        self.assertIn("UNCERTAIN", text)
+        self.assertEqual(self.logs[-1]["decision"], "uncertain")
+
+    def test_a_credential_is_refused_in_a_comment_and_an_address_or_an_ordinary_sentence_is_not(self):
+        for text in CREDENTIALS:
+            with self.subTest(text=text):
+                gd = self.scripted()
+                r, said = self.comment(gd, text)
+                self.assertTrue(r["isError"])
+                self.assertIn("credential", said)
+                self.assertEqual(self.http.calls, [])                       # refused before any read
+                prev = json.loads(self.call(gd, "ado_guard_preview_comment", {"work_item_id": 1, "text": text})["content"][0]["text"])
+                self.assertFalse(prev["would_write"])
+                self.assertIn("credential", prev["reasons"][0])
+        for text in (*ORDINARY, "Tested with qa@example.com"):
+            with self.subTest(text=text):
+                r, said = self.comment(self.scripted(), text)
+                self.assertNotIn("isError", r, said)
+
+    def test_the_file_sent_is_the_file_approved_when_its_hash_is_given(self):
+        with open(self.png, "rb") as f:
+            good = hashlib.sha256(f.read()).hexdigest()
+        r, text = self.attach(self.scripted(), file_sha256=good.upper())
+        self.assertEqual((json.loads(text)["file_sha256"], json.loads(text)["file_sha256_compared"]), (good, True))
+        for bad in ("0" * 64, "", "abc", 7):
+            with self.subTest(bad=bad):
+                r, text = self.attach(self.scripted(), file_sha256=bad)
+                self.assertTrue(r["isError"])
+                self.assertIn("file_sha256", text)
+                self.assertEqual(self.http.writes(), [])
+        r, text = self.attach(self.scripted())
+        out = json.loads(text)
+        self.assertEqual((out["ok"], out["file_sha256"], out["file_sha256_compared"]), (True, good, False))
+        self.assertIn("not compared", out["note"])
+
+    def test_an_attachment_comment_is_never_cut(self):
+        for bad in ("x" * 201, ["x"], "password: x1"):
+            with self.subTest(bad=bad):
+                r, _ = self.attach(self.scripted(), comment=bad)
+                self.assertTrue(r["isError"])
+                self.assertEqual(self.http.writes(), [])
+        r, _ = self.attach(self.scripted(), comment="x" * 200)
+        self.assertNotIn("isError", r)
+
+    def test_the_reason_of_a_refusal_is_kept_short_and_without_the_credential(self):
+        def refuse(body):
+            def door(req):
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(body))
+            return door
+        http = g.Http(FAKE_PAT)
+        long = json.dumps({"message": f"TF401320: rule error\nfor {FAKE_PAT} " + "x" * 900}).encode()
+        with mock.patch.object(g, "open_url", refuse(long)):
+            status, data = http.request("PATCH", "https://dev.azure.com/example-org/_apis/x", b"[]")
+        self.assertEqual((status, data["error"]), (400, "HTTP 400"))
+        self.assertTrue(data["message"].startswith("TF401320: rule error for <redacted>"))
+        self.assertLessEqual(len(data["message"]), 300)
+        for body in (b"<html>no</html>", b"[]", b'{"message": 5}', b"\xff\xfe", b""):
+            with mock.patch.object(g, "open_url", refuse(body)):
+                self.assertEqual(http.request("GET", "https://dev.azure.com/x"), (400, {"error": "HTTP 400"}))
+
+
+# what people paste by accident (fictional values), and sentences that only name the thing
+CREDENTIALS = ("password: x1", "<b>Password</b>: x1", '{"password"' + ': "abc123"}', "access_token=abc", "api_token: abc",
+               "user_password=abc", "api-pat: abc", "password&#58; abc", "<b>Senha:</b> abc", "accessToken: abc",
+               "`token`: abc", "&quot;pwd&quot;: &quot;abc&quot;", "pass<b>word</b>: x1")
+ORDINARY = ("the password field is empty", "reset password link", "The token expired after 5 minutes", "Desenha: o ecr\u00e3 abre",
+            "compat: ok", "Resenha: tudo visto", "<b>Password reset</b>: the link opens", "the PAT screen")
 
 
 class NoBypass(Base):
@@ -508,6 +689,23 @@ class OrganisationConfig(Base):
         for bad in ("", "https://dev.azure.com/x", "a/b", "a?b=1", "a b", "../x", "x" * 80):
             with self.assertRaises(ValueError, msg=bad):
                 g.Guard(bad, "P", ME, self.ev, FakeHttp({}))
+
+    def test_a_bad_option_or_section_is_exit_2_with_the_reason(self):
+        for org, who, said in (("a/b", ME, "organisation"), ("example-org", "Ana Example", "identity id")):
+            code, out, err = self._run(["--org", org, "--project", "P", "--identity-id", who, "--allowed-dir", self.ev])
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(said, err)
+        path = os.path.join(self.tmp.name, "project.yaml")
+        for body in (b"write_guard: [a]\n", b"- a\n", b"write_guard:\n  bugs:\n    fields: [a]\n",
+                     b"write_guard:\n  bugs:\n    fields: {x: [a]}\n", b"write_guard:\n  bugs:\n    labels: [a]\n",
+                     b"write_guard:\n  bugs:\n    checks: [a]\n", b"project: \xff\n"):
+            with self.subTest(body=body):
+                with open(path, "wb") as f:
+                    f.write(body)
+                code, out, err = self._run(["--org", "example-org", "--project", "P", "--identity-id", ME, "--allowed-dir",
+                                            self.ev, "--project-yaml", path])
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("nothing was started", err)
 
 
 # ---- hardening: credential hygiene, comment preview, Markdown helper, publication reports, expiry -------------------------

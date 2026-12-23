@@ -28,4 +28,4 @@ qa-audit = "qa_audit.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-qa_audit = ["modules/*/config.yaml", "modules/*/README.md", "modules/*/vendor/*", "reports/templates/*"]
+qa_audit = ["modules/*/config.yaml", "modules/*/README.md", "modules/*/vendor/*"]

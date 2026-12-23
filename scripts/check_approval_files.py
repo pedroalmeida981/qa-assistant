@@ -4,7 +4,7 @@
 
 Heuristic, read only. For each file it checks that:
 
-- it is not CUT: it ends with a new line, does not end in a truncation mark («…», «...», «[truncated]», «(cortado)»), has
+- it is not empty and not CUT: it ends with a new line, does not end in a truncation mark («…», «...», «[truncated]», «(cortado)»), has
   balanced code fences (``` or ~~~), balanced «» and (); a line that ends in the middle of a word at the end of file is
   reported;
 - a declared COUNT is true: a line `<!-- count: <name>=<n> -->` is followed by a list (lines starting with `- `, `* ` or
@@ -29,6 +29,8 @@ COUNT = re.compile(r"<!--\s*count:\s*([A-Za-z0-9_ -]+?)\s*=\s*(\d+)\s*-->")
 ITEM = re.compile(r"^\s*(?:[-*]\s+|\d+[.)]\s+)\S")
 HASH = re.compile(r"(?:text_sha256|sha256)\s*[=:]\s*`?([0-9a-fA-F]{64})`?")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+LIST_MARK = re.compile(r"^\s*(?:[-*]\s+)?(?:\d+|[A-Za-z])\)\s", re.MULTILINE)      # "1) " and "a) " close nothing
+PLACEHOLDER = re.compile(r"<(?!\d)[\w .-]*>")
 COMMAND_HEAD = re.compile(r"\b(command|comando)\b", re.IGNORECASE)
 
 
@@ -51,7 +53,9 @@ def check_text(text: str, path: str = "") -> list[str]:
     problems: list[str] = []
     lines = text.split("\n")
     exact_payload = path.lower().endswith(".html")        # the text that is sent as it is: no new line is added to it
-    if text and not text.endswith("\n") and not exact_payload:
+    if not text.strip():
+        return ["the file is empty"]
+    if not text.endswith("\n") and not exact_payload:
         problems.append("the file does not end with a new line (it may be cut)")
     tail = text.rstrip()
     for mark in TRUNCATION:
@@ -61,7 +65,7 @@ def check_text(text: str, path: str = "") -> list[str]:
     blocks, closed = _fences(lines)
     if not closed:
         problems.append("a code fence is not closed (the rest of the file would read as code)")
-    prose = "\n".join(l for i, l in enumerate(lines) if not any(a <= i <= b for a, b, _m in blocks))
+    prose = LIST_MARK.sub("", "\n".join(l for i, l in enumerate(lines) if not any(a <= i <= b for a, b, _m in blocks)))
     for open_c, close_c in (("«", "»"), ("(", ")")):
         if prose.count(open_c) != prose.count(close_c):
             problems.append(f"unbalanced {open_c}{close_c} in the text ({prose.count(open_c)} open, {prose.count(close_c)} closed)")
@@ -86,7 +90,7 @@ def check_text(text: str, path: str = "") -> list[str]:
         body = "\n".join(lines[a + 1:b])
         if "…" in body or "..." in body:
             problems.append(f"the command at line {a + 1} has an ellipsis: it is not the whole command")
-        if any(p not in ("<token>", "<expect>") for p in re.findall(r"<[A-Za-z .-]*>", body)):
+        if any(p not in ("<token>", "<expect>") for p in PLACEHOLDER.findall(body)):
             problems.append(f"the command at line {a + 1} has a placeholder left")
     if path:
         sibling = os.path.splitext(path)[0] + ".html"
@@ -108,7 +112,7 @@ def main(argv=None) -> int:
     files = list(sys.argv[1:] if argv is None else argv)
     if not files or files[0] in ("-h", "--help"):
         print(__doc__)
-        return 2
+        return 0 if files else 2
     bad = 0
     for path in files:
         if not os.path.isfile(path):

@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if os.path.join(ROOT, "scripts") not in sys.path:
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
-from common import read_project, read_workspace_env
+from common import ProjectError, read_project, read_workspace_env
 
 # tracker: value -> section of project.yaml (the key uses "_", as every key of project.yaml)
 SECTIONS = {"jira": "jira", "azure-devops": "azure_devops"}
@@ -33,7 +33,6 @@ IMPLEMENTED: set[str] = {"jira", "azure-devops"}
 TASKS = {"jira": "10.2", "azure-devops": "10.3"}
 
 SKIP = "skip"
-XRAY_BUILTIN = ("TODO", "EXECUTING", "PASSED", "FAILED", "ABORTED")
 # technique-azure-devops.md 4.1: the outcomes of a manual run (the others are for automated runs, refused)
 ADO_OUTCOMES = ("Passed", "Failed", "Blocked", "NotApplicable", "NotExecuted", "Inconclusive", "Paused",
                 "InProgress", "None")
@@ -376,7 +375,7 @@ def load(workspace: str) -> TrackerConfig:
     tracker is not jira/azure-devops or its section is invalid."""
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise ConfigError(str(e)) from None
     tracker = proj.get("tracker")
     if tracker == "excel":

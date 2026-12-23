@@ -80,7 +80,7 @@ Ask the user for the final status, the reason and who decided it (and where the 
 7a. With the jira or azure-devops tracker, the tracker adapter sends the batch (technique-jira-xray.md section 2,
    the common contract; methodology.md section 9.4). From the root of qa-assistant, first the DRY RUN (reads only):
    python -m adapters.tracker <workspace> apply <run_log>/<batch>.json
-   - 1 = something to send, not approved yet: show the user the plan as printed (results, new bugs, updated
+   - 1 = something to send, or a record still open to finish, not approved yet: show the user the plan as printed (results, new bugs, updated
      bugs, links, and what is NOT sent -- statuses mapped to skip or unmapped, which stay only in the run log).
      Only after an explicit approval run the same command with --yes (it resolves again and sends);
    - 0 = sent and read back, or nothing to send (a batch already sent with the same content makes no request);
@@ -92,9 +92,11 @@ Ask the user for the final status, the reason and who decided it (and where the 
    - 2 = conflict with the tracker (a case, bug, test plan or test point not found, an ID in tracker/ids.yaml that
      points elsewhere): nothing written; show the problems; refresh with import-cases or fix project.yaml or the
      run log with the user;
-   - 3 = network, authentication, rate limit or server error: with --yes the send may be partial and
+   - 3 = network, authentication, rate limit or server error, a refusal after confirmed writes ("PARTIAL"), or another
+     process writing the workspace: with --yes the send may be partial and
      tracker/sent/<batch>.json has exactly what was confirmed. When the cause is gone, run the same --yes
-     command again (same batch, same approval): it continues from the record and never creates twice;
+     command again (same batch, same approval): it continues from the record, never creates twice, and does the read
+     back when that is all that is missing;
    - 5 = sent, but the read back differs: show the differences to the user and record them in context.md; never
      send again to "fix" it.
    After a --yes run that wrote something (0, 3 or 5), the workspace's tracker/ (sent/, ids.yaml, cases.json) goes in

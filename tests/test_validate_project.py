@@ -96,6 +96,95 @@ class Validate(unittest.TestCase):
         _, warnings = vp.validate(tmp.name)
         self.assertFalse(any("excel.cases.fields" in w for w in warnings), warnings)
 
+    # --- wrong types and files that do not open (audit 23.12.2026) ---
+
+    WRONG = (5, "x", [1], ["x"], [{"a": "x"}], {"a": 1}, {1: "a", "b": "c"}, True, "https://[bad")
+
+    def test_a_value_of_the_wrong_type_is_a_problem_never_a_crash(self):
+        full = {**BASE, "modules": ["functional-web", "api", "accessibility", "mobile"],
+                "api": {"base_url": "https://shop.demo/api"},
+                "accessibility": {"pages": [{"name": "home", "url": "https://shop.demo/"}],
+                                  "login": {"url": "https://shop.demo/login"}},
+                "mobile": {"platform": "android", "flows": "flows", "build": {"source": "x"}, "permissions": {}},
+                "web": {"driver": "mcp"}, "ci": {"login": {}}, "report": {"platforms": {}}, "specs": {}, "tickets": {},
+                "output": {}, "write_guard": {}, "quarantine": {}, "policy": {}, "workspace": {}, "excel": {},
+                "dashboard": {}}
+        for key, value in full.items():
+            variants = list(self.WRONG)
+            if isinstance(value, dict):
+                variants += [{**value, inner: bad} for inner in value for bad in self.WRONG]
+            for bad in variants:
+                with self.subTest(key=key, value=bad), mock.patch.object(wg, "inside_repository", return_value=False):
+                    self.with_(**{**full, key: bad})
+        for key, bad in (("modules", 5), ("modules", [{"api": "x"}]), ("api", "x"), ("mobile", "x"),
+                         ("accessibility", {"login": "x", "pages": ["a"]}), ("environments", {"test": "https://[bad"})):
+            with self.subTest(key=key, value=bad):
+                problems, _ = vp.base_problems({**full, key: bad})
+                self.assertTrue(any(key.rstrip("s") in p for p in problems), problems)
+
+    def test_production_is_a_whole_word_and_pre_production_is_not(self):
+        yes = ("prod", "production", "PROD-EU", "shop production", "prod2", "ShopProd", "produção", "producao")
+        no = ("preprod", "pre-prod", "pre_production", "PreProd", "non-prod", "nonprod", "product-qa", "test", "reproduce")
+        for name in yes + no:
+            with self.subTest(name=name):
+                problems, _ = self.with_(environments={name: "https://shop.demo"}, modules=["api"],
+                                         api={"base_url": "https://shop.demo/api"})
+                self.assertEqual(any("(production?)" in p for p in problems), name in yes, problems)
+
+    def test_the_most_specific_environment_decides(self):
+        for envs in ({"test": "https://shop.demo", "production": "https://shop.demo/prod"},
+                     {"production": "https://shop.demo/prod", "test": "https://shop.demo"}):
+            self.assertEqual(vp.environment_of("https://shop.demo/prod/api", envs), "production")
+            self.assertEqual(vp.environment_of("https://shop.demo/api", envs), "test")
+
+    def test_a_workbook_that_does_not_open_is_a_problem(self):
+        import workspace_kit as kit
+        tmp = kit.workspace()
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "project.yaml"), encoding="utf-8") as f:
+            proj = yaml.safe_load(f)
+        proj["excel"]["workbooks"] = {"ios": {"file": "ios.xlsx", "batches": ["batch_ios_*"]}}
+        with open(os.path.join(tmp.name, "ios.xlsx"), "wb") as f:
+            f.write(b"cut")
+        kit.write_project(tmp.name, proj)
+        problems, _ = vp.validate(tmp.name)
+        self.assertTrue(any(p.startswith("excel.workbooks.ios (ios.xlsx)") for p in problems), problems)
+        with open(os.path.join(tmp.name, proj["excel"]["file"]), "wb") as f:
+            f.write(b"cut")
+        problems, _ = vp.validate(tmp.name)
+        self.assertTrue(any(p.startswith("excel: ") for p in problems), problems)
+
+    def test_dashboard_states_that_are_not_a_map_are_a_problem(self):
+        import workspace_kit as kit
+        tmp = kit.workspace()
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "project.yaml"), encoding="utf-8") as f:
+            proj = yaml.safe_load(f)
+        for bad in ({"states": ["Pass"]}, ["Pass"]):
+            kit.write_project(tmp.name, {**proj, "dashboard": bad})
+            problems, _ = vp.validate(tmp.name)
+            self.assertTrue(any(p.startswith("dashboard: ") for p in problems), problems)
+
+    def test_an_mcp_file_of_another_shape_is_a_warning(self):
+        for text in ("[1]", '{"mcpServers": ["playwright"]}', '{"mcpServers": {"playwright": "x"}}',
+                     '{"mcpServers": {"playwright": {"args": 5}}}'):
+            with self.subTest(text=text):
+                with open(os.path.join(self.tmp.name, ".mcp.json"), "w", encoding="utf-8") as f:
+                    f.write(text)
+                warnings = vp.mcp_warnings(self.tmp.name)
+                self.assertTrue(warnings and warnings[0].startswith(".mcp.json"), warnings)
+
+    def test_a_project_file_that_cannot_be_used_is_a_problem_line(self):
+        for text in ("a: [b\nc: d", "- a\n"):
+            with open(os.path.join(self.tmp.name, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = vp.main([self.tmp.name])
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("PROBLEM: ", out.getvalue())
+            self.assertIn("project.yaml", out.getvalue())
+
     def test_the_old_rebuild_rule_is_warned(self):
         # plan 10.6: "rebuild the workbook with rebuild_workbook.py" only holds for the demo, which has its own script
         ws = self.tmp.name
@@ -279,6 +368,20 @@ class Validate(unittest.TestCase):
         with mock.patch.object(wg, "gh", FakeGh("PRIVATE", fail=True)):
             _, warnings = self.with_()
         self.assertTrue(any("could not be confirmed" in w for w in warnings), warnings)
+
+    @unittest.skipUnless(shutil.which("git"), "no git")
+    def test_a_tracked_session_and_a_credential_in_the_remote(self):
+        self.committed_workspace()
+        with open(os.path.join(self.tmp.name, ".api-session.env"), "w", encoding="utf-8") as f:
+            f.write("SESSION=x\n")
+        self.git("add", "-f", ".api-session.env")
+        self.git("remote", "add", "origin", "https://demo-user:" + "s3cr3t-token" + "@git.demo.invalid/o/n.git")
+        with mock.patch.object(wg, "gh", FakeGh("PUBLIC")):
+            problems, warnings = self.with_()
+        self.assertTrue(any(p.startswith(".api-session.env is tracked by git") for p in problems), problems)
+        text = " | ".join(problems + warnings)
+        self.assertIn("git.demo.invalid/o/n.git is PUBLIC", text)
+        self.assertNotIn("s3cr3t-token", text)
 
     @unittest.skipUnless(shutil.which("git"), "no git")
     def test_a_folder_inside_another_repository_only_checks_env(self):
@@ -506,6 +609,24 @@ class Environment(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("checkpoint, run-batch", detail)
         self.assertIn("sync_skills.py --apply", detail)
+
+    def test_a_link_or_the_users_own_skill_is_not_out_of_sync(self):
+        # sync_skills.py keeps both: asking for --apply would never end
+        self.skills = {"checkpoint": "same", "dashboard": "foreign", "run-tests": "linked"}
+        ok, detail = self.checks()["skills"]
+        self.assertTrue(ok, detail)
+        self.assertIn("1 skill(s) in sync", detail)
+
+    def test_the_skills_line_reads_the_record_of_the_global_copy(self):
+        import sync_skills
+        with tempfile.TemporaryDirectory() as target, mock.patch.object(sync_skills, "TARGET", target):
+            os.makedirs(os.path.join(target, "dashboard"))
+            path = os.path.join(target, "dashboard", "SKILL.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("version 1")
+            self.assertEqual(REAL["skills_state"]()["dashboard"], "foreign")
+            sync_skills.write_record(target, {"skills": {"dashboard": sync_skills.skill_hash(path)}})
+            self.assertEqual(REAL["skills_state"]()["dashboard"], "retired")
 
     def test_skills_state_is_sync_skills_comparison_read_only(self):
         import sync_skills

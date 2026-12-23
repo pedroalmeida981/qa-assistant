@@ -14,7 +14,7 @@ helper /project-context and /checkpoint call.
   gets the missing ones); .env.example with the names of the .env variables
   project.yaml refers to (`NAME=` lines, never a value; an existing one gets the
   missing names); an initial commit only when there is none yet. Idempotent.
-  Refused when .env is tracked or a file over 50 MB would be committed.
+  Refused when .env or .api-session.env is tracked or a file over 50 MB would be committed.
 - status: branch, remote, commits not pushed (against the upstream; all of
   them when there is none), commits of the upstream missing here (last fetch), untracked files, tracked files over 50 MB and, with
   `gh` installed, the remote's visibility.
@@ -24,7 +24,11 @@ helper /project-context and /checkpoint call.
 - push: `git push -u origin HEAD`, never --force. Refused when the remote is
   public, when its visibility cannot be confirmed (gh missing, not GitHub, gh
   failed; --i-confirm-private overrides only this case, never a public remote),
-  when .env is tracked or a tracked file is over 50 MB.
+  when .env or .api-session.env is tracked, or is in a commit about to be sent
+  (taking it out in a later commit leaves it in the history), or a tracked file
+  is over 50 MB. The visibility is checked on each URL the push goes to
+  (remote.origin.pushurl when it is set). History is never rewritten here.
+- A credential inside a remote's URL is never printed.
 - The workspace must be the top of its own repository (one repository per
   project, never inside another one, e.g. qa-assistant's demo). git and gh get
   argument lists; git's hook variables (GIT_DIR...) are dropped, so the command
@@ -47,17 +51,26 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
-from common import gh, read_env, read_project, variable_names
+from common import ProjectError, gh, read_env, read_project, variable_names
 
 TEMPLATE = os.path.join(ROOT, "docs", "workspace", "gitignore")
 LIMIT = 50 * 1024 * 1024
 MERGED_HEADER = "# added by qa-assistant (docs/workspace/gitignore)"
 EXAMPLE_HEADER = ("# Names of the .env variables project.yaml refers to, without values. On a new computer: copy to .env\n"
                   "# and fill in from your own secret store (methodology 12.3). Never a value here.\n")
-MUST_IGNORE = (".env", ".api-session.env", "dashboard.html")
+SECRETS = (".env", ".api-session.env")      # never in git: the credentials and the saved API sessions
+MUST_IGNORE = (*SECRETS, "dashboard.html")
 HOOK_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR")
 SLUG = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+")
 GITHUB_URL = re.compile(r"^(?:https?://(?:[^@/]+@)?|ssh://git@|git@)([^/:]+)[/:]([^/]+)/([^/]+?)(?:\.git)?/?$")
+
+
+URL_CREDENTIAL = re.compile(r"(https?://)[^/\s]+@|(\w+://[^:@/\s]+):[^/\s]*@", re.IGNORECASE)
+
+
+def shown(text: str) -> str:
+    """A URL, or git's message with one, without the credential a URL can hold (`user:TOKEN@` before the host)."""
+    return URL_CREDENTIAL.sub(lambda m: m.group(1) or m.group(2) + "@", text or "")
 
 
 class Refused(Exception):
@@ -86,7 +99,7 @@ def git(workspace: str, *args: str) -> subprocess.CompletedProcess:
 def git_ok(workspace: str, *args: str) -> str:
     r = git(workspace, *args)
     if r.returncode != 0:
-        raise Failed(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+        raise Failed(shown(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}"))
     return r.stdout
 
 
@@ -116,8 +129,20 @@ def tracked(workspace: str, path: str) -> bool:
     return git(workspace, "ls-files", "--error-unmatch", "--", path).returncode == 0
 
 
-def env_tracked(workspace: str) -> bool:
-    return tracked(workspace, ".env")
+def secrets_tracked(workspace: str) -> list[str]:
+    """The files with secrets that are in git's index, whatever .gitignore says about them."""
+    return [name for name in SECRETS if tracked(workspace, name)]
+
+
+def secrets_to_send(workspace: str) -> dict[str, list[str]]:
+    """{file with secrets: [short commits]} of the commits origin does not have, as of the last fetch: a push sends
+    them even when a later commit takes the file out. One origin already has is not listed: a push changes nothing."""
+    if not has_commits(workspace):
+        return {}
+    rng = ("HEAD", "--not", "--remotes=origin")
+    found = {name: git_ok(workspace, "log", "--format=%h", "--full-history", "-m", "--diff-filter=d", *rng, "--",
+                          name).split() for name in SECRETS}
+    return {name: list(dict.fromkeys(commits)) for name, commits in found.items() if commits}
 
 
 def branch(workspace: str) -> str:
@@ -128,6 +153,13 @@ def branch(workspace: str) -> str:
 def remote_url(workspace: str) -> str | None:
     r = git(workspace, "remote", "get-url", "origin")
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def push_urls(workspace: str) -> list[str]:
+    """Where a push to origin goes: each remote.origin.pushurl, or origin's own URL when there is none."""
+    r = git(workspace, "config", "--get-all", "remote.origin.pushurl")
+    urls = [x.strip() for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
+    return urls or [u for u in [remote_url(workspace)] if u]
 
 
 def upstream(workspace: str) -> str | None:
@@ -183,7 +215,7 @@ def visibility(url: str | None) -> tuple[str | None, str]:
     if r is None:
         return None, "gh is not installed"
     if r.returncode != 0:
-        return None, f"gh repo view failed: {(r.stderr or r.stdout).strip()[:200]}"
+        return None, shown(f"gh repo view failed: {(r.stderr or r.stdout).strip()[:200]}")
     try:
         return str(json.loads(r.stdout)["visibility"]).upper(), ""
     except (ValueError, KeyError, TypeError):
@@ -254,9 +286,11 @@ def write_env_example(workspace: str, proj: dict) -> str:
 
 
 def refuse_unsafe_tree(workspace: str) -> None:
-    if env_tracked(workspace):
-        raise Refused(".env is tracked by git: take it out with `git rm --cached .env` (and change the credentials "
-                      "if it was ever pushed), then run again")
+    names = secrets_tracked(workspace)
+    if names:
+        raise Refused(f"{' and '.join(names)} {'is' if len(names) == 1 else 'are'} tracked by git: take it out with "
+                      f"`git rm --cached {' '.join(names)}` (and change the credentials if it was ever pushed), then run "
+                      "again")
     big = large_files(workspace)
     if big:
         raise Refused("files over 50 MB: " + ", ".join(f"{p} ({size_mb(n)})" for p, n in big)
@@ -303,7 +337,7 @@ def cmd_status(workspace: str, a) -> int:
     require_repository(workspace)
     url = remote_url(workspace)
     print(f"branch: {branch(workspace)}")
-    print(f"remote: {url or 'none (propose one: remote --create OWNER/NAME)'}")
+    print(f"remote: {shown(url) if url else 'none (propose one: remote --create OWNER/NAME)'}")
     up = upstream(workspace)
     pending = unpushed(workspace)
     print(f"not pushed: {len(pending)} commit(s)" + (f" (against {up})" if up else " (no upstream)"))
@@ -321,8 +355,10 @@ def cmd_status(workspace: str, a) -> int:
         print(f"  {p}")
     big = large_files(workspace)
     print(f"over 50 MB: {', '.join(f'{p} ({size_mb(n)})' for p, n in big) or 'none'}")
-    if env_tracked(workspace):
-        print("WARNING: .env is tracked by git")
+    for name in secrets_tracked(workspace):
+        print(f"WARNING: {name} is tracked by git")
+    for name, commits in secrets_to_send(workspace).items():
+        print(f"WARNING: {name} is in {', '.join(commits)}, not pushed yet: the push is refused until it is out of them")
     if url:
         vis, why = visibility(url)
         print(f"visibility: {vis or 'unknown (' + why + ')'}")
@@ -353,24 +389,26 @@ def cmd_remote(workspace: str, a) -> int:
     current = remote_url(workspace)
     if a.set:
         if current == a.set:
-            print(f"origin: already {current}")
+            print(f"origin: already {shown(current)}")
             return 0
         if current:
-            raise UsageError(f"origin already exists ({current}); change it by hand if that is intended")
+            raise UsageError(f"origin already exists ({shown(current)}); change it by hand if that is intended")
         git_ok(workspace, "remote", "add", "origin", a.set)
-        print(f"origin: {a.set} (check that it is private: workspace_git.py <workspace> status)")
+        if shown(a.set) != a.set:
+            print("note: the URL holds a user or a credential, kept in clear in .git/config: a credential helper is safer")
+        print(f"origin: {shown(a.set)} (check that it is private: workspace_git.py <workspace> status)")
         return 0
     if not SLUG.fullmatch(a.create):
         raise UsageError(f"{a.create!r}: expected OWNER/NAME, e.g. my-user/demo-shop")
     if current:
-        raise UsageError(f"origin already exists ({current})")
+        raise UsageError(f"origin already exists ({shown(current)})")
     cmd = create_command(workspace, a.create)
     print("command: " + " ".join(cmd))
     if not a.yes:
         print("not run: ask the user; with their yes, run again with --yes")
         return 0
     run_create(cmd)
-    print(f"origin: {remote_url(workspace) or '(not set?)'} (private); nothing pushed yet")
+    print(f"origin: {shown(remote_url(workspace) or '(not set?)')} (private); nothing pushed yet")
     return 0
 
 
@@ -387,18 +425,29 @@ def cmd_push(workspace: str, a) -> int:
     if not has_commits(workspace):
         raise UsageError("nothing committed yet: run init")
     refuse_unsafe_tree(workspace)
-    vis, why = visibility(url)
-    if vis == "PUBLIC":
-        raise Refused(f"the remote {url} is PUBLIC: a workspace holds the project's data; make it private first")
-    if vis != "PRIVATE" and not a.i_confirm_private:
-        raise Refused(f"the visibility of {url} could not be confirmed ({vis or why}); check it and, if it is "
-                      "private, push with --i-confirm-private")
+    held = secrets_to_send(workspace)
+    if held:
+        what = "; ".join(f"{name} is in {', '.join(commits)}" for name, commits in held.items())
+        raise Refused(f"{what}: commits not pushed yet, and the push sends them whole, even with the file taken out later. "
+                      "Nothing was changed. Take the file out of those commits yourself (for example `git reset --soft` "
+                      "to the commit before them and commit again without it; keep a copy of the folder first), then "
+                      "push again. If they were already pushed elsewhere, change the credentials")
+    confirmed = True
+    for target in push_urls(workspace):
+        vis, why = visibility(target)
+        if vis == "PUBLIC":
+            raise Refused(f"the remote {shown(target)} is PUBLIC: a workspace holds the project's data; make it private "
+                          "first")
+        if vis != "PRIVATE" and not a.i_confirm_private:
+            raise Refused(f"the visibility of {shown(target)} could not be confirmed ({vis or why}); check it and, if it "
+                          "is private, push with --i-confirm-private")
+        confirmed = confirmed and vis == "PRIVATE"
     pending = unpushed(workspace)
     r = git(workspace, *PUSH)
     if r.returncode != 0:
-        raise Failed(f"git push: {(r.stderr or r.stdout).strip()}")
-    print(f"pushed {len(pending)} commit(s) of {branch(workspace)} to {url}"
-          + ("" if vis == "PRIVATE" else " (private by the user's confirmation)"))
+        raise Failed(shown(f"git push: {(r.stderr or r.stdout).strip()}"))
+    print(f"pushed {len(pending)} commit(s) of {branch(workspace)} to {', '.join(map(shown, push_urls(workspace)))}"
+          + ("" if confirmed else " (private by the user's confirmation)"))
     for c in pending:
         print(f"  {c}")
     return 0
@@ -428,7 +477,7 @@ def main(argv=None) -> int:
     except Refused as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 1
-    except (UsageError, FileNotFoundError) as e:
+    except (UsageError, FileNotFoundError, ProjectError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except (Failed, subprocess.TimeoutExpired) as e:

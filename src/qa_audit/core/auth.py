@@ -15,10 +15,12 @@ from urllib.parse import urljoin, urlsplit
 
 METHODS = ("form", "manual", "storage-state")
 LOGIN_METHODS = ("form", "manual")          # how a session is created (storage-state: auth.login_method)
-PLANNED_METHODS: dict[str, str] = {}
 HIDDEN_INPUT_CSS = "input[type=password]"
 SESSIONS_GITIGNORE = "# saved browser sessions (qa-audit login): live cookies, never commit\n*\n"
 MIN_REDACTED_COOKIE = 6                     # shorter cookie values ("1", "en") would redact ordinary text
+MIN_REDACTED_FIELD = 6                      # the same for the test data of listed forms (fields_env)
+TEXT_KEYS = ("login_url", "success_url", "success_selector", "expired_url", "username_env", "pass_env",
+             "username_selector", "pass_selector", "submit_selector", "state_file")
 
 
 class AuthError(RuntimeError):
@@ -73,6 +75,7 @@ def git_work_tree(path: str) -> str | None:
 
 
 def _inside(path: str, folder: str) -> bool:
+    folder = os.path.expanduser(folder)
     try:
         return os.path.commonpath([os.path.abspath(path), os.path.abspath(folder)]) == os.path.abspath(folder)
     except ValueError:        # different drives on Windows
@@ -130,14 +133,25 @@ def delete_sessions(root: str, host: str) -> list[str]:
 
 
 def state_cookies(path: str) -> dict[str, str]:
-    """{"cookie:NAME": value} of a saved state, for the redactor (values shorter than 6 characters skipped)."""
+    """{"cookie:NAME": value} of a saved state, for the redactor (values shorter than 6 characters skipped). A second
+    cookie with the same name (another domain or path) is "cookie:NAME#2"."""
     try:
         with open(path, encoding="utf-8") as f:
             state = json.load(f)
     except (OSError, ValueError):
         return {}
-    return {f"cookie:{c.get('name')}": str(c["value"]) for c in state.get("cookies") or []
-            if len(str(c.get("value") or "")) >= MIN_REDACTED_COOKIE}
+    out: dict[str, str] = {}
+    for c in state.get("cookies") or []:
+        value = str(c.get("value") or "")
+        if len(value) < MIN_REDACTED_COOKIE or value in out.values():
+            continue
+        key = name = f"cookie:{c.get('name')}"
+        n = 1
+        while key in out:
+            n += 1
+            key = f"{name}#{n}"
+        out[key] = value
+    return out
 
 
 def state_age(path: str) -> str:
@@ -157,11 +171,17 @@ def validate(cfg: dict, environ=None, target: str | None = None, mode: str = "au
     env = os.environ if environ is None else environ
     if not isinstance(a, dict):
         return ["auth must be a mapping (docs/qa-audit.md §20)"]
-    problems = []
+    problems = [f"auth.{k} must be text" for k in TEXT_KEYS if a.get(k) is not None and not isinstance(a[k], str)]
+    if problems:
+        return problems
+    login_url = a.get("login_url") or ""
+    try:
+        login_url = absolute(login_url, target) if target and login_url else login_url
+        _ = urlsplit(login_url).port
+    except ValueError:
+        return ["auth.login_url is not a valid URL"]
     method = a.get("method")
-    if method in PLANNED_METHODS:
-        problems.append(f"auth.method {method!r} is not available yet (planned: {PLANNED_METHODS[method]})")
-    elif method not in METHODS:
+    if method not in METHODS:
         problems.append(f"auth.method must be one of {', '.join(METHODS)}")
     if mode == "login" and method != "storage-state":
         problems.append("qa-audit login saves a session for auth.method storage-state (docs/qa-audit.md §20.1)")
@@ -187,7 +207,7 @@ def validate(cfg: dict, environ=None, target: str | None = None, mode: str = "au
             except re.error as e:
                 problems.append(f"auth.{key}: invalid regular expression: {e}")
     if (a.get("success_url") and a.get("login_url") and not problems
-            and re.search(a["success_url"], a["login_url"])):
+            and re.search(a["success_url"], login_url)):
         problems.append("auth.success_url also matches login_url: a failed login would look like a success")
     if method == "form" or (method == "storage-state" and how == "form" and mode == "login"):
         if not a.get("login_url"):
@@ -207,11 +227,15 @@ def validate(cfg: dict, environ=None, target: str | None = None, mode: str = "au
 
 
 def secrets(cfg: dict, environ=None, target: str | None = None) -> dict[str, str]:
-    """{name: value} for the redactor: the credentials from the environment and, with storage-state, the saved
-    session's cookie values."""
+    """{name: value} for the redactor: the credentials from the environment, the environment values of listed forms
+    (fields_env) and, with storage-state, the saved session's cookie values."""
     a = cfg.get("auth") or {}
     env = os.environ if environ is None else environ
     out = {a[k]: env[a[k]] for k in ("username_env", "pass_env") if a.get(k) and env.get(a[k])}
+    for form in ((cfg.get("modules") or {}).get("functional") or {}).get("forms") or []:
+        for name in (form.get("fields_env") or {}).values():
+            if len(env.get(name) or "") >= MIN_REDACTED_FIELD:
+                out[name] = env[name]
     if a.get("method") == "storage-state" and target:
         out.update(state_cookies(state_path(cfg, target)))
     return out
@@ -229,13 +253,21 @@ def expired_pattern(cfg: dict, target: str) -> re.Pattern | None:
     if a.get("expired_url"):
         return re.compile(a["expired_url"])
     if a.get("login_url"):
-        path = urlsplit(absolute(a["login_url"], target)).path
-        return re.compile(re.escape(path) + r"(\?|$)")
+        from ..browser.session import origin, url_host
+
+        # the login page itself, never a page whose path only ends the same way. A login on the audited site is
+        # compared by path: the site may have moved to https:// or www on the first page
+        login = urlsplit(absolute(a["login_url"], target))
+        own = origin(login.geturl()) == origin(target)
+        host = r"[^/?#]+" if own else re.escape(url_host(login)) + r"(:\d+)?"
+        return re.compile(rf"^https?://{host}{re.escape(login.path.rstrip('/'))}/?(\?|$)")
     return None
 
 
 def login(session, cfg: dict, target: str, progress=None, environ=None) -> str:
     """Log in in the session's context; returns a one-line description. AuthError when it fails."""
+    from playwright.sync_api import Error as PWError
+
     a = cfg["auth"]
     env = os.environ if environ is None else environ
     progress = progress or (lambda event, **data: None)
@@ -243,7 +275,14 @@ def login(session, cfg: dict, target: str, progress=None, environ=None) -> str:
     page = session.new_page()
     try:
         url = absolute(a.get("login_url") or target, target)
-        page.goto(url, wait_until="load")
+        try:
+            page.goto(url, wait_until="load")
+        except PWError as e:
+            raise AuthError(f"could not open the login page: {str(e).splitlines()[0]}") from e
+        if a.get("success_url") and not a.get("success_selector") and re.search(a["success_url"], page.url):
+            raise AuthError("auth.success_url already matches the page that opens before anyone logs in "
+                            f"({urlsplit(page.url).path or '/'}), so it cannot confirm the login: use "
+                            "auth.success_selector, or a success_url that only the logged-in page matches")
         if how == "form":
             _fill_and_submit(page, a, env)
             timeout = int(cfg["browser"]["timeout_ms"])

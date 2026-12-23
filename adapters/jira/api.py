@@ -127,7 +127,8 @@ class JiraApi:
         client = self.ctx.client(self.xray_base)
         body = {"client_id": self.ctx.secret("xray.client_id_var"),
                 "client_secret": self.ctx.secret("xray.client_secret_var")}
-        resp = client.post(XRAY_AUTH, json_body=body, read=True)   # changes nothing in the tracker
+        # changes nothing in the tracker; the answer is the token, so --record never saves it
+        resp = client.post(XRAY_AUTH, json_body=body, read=True, sensitive=True)
         try:
             token = resp.json()
         except ValueError:
@@ -147,8 +148,8 @@ class JiraApi:
             if token:
                 body["nextPageToken"] = token
             data = self.jira.post(SEARCH, json_body=body, read=True).json() or {}
-            nxt = None if (data.get("isLast", True) or first_page_only) else data.get("nextPageToken")
-            return data.get("issues") or [], nxt
+            # the token decides, not `isLast`: without it a missing flag would end the search at the first page
+            return data.get("issues") or [], None if first_page_only else data.get("nextPageToken")
 
         return paginate_token(fetch)
 
@@ -207,9 +208,12 @@ class JiraApi:
         self.jira.request("PUT", f"/rest/api/3/issue/{urllib.parse.quote(key)}", json_body={"fields": fields})
 
     def comments(self, key: str) -> list:
-        data = self.jira.get(f"/rest/api/3/issue/{urllib.parse.quote(key)}/comment",
-                             params={"maxResults": 100, "orderBy": "-created"}).json() or {}
-        return data.get("comments") or []
+        def fetch(start, limit):
+            params = {"startAt": start or None, "maxResults": limit, "orderBy": "-created"}
+            data = self.jira.get(f"/rest/api/3/issue/{urllib.parse.quote(key)}/comment", params=params).json() or {}
+            return data.get("comments") or [], data.get("total")
+
+        return paginate_offset(fetch, PAGE)
 
     def add_comment(self, key: str, body: dict) -> dict:
         return self.jira.post(f"/rest/api/3/issue/{urllib.parse.quote(key)}/comment", json_body={"body": body}).json()

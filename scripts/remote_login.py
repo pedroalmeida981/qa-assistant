@@ -12,14 +12,16 @@ pastes it as a comment, the runner opens it on the emulator and deletes the comm
   with what to paste and the time limit.
 - wait: polls the issue's comments every --interval seconds for up to ci.login.timeout_minutes. Only a comment by
   that user with a URL whose host is one of environments or ci.login.hosts (or a subdomain of one) counts: the URL
-  is masked in the Actions log (::add-mask::), opened on the device in-process (device.py's open_link: on no
-  command line of this computer), the comment is DELETED, the issue closed, and — with ci.login.screen_text — the
+  is masked in the Actions log (::add-mask::), opened on the device (device.py's open_link, called in-process: an
+  argument of `adb` only while the link opens), the comment is DELETED, the issue closed, and — with ci.login.screen_text — the
   app is checked to have left the login screen. Any other comment is ignored and reported (who, never its text).
-  No link in time: the issue is closed saying so, exit 3, and the batch is Blocked (login), never failed.
+  No link in time: the issue is closed saying so, exit 3, and the batch is Blocked (login), never failed. A reading of
+  GitHub that fails is tried again until the time limit; a comment or an issue that GitHub does not let delete or close
+  is said, to do by hand, and does not change the login's result.
 - The device: --serial, else $QA_MOBILE_SERIAL (the runner's emulator, plan 11.8), else mobile.serial, else the only
   one connected; the input likewise from $QA_MOBILE_INPUT (device.py's configuration, common.mobile_target).
 - The URL never reaches a file, a log line, an issue comment nor the pull request. The run id is $GITHUB_RUN_ID on a
-  runner. The GitHub API goes through `gh api` (one function; the tests replace it with a fake GitHub).
+  runner, else the day (`local-<date>`: one login at a time on a computer). The GitHub API goes through `gh api` (one function; the tests replace it with a fake GitHub).
 
 Exit codes: 0 logged in (or ci.login.mode none: nothing to do) · 2 usage or configuration · 3 Blocked (login): the
 helper flow failed, no link in time, the link was not opened, the app still shows the login screen, GitHub out of
@@ -45,13 +47,15 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import device as dv
 import run_mobile
+from common import ProjectError, read_project
 from common import monotonic as now
-from common import read_project
 from workspace_build import UsageError as BuildUsage
 from workspace_build import repository
 
 TITLE = "Login needed — {run_id}"
 LIST_TRIES, LIST_PAUSE_S = 6, 5
+DELETE_TRIES = 3
+PUNCTUATION = ".,;:!?"
 URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
 SCREEN_WAIT_S, SCREEN_POLL_S = 60, 5
 
@@ -62,6 +66,9 @@ class UsageError(Exception):
 
 class Blocked(Exception):
     """The login could not be done (code 3): the batch is Blocked (login)."""
+
+
+GITHUB_FAILED = (Blocked, subprocess.TimeoutExpired, ValueError)       # ValueError: an answer that is not JSON
 
 
 # --- the doors to the outside (the tests replace them) ----------------------------------------------------------
@@ -88,9 +95,13 @@ def pause(s: float) -> None:
 def configuration(workspace: str, run_id: str | None) -> dict:
     try:
         proj = read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     login = ((proj.get("ci") or {}).get("login") or {}) if isinstance(proj.get("ci"), dict) else {}
+    try:
+        timeout_s = int(login.get("timeout_minutes") or 30) * 60
+    except (AttributeError, TypeError, ValueError):
+        raise UsageError("ci.login must be a map, with timeout_minutes in whole minutes") from None
     mode = login.get("mode", "none")
     try:
         slug = repository(workspace)
@@ -98,21 +109,29 @@ def configuration(workspace: str, run_id: str | None) -> dict:
         raise UsageError(str(e)) from None
     hosts = {urlsplit(str(u)).hostname for u in (proj.get("environments") or {}).values() if u}
     hosts |= {str(h).lower() for h in login.get("hosts") or []}
-    return {"mode": mode, "flow": login.get("flow"), "timeout_s": int(login.get("timeout_minutes") or 30) * 60,
+    return {"mode": mode, "flow": login.get("flow"), "timeout_s": timeout_s,
             "screen_text": login.get("screen_text") or "", "user": str(login.get("user") or slug.split("/")[-2]),
             "hosts": sorted(h.lower() for h in hosts if h), "slug": slug,
-            "run_id": run_id or os.environ.get("GITHUB_RUN_ID") or datetime.now().strftime("local-%Y%m%d%H%M")}
+            "run_id": run_id or os.environ.get("GITHUB_RUN_ID") or datetime.now().strftime("local-%Y%m%d")}
 
 
 def allowed(url: str, hosts: list[str]) -> bool:
-    host = (urlsplit(dv.unwrap(url)).hostname or "").lower()
+    try:
+        host = (urlsplit(dv.unwrap(url)).hostname or "").lower()
+    except ValueError:                  # a malformed URL is not a link of the project
+        return False
     return bool(host) and any(host == h or host.endswith("." + h) for h in hosts)
 
 
 def link_in(body: str, hosts: list[str]) -> str | None:
     """The first URL of the comment whose host is allowed (a markdown link counts by its target)."""
     for m in URL.finditer(body or ""):
-        url = m.group(0).rstrip(".,;:!?*_")
+        url = m.group(0).rstrip(PUNCTUATION)
+        # markdown emphasis around the URL (_url_, **url**) is not part of it; a "_" of its own is: a token may end so
+        marks = re.search(r"[*_]*$", (body or "")[:m.start()]).group(0)[::-1]
+        if marks and url.endswith(marks):
+            url = url[:-len(marks)].rstrip(PUNCTUATION)
+        url = url.rstrip("*").rstrip(PUNCTUATION)           # `**Link: url**`: no link ends in "*"
         if allowed(url, hosts):
             return url
     return None
@@ -190,9 +209,36 @@ def cmd_request(workspace: str, cfg: dict, a) -> int:
 
 # --- wait -------------------------------------------------------------------------------------------------------
 
-def close(cfg: dict, number: int, note: str) -> None:
-    gh_api("POST", f"repos/{cfg['slug']}/issues/{number}/comments", {"body": note})
-    gh_api("PATCH", f"repos/{cfg['slug']}/issues/{number}", {"state": "closed"})
+def close(cfg: dict, number: int, note: str) -> bool:
+    """Says how the login ended and closes the issue. A GitHub that fails is only said: the login's result stands."""
+    try:
+        os.remove(issue_file(cfg))
+    except OSError:
+        pass
+    try:
+        gh_api("POST", f"repos/{cfg['slug']}/issues/{number}/comments", {"body": note})
+        gh_api("PATCH", f"repos/{cfg['slug']}/issues/{number}", {"state": "closed"})
+    except GITHUB_FAILED as e:
+        print(f"warning: issue #{number} could not be closed ({e}): close it by hand", file=sys.stderr, flush=True)
+        return False
+    return True
+
+
+def delete_comment(cfg: dict, comment: int) -> str:
+    """The comment holds a credential: tried DELETE_TRIES times, then said for the person to do it. Returns the
+    sentence for the issue."""
+    for attempt in range(DELETE_TRIES):
+        try:
+            gh_api("DELETE", f"repos/{cfg['slug']}/issues/comments/{comment}")
+            print("comment with the link: deleted", flush=True)
+            return "The comment was deleted."
+        except GITHUB_FAILED as e:
+            if attempt == DELETE_TRIES - 1:
+                print(f"warning: the comment with the link could not be deleted ({e}): delete it by hand", file=sys.stderr,
+                      flush=True)
+            else:
+                pause(LIST_PAUSE_S)
+    return "The comment with the link could not be deleted: delete it by hand."
 
 
 def login_screen_left(dcfg: dict, serial: str, text: str) -> bool:
@@ -201,7 +247,8 @@ def login_screen_left(dcfg: dict, serial: str, text: str) -> bool:
     while True:
         try:
             nodes = dv.read_screen(dcfg, serial)
-            if not any(text.casefold() in n.text.casefold() for n in nodes):
+            # a screen with no text yet (a splash, a blank page) shows nothing about the login
+            if nodes and not any(text.casefold() in n.text.casefold() for n in nodes):
                 return True
         except dv.NoTarget:
             pass   # the browser may still be in front while it hands the link to the app
@@ -228,11 +275,33 @@ def cmd_wait(workspace: str, cfg: dict, a) -> int:
     number = issue_number(cfg)
     if number is None:
         raise UsageError(f"no open issue \"{TITLE.format(run_id=cfg['run_id'])}\": run `request` first")
+    ended: list[str] = []           # the note of the exit that already closed the issue
+    try:
+        return wait_for_link(workspace, cfg, a, number, ended)
+    finally:
+        if not ended:               # any other exit: nobody is waiting for a link any more
+            close(cfg, number, "The run stopped before the login was done (see its log). Start the run again for a new "
+                               "link.")
+
+
+def wait_for_link(workspace: str, cfg: dict, a, number: int, ended: list[str]) -> int:
+    def end(note: str) -> None:
+        ended.append(note)
+        close(cfg, number, note)
+
+    unread = ""
     seen, reported = set(), set()
     begin = now()
     print(f"issue #{number}: waiting up to {cfg['timeout_s'] // 60} min for a link by @{cfg['user']}", flush=True)
     while True:
-        comments = gh_api("GET", f"repos/{cfg['slug']}/issues/{number}/comments?per_page=100") or []
+        try:
+            comments = gh_api("GET", f"repos/{cfg['slug']}/issues/{number}/comments?per_page=100") or []
+            unread = ""
+        except GITHUB_FAILED as e:              # a moment without GitHub does not end a wait of minutes
+            comments = []
+            if not unread:
+                print(f"the comments could not be read ({e}): trying again until the time limit", flush=True)
+            unread = "; the last readings of GitHub failed"
         for c in comments:
             if c["id"] in seen:
                 continue
@@ -256,15 +325,13 @@ def cmd_wait(workspace: str, cfg: dict, a) -> int:
             except Blocked as e:
                 failure = e
             finally:
-                gh_api("DELETE", f"repos/{cfg['slug']}/issues/comments/{c['id']}")   # the link is a credential
-                print("comment with the link: deleted", flush=True)
+                deleted = delete_comment(cfg, c["id"])
             if failure:
-                close(cfg, number, "The link could not be opened on the emulator (see the run's log); the comment "
-                                   "was deleted. Start the run again for a new link.")
+                end(f"The link could not be opened on the emulator (see the run's log). {deleted} Start the run again "
+                    "for a new link.")
                 raise failure
-            close(cfg, number, f"Link received from @{login} and opened on the emulator ({host}); the comment was "
-                               "deleted.")
-            print(f"{host}: opened; issue #{number} closed")
+            end(f"Link received from @{login} and opened on the emulator ({host}). {deleted}")
+            print(f"{host}: opened")
             if not cfg["screen_text"]:
                 print("login screen: not checked (ci.login.screen_text not set)")
                 return 0
@@ -275,9 +342,9 @@ def cmd_wait(workspace: str, cfg: dict, a) -> int:
             print("login screen: left")
             return 0
         if now() - begin >= cfg["timeout_s"]:
-            close(cfg, number, f"No link received in {cfg['timeout_s'] // 60} minutes: the batch is Blocked "
-                               "(login). Start the run again when you can answer.")
-            raise Blocked(f"no link by @{cfg['user']} in {cfg['timeout_s'] // 60} minutes")
+            end(f"No link received in {cfg['timeout_s'] // 60} minutes: the batch is Blocked (login). Start the run again "
+                "when you can answer.")
+            raise Blocked(f"no link by @{cfg['user']} in {cfg['timeout_s'] // 60} minutes{unread}")
         pause(a.interval)
 
 

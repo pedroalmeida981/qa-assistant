@@ -106,5 +106,39 @@ class Collect(unittest.TestCase):
         self.assertIn("unavailable (TimeoutError)", sitemap.collect(broken, [SITE + "/sitemap.xml"], SITE)[1])
 
 
+class Malformed(unittest.TestCase):
+    """A broken sitemap is recorded and never stops the audit (§5.1 point 4)."""
+
+    def test_an_unusable_encoding_is_a_reason_not_a_crash(self):
+        for name in ("shift_jis", "gb2312", "no-such-encoding"):
+            body = f'<?xml version="1.0" encoding="{name}"?><urlset/>'.encode()
+            with self.subTest(encoding=name), self.assertRaisesRegex(sitemap.SitemapError, "not XML"):
+                sitemap.parse(body)
+
+    def test_a_doctype_in_utf16_is_refused_too(self):
+        bomb = ('<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE urlset [<!ENTITY a "xxxxxxxxxx">]>'
+                "<urlset><url><loc>/&a;&a;&a;</loc></url></urlset>").encode("utf-16")
+        with self.assertRaisesRegex(sitemap.SitemapError, "refused"):
+            sitemap.parse(bomb)
+        plain = '<?xml version="1.0" encoding="UTF-16"?><urlset><url><loc>/a</loc></url></urlset>'.encode("utf-16")
+        self.assertEqual(sitemap.parse(plain), ("urlset", ["/a"]))
+
+    def test_one_bad_address_is_skipped_and_the_others_are_read(self):
+        bad = ("http://[::1/x", SITE + ":port/x")
+        fetch, asked = fetcher({SITE + "/sitemap.xml": index(bad[0], SITE + "/s1.xml"),
+                                SITE + "/s1.xml": urlset(SITE + "/a", *bad, SITE + "/b")})
+        urls, status, skipped = sitemap.collect(fetch, [SITE + "/sitemap.xml", bad[0], bad[1]], SITE)
+        self.assertEqual(urls, [SITE + "/a", SITE + "/b"])
+        self.assertTrue(status.startswith("read: 2 URLs"), status)
+        self.assertEqual(asked, [SITE + "/sitemap.xml", SITE + "/s1.xml"])
+        self.assertEqual({s["reason"] for s in skipped}, {"not a valid URL"})
+        self.assertEqual(len(skipped), 5)
+
+    def test_a_redirect_out_of_the_origin_is_named_even_when_it_was_not_followed(self):
+        def stopped(url):
+            return 302, "https://cdn.example/sitemap.xml", b""
+        self.assertIn("redirected outside", sitemap.collect(stopped, [SITE + "/sitemap.xml"], SITE)[1])
+
+
 if __name__ == "__main__":
     unittest.main()

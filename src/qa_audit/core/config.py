@@ -89,6 +89,8 @@ class ConfigError(ValueError):
 def deep_merge(base: dict, over: dict) -> dict:
     out = copy.deepcopy(base)
     for k, v in (over or {}).items():
+        if v is None and isinstance(out.get(k), dict):
+            continue                   # a section whose lines are all commented out: the defaults stay
         if isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = deep_merge(out[k], v)
         else:
@@ -119,8 +121,15 @@ def load_file(path: str) -> dict:
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = yaml.safe_load(f) or {}
-    except yaml.YAMLError as e:
-        raise ConfigError(f"{path}: invalid YAML: {e}") from e
+    except OSError as e:
+        raise ConfigError(f"{path}: cannot be read: {e.strerror or e}") from e
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path}: the file is not UTF-8 text; save it with UTF-8 encoding") from e
+    except (yaml.YAMLError, ValueError) as e:      # ValueError: e.g. a date that does not exist
+        # where and why, never the line itself: it can hold a secret
+        mark = getattr(e, "problem_mark", None)
+        why = getattr(e, "problem", None) or (str(e) if not isinstance(e, yaml.YAMLError) else "syntax error")
+        raise ConfigError(f"{path}: invalid YAML" + (f" at line {mark.line + 1}" if mark else "") + f": {why}") from None
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: the configuration must be a mapping")
     secrets = find_literal_secrets(data)
@@ -132,9 +141,21 @@ def load_file(path: str) -> dict:
 
 def validate_url(url: str) -> str:
     """The target URL, normalized (no fragment). ConfigError if it is not http(s) with a host."""
-    parts = urlsplit((url or "").strip())
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ConfigError(f"invalid target URL {url!r}: expected http:// or https:// with a host")
+    try:
+        parts = urlsplit((url or "").strip())
+        if "@" in parts.netloc:
+            raise ConfigError("the target URL carries a user name or password: remove it (the engine would print it "
+                              "in the reports and never use it); a login is configured under auth: "
+                              "(docs/qa-audit.md §20)")
+        _ = parts.port                  # read here: a bad port only fails when it is asked for
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ConfigError:
+        raise
+    except ValueError:                  # a port that is no number, a broken IPv6 address
+        valid = False
+    if not valid:
+        shown = repr(url) if "@" not in (url or "") else "(not shown: it may carry a password)"
+        raise ConfigError(f"invalid target URL {shown}: expected http:// or https:// with a host")
     return parts._replace(fragment="").geturl()
 
 
@@ -152,25 +173,57 @@ def build(file_path: str | None = None, overrides: dict | None = None, module_de
     if file_path:
         cfg = deep_merge(cfg, load_file(file_path))
     cfg = deep_merge(cfg, overrides or {})
+    for section, key in (("browser", "timeout_ms"), ("evidence", "max_element_screenshots")):
+        value = cfg[section].get(key) if isinstance(cfg[section], dict) else None
+        if isinstance(value, str) and value.strip().isdecimal():
+            cfg[section][key] = int(value)            # "30000" in quotes
     validate(cfg)
     return cfg
 
 
+def _number(value, low: int = 0) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= low
+
+
+def _valid_address(text: str) -> bool:
+    try:
+        _ = urlsplit(text).port
+        return True
+    except ValueError:
+        return False
+
+
 def validate(cfg: dict) -> None:
-    problems = []
+    sections = [k for k, v in DEFAULTS.items() if isinstance(v, dict)]
+    problems = [f"{k} must be a mapping of options" for k in sections if not isinstance(cfg.get(k), dict)]
+    if not problems:
+        problems = [f"modules.{k} must be a mapping of options" for k, v in cfg["modules"].items()
+                    if v is not None and not isinstance(v, dict)]
+    if problems:
+        raise ConfigError("; ".join(problems))
     b, c, e, o = cfg["browser"], cfg["crawl"], cfg["evidence"], cfg["output"]
     try:
         engines(cfg)
     except ValueError as ex:
         problems.append(str(ex))
-    vp = b.get("viewport") or {}
-    if not (isinstance(vp.get("width"), int) and isinstance(vp.get("height"), int)):
-        problems.append("browser.viewport needs integer width and height")
+    vp = b.get("viewport")
+    if not (isinstance(vp, dict) and isinstance(vp.get("width"), int) and isinstance(vp.get("height"), int)):
+        problems.append("browser.viewport needs integer width and height, e.g. {width: 1440, height: 900}")
+    if not _number(b.get("timeout_ms")):
+        problems.append("browser.timeout_ms must be a number of milliseconds, e.g. 30000")
+    if b.get("device") is not None and not isinstance(b["device"], str):
+        problems.append("browser.device must be the name of a Playwright device")
+    if not _number(e.get("max_element_screenshots")):
+        problems.append("evidence.max_element_screenshots must be a number >= 0")
+    if not isinstance(o.get("directory"), str) or not o["directory"]:
+        problems.append("output.directory must be a folder")
     for key, lo in (("max_pages", 1), ("max_depth", 0), ("delay_ms", 0)):
         if not isinstance(c.get(key), int) or c[key] < lo:
             problems.append(f"crawl.{key} must be an integer >= {lo}")
     if not isinstance(c.get("exclude"), list):
         problems.append("crawl.exclude must be a list of regular expressions")
+    elif not all(isinstance(x, str) for x in c["exclude"]):
+        problems.append("crawl.exclude: each regular expression must be text (put a number in quotes)")
     else:
         for pat in c["exclude"]:
             try:
@@ -179,6 +232,8 @@ def validate(cfg: dict) -> None:
                 problems.append(f"crawl.exclude: invalid regular expression {pat!r}: {ex}")
     if not isinstance(c.get("pages"), list) or not all(isinstance(x, str) and x for x in c["pages"]):
         problems.append("crawl.pages must be a list of URLs or paths")
+    else:
+        problems += [f"crawl.pages: {x!r} is not a valid URL" for x in c["pages"] if not _valid_address(x)]
     if not isinstance(c.get("follow_links"), bool):
         problems.append("crawl.follow_links must be true or false")
     if not isinstance(c.get("audit_error_pages"), bool):
@@ -189,7 +244,10 @@ def validate(cfg: dict) -> None:
         problems.append(f"evidence.screenshots must be one of {', '.join(SCREENSHOT_MODES)}")
     if str(e.get("trace")) not in TRACE_MODES:
         problems.append(f"evidence.trace must be one of {', '.join(TRACE_MODES)}")
-    bad = [f for f in o.get("formats") or [] if f not in REPORT_FORMATS]
+    formats = o.get("formats")
+    bad = [str(f) for f in formats if f not in REPORT_FORMATS] if isinstance(formats, list) else []
+    if not isinstance(formats, list):
+        problems.append(f"output.formats must be a list (available: {', '.join(REPORT_FORMATS)})")
     if bad:
         problems.append(f"output.formats: unknown {', '.join(bad)} (available: {', '.join(REPORT_FORMATS)})")
     if not isinstance((cfg.get("safety") or {}).get("allow_submit"), bool):

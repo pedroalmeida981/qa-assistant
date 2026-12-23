@@ -93,6 +93,36 @@ class Candidates(unittest.TestCase):
         self.assertEqual(r["result"], "to confirm")
         self.assertIn("observed build number unknown", r["reasons"])
 
+    def test_a_version_is_read_whole_with_its_v_and_up_to_four_parts(self):
+        self.assertEqual(one("Android 1.2.3.4 (56) on dev", observed="2.3.4 (56)")["result"], "differs")
+        self.assertEqual(one("Android 1.2.3.4 (56) on dev", observed="1.2.3.4 (56)")["result"], "matches")
+        r = one("Android v1.2.0 build 38 on dev", observed="1.2.0 (38)")
+        self.assertEqual((r["release"], r["build"], r["result"]), ("1.2.0", "38", "matches"))
+        self.assertEqual(one("Android v1.2.0 (38) on dev", observed="1.2.0 (38)")["result"], "matches")
+
+    def test_an_error_code_is_not_a_build_number(self):
+        for text in ("Android 1.0.0 on dev fails with error code 500", "Android 1.0.0 dev: código 500"):
+            self.assertIsNone(one(text)["build"], text)
+        self.assertEqual(one("Android 1.0.0 versionCode 38 on dev")["build"], "38")
+        # as device.py check prints it
+        self.assertEqual(bc.parse_observed("com.demoshop.app 1.4.0 (code 140)"), {"release": "1.4.0", "build": "140"})
+        self.assertEqual(one("Android 1.0.0 version code 38 on dev")["build"], "38")
+        self.assertEqual(one("Android 1.0.0 código de build 38 on dev")["build"], "38")
+
+    def test_a_messages_file_that_cannot_be_used_is_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "m.json")
+            for text in ("{", '{"text": "x"}', '["Android 1.0.0 (38)"]', None):
+                if text is None:
+                    os.remove(path)
+                else:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(text)
+                err = io.StringIO()
+                with self.subTest(text=text), contextlib.redirect_stderr(err):
+                    self.assertEqual(bc.main([path, "--observed", "1.0.0 (38)"]), 2)
+                    self.assertIn("m.json", err.getvalue())
+
     def test_cli_prints_a_line_per_candidate_and_json_on_request_and_touches_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "m.json")

@@ -286,5 +286,163 @@ class Audit(Base):
         self.assertEqual(sorted(os.walk(self.ws)), before)
 
 
+class Loaded(Base):
+    """What was not read, or not counted, is said: a total never looks complete when it is not (audit 23.12.2026)."""
+    def setUp(self):
+        super().setUp()
+        self.batch("batch_android_01", [item("TC-SHOP-001", "Pass", "2026-11-01T10:00")],
+                   run={"build": "1.0.0 (7)"})
+
+    def raw(self, name, data):
+        with open(os.path.join(self.ws, "runs", name), "wb") as f:
+            f.write(data)
+
+    def test_a_run_log_that_cannot_be_read_is_never_silent(self):
+        self.raw("batch_android_02.json", b'{"results": [{"tc": "TC-SHOP-002", "status": "Fail", "act')
+        self.raw("batch_android_03.json", '{"results": [{"tc": "TC-SHOP-003", "status": "Café"}]}'.encode("latin-1"))
+        found = qr.unreadable_logs(self.ws)
+        self.assertEqual([p for p, _ in found], ["runs/batch_android_02.json", "runs/batch_android_03.json"])
+        self.assertIn("not valid JSON (line 1, column", found[0][1])
+        self.assertIn("not UTF-8", found[1][1])
+        for args in (("audit",), ("audit", "--detail")):
+            code, out = self.run_(*args)
+            self.assertEqual(code, 1, out)
+            self.assertIn("FIX runs/batch_android_02.json", out)
+            self.assertNotIn("nothing to fix", out)
+        code, out = self.run_("totals")
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: 2 run log(s) cannot be read and are in none of these numbers", out)
+        self.assertEqual(self.run_("report", "--name", "x")[0], 1)
+        for kind in ("summary", "technical"):
+            with open(os.path.join(self.ws, "exports", f"x.{kind}.md"), encoding="utf-8") as f:
+                self.assertIn("runs/batch_android_02.json", f.read())
+        code, out = self.run_("totals", "--batch", "android_02")
+        self.assertEqual(code, 2)
+        self.assertIn("batch_android_02.json cannot be read", out)
+        self.assertEqual(self.run_("totals", "--batch", "android_01")[1].count("WARNING"), 0)
+
+    def test_a_json_file_that_is_not_a_run_log_is_still_skipped(self):
+        self.raw("devices.json", b'{"devices": []}')
+        self.raw("list.json", b"[1]")
+        self.assertEqual(qr.unreadable_logs(self.ws), [])
+        self.assertEqual(self.run_("audit")[0], 0)
+
+    def test_a_run_log_of_another_shape_is_named(self):
+        self.raw("batch_x.json", b"[]")
+        self.raw("y.json", b'{"results": 5}')
+        self.assertEqual([p for p, _ in qr.unreadable_logs(self.ws)], ["runs/batch_x.json", "runs/y.json"])
+        self.assertEqual(self.run_("audit")[0], 1)
+
+    def test_unreadable_logs_works_without_a_usable_project_file(self):
+        self.raw("batch_z.json", b"{")
+        os.remove(os.path.join(self.ws, "project.yaml"))
+        self.assertEqual([p for p, _ in qr.unreadable_logs(self.ws)], ["runs/batch_z.json"])
+
+    def test_items_with_no_case_are_said(self):
+        self.batch("batch_android_02", [item("TC-SHOP-002", "Pass", "2026-11-01T10:00"), {"status": "Fail"}, "x"],
+                   run={"build": "1.0.0 (7)"})
+        code, out = self.run_("audit")
+        self.assertEqual(code, 1)
+        self.assertIn("2 item(s) with no `tc`: in no total", out)
+
+    def test_since_keeps_the_application_of_an_execution_in_scope(self):
+        self.batch("batch_android_q", [item("TC-SHOP-005", "Question", "2026-12-02T10:00")])
+        self.batch("batch_android_b", [{"tc": "TC-SHOP-005", "status": "Blocked", "applies": "batch_android_q"}])
+        self.batch("batch_android_old", [{"tc": "TC-SHOP-001", "status": "Pass", "applies": "batch_android_01"}])
+        applied = {"batch_android_b": "applied to x.xlsx on 2026-12-03T08:00:00"}
+        with mock.patch.object(qr, "_applied_view", return_value=lambda name, run=None: applied.get(name)):
+            batches = qr.load_batches(self.ws, self.proj, since="2026-12-01")
+            android = qr.totals(self.ws, self.proj, batches)["platforms"]["android"]
+        self.assertEqual([b["name"] for b in batches], ["batch_android_b", "batch_android_q"])
+        self.assertEqual((android["cases"], android["current_applied"]), (1, 1))
+        self.assertIn("Blocked", android["applied_as"]["TC-SHOP-005"]["applied"])
+
+    def test_since_says_how_many_results_have_no_ts(self):
+        self.batch("batch_android_02", [{"tc": "TC-SHOP-002", "status": "Fail"}])
+        code, out = self.run_("totals", "--since", "2026-10-01")
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: 1 result(s) without ts are left out by --since", out)
+
+    def test_a_project_file_that_cannot_be_used_is_a_configuration_error(self):
+        for text in ("a: [b\nc: d", "- a\n- b\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            code, out = self.run_("audit")
+            self.assertEqual(code, 2, out)
+            self.assertIn("project.yaml", out)
+
+    def test_a_plan_that_is_not_a_map_of_cases_is_a_usage_error(self):
+        for text in ("- TC-SHOP-001\n", "cases: TC-SHOP-001\n", "cases: [2026-02-30]\n"):
+            with open(os.path.join(self.ws, "plan.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            code, out = self.run_("totals", "--plan", "plan.yaml")
+            self.assertEqual(code, 2, out)
+            self.assertIn("plan.yaml", out)
+
+
+class Honest(Base):
+    """The summary says what its scope holds, with no number rounded into a better one (audit 23.12.2026)."""
+    def plan(self, *cases):
+        with open(os.path.join(self.ws, "plan.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump({"cases": list(cases)}, f)
+        return "plan.yaml"
+
+    def summary(self, *args):
+        code, _ = self.run_("report", "--name", "s", *args)
+        with open(os.path.join(self.ws, "exports", "s.summary.md"), encoding="utf-8") as f:
+            return code, f.read()
+
+    def test_a_report_of_one_platform_audits_only_that_platform(self):
+        self.batch("batch_android_01", [item("TC-SHOP-001", "Pass", "2026-11-01T10:00")], run={"build": "1.0.0 (7)"})
+        self.batch("batch_ios_01", [item("TC-SHOP-002", "Question", "2026-11-01T10:00", evidence="evidence/b1/no.png")])
+        self.batch("batch_web_01", [item("TC-SHOP-003", "Question", "2026-11-01T10:00")])
+        code, text = self.summary("--platform", "android")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("batch_ios_01", text)
+        self.assertIn("0 named but missing", text)
+        self.assertIn("no known platform, so not in this report: batch_web_01", text)
+        self.assertEqual(self.summary("--platform", "ios")[0], 1)
+        self.assertEqual(self.summary()[0], 1)
+
+    def test_the_summary_says_planned_unknown_ambiguous_and_how_many_more(self):
+        self.batch("batch_android_01", [item(f"TC-{i:02}", "Pass", "2026-11-01T10:00") for i in range(12)])
+        self.batch("batch_android_02", [item("TC-00", "Fail", "2026-11-01T10:00")])
+        _, text = self.summary("--plan", self.plan("TC-00", "TC-98", "TC-99"))
+        self.assertIn("Planned: 3; with a result: 1; not run: 2 (TC-98, TC-99)", text)
+        self.assertIn("TC-09 … (+2)", text)
+        self.assertIn("same instant, different status, nothing says which is newer: TC-00", text)
+        with open(os.path.join(self.ws, CFG["file"]), "wb") as f:
+            f.write(b"not a workbook")
+        _, text = self.summary()
+        self.assertIn("application unknown: 12", text)
+
+    def test_a_planned_platform_with_no_result_lists_its_cases_as_not_run(self):
+        self.batch("batch_android_01", [item("TC-SHOP-001", "Pass", "2026-11-01T10:00")])
+        rel = self.plan("TC-SHOP-001", "TC-SHOP-002")
+        code, out = self.run_("totals", "--platform", "ios", "--plan", rel)
+        self.assertEqual(code, 0)
+        self.assertIn("## Platform: ios", out)
+        self.assertIn("Not run: TC-SHOP-001, TC-SHOP-002", out)
+        self.assertIn("not tested", self.summary("--platform", "ios", "--plan", rel)[1])
+        os.remove(os.path.join(self.ws, "runs", "batch_android_01.json"))
+        self.assertIn("not run: 2", self.run_("totals", "--plan", rel)[1])      # no result on any platform
+
+    def test_a_stale_application_never_hides_the_valid_one(self):
+        self.batch("batch_android_01", [item("TC-SHOP-001", "Pass", "2026-11-01T10:00")])
+        self.batch("batch_android_02", [item("TC-SHOP-001", "Question", "2026-11-02T10:00")])
+        self.batch("batch_android_03", [{"tc": "TC-SHOP-001", "status": "Fail", "applies": "batch_android_02"}])
+        self.batch("batch_android_04", [{"tc": "TC-SHOP-001", "status": "Pass", "applies": "batch_android_01"}])
+        view = {"batch_android_03": "applied to x.xlsx on 2026-11-03", "batch_android_04": "applied to x.xlsx on 2026-11-03"}
+        with mock.patch.object(qr, "_applied_view", return_value=lambda name, run=None: view.get(name)):
+            android = qr.totals(self.ws, self.proj, qr.load_batches(self.ws, self.proj))["platforms"]["android"]
+        self.assertEqual(android["current_applied"], 1)
+        self.assertNotIn("stale", android["applied_as"]["TC-SHOP-001"])
+        self.assertIn("batch_android_03", android["applied_as"]["TC-SHOP-001"]["applied"])
+
+    def test_a_percentage_is_100_or_0_only_when_it_is(self):
+        self.assertEqual([qr.percent(*x) for x in ((299, 300), (1, 300), (300, 300), (0, 300), (1, 3), (0, 0))],
+                         [">99%", "<1%", "100%", "0%", "33%", "n/a"])
+
+
 if __name__ == "__main__":
     unittest.main()

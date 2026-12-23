@@ -133,6 +133,78 @@ class IosOnly(Base):
         self.assertIn("the QA chooses excluded or a directed retest", out)
 
 
+class SeveralAndUnreadable(Base):
+    """Audit of 23.12.2026."""
+
+    def second(self):
+        """A second active quarantine (another bug) on the same case and context."""
+        self.quarantine_ios()
+        self.ok(q, "propose", "Q-2", "--bug", "9771", "--case", "TC-SHOP-002", "--platform", "ios", "--reason", "another",
+                "--exit", "a fix")
+        self.ok(q, "decide", "Q-2", "activate", "--decided-by", "QA", "--ref", "context.md §6")
+
+    def test_two_quarantines_on_one_case_accept_the_decision_under_either(self):
+        self.second()
+        for n, qid in enumerate(("Q-1", "Q-2")):
+            for kind in ("retest", "excluded"):
+                with self.subTest(qid=qid, kind=kind):
+                    name = f"batch_ios_{n}{kind}"
+                    cases = ["TC-SHOP-001"] + (["TC-SHOP-002"] if kind == "retest" else [])
+                    with open(os.path.join(self.ws, "batches", name + ".yaml"), "w", encoding="utf-8") as f:
+                        yaml.safe_dump({"cases": cases, kind: [{"case": "TC-SHOP-002", "quarantine": qid}]}, f)
+                    self.ok(q, "scope", "--platform", "ios", "--build", BUILD, "--environment", "test", "--plan",
+                            f"batches/{name}.yaml")
+                    self.ok(rl, "plan", name, f"batches/{name}.yaml")
+                    code, out = self.run_(rl, "add", name, "TC-SHOP-002", "Fail", "x", "--environment", "test",
+                                          "--build", BUILD)
+                    if kind == "retest":
+                        self.assertEqual(code, 0, out)
+                    else:
+                        self.assertEqual(code, 1, out)
+                        self.assertIn(f"left out of this batch by quarantine {qid}", out)
+
+    def test_two_quarantines_without_a_decision_are_both_named(self):
+        self.second()
+        plan = self.plan("batch_ios_x", ["TC-SHOP-002"])
+        code, out = self.run_(q, "scope", "--platform", "ios", "--build", BUILD, "--environment", "test", "--plan", plan)
+        self.assertEqual(code, 1)
+        self.assertIn("covered by quarantine Q-1 (bug 9770), Q-2 (bug 9771)", out)
+        self.ok(rl, "plan", "batch_ios_x", plan)
+        code, out = self.run_(rl, "add", "batch_ios_x", "TC-SHOP-002", "Fail", "x", "--environment", "test", "--build", BUILD)
+        self.assertEqual(code, 1)
+        self.assertIn("Q-1", out)
+        self.assertIn("Q-2", out)
+
+    def test_a_plan_or_a_project_that_cannot_be_read_is_a_usage_error(self):
+        self.quarantine_ios()
+        with open(os.path.join(self.ws, "batches", "bad.yaml"), "w", encoding="utf-8") as f:
+            f.write("cases: [TC-SHOP-001\n")
+        code, out = self.run_(q, "scope", "--platform", "ios", "--plan", "batches/bad.yaml")
+        self.assertEqual(code, 2, out)
+        self.assertIn("batches/bad.yaml", out)
+        with open(os.path.join(self.ws, "project.yaml"), "a", encoding="utf-8") as f:
+            f.write("a: b: c\n")
+        self.assertEqual(self.run_(q, "report")[0], 2)
+
+    def test_a_recorded_plan_that_can_no_longer_be_read_stops_the_next_result(self):
+        self.quarantine_ios()
+        plan = self.plan("batch_ios_y", ["TC-SHOP-001"], excluded=["TC-SHOP-002"])
+        self.ok(rl, "plan", "batch_ios_y", plan)
+        doc = rl.read_log(rl.run_log_path(self.ws, "batch_ios_y"))
+        with open(os.path.join(self.ws, "batches", "batch_ios_y.yaml"), "ab") as f:
+            f.write(b"# \xe7\n")
+        proj = rl.read_project(self.ws)
+        self.assertIn("cannot be read", q.case_gate(self.ws, proj, "batch_ios_y", doc, "TC-SHOP-002", BUILD, "test"))
+
+    def test_the_report_reads_the_run_logs_of_a_folder_with_glob_characters(self):
+        self.quarantine_ios()
+        self.result("batch_ios_z", "TC-SHOP-001", "Pass")
+        ws = os.path.join(os.path.dirname(self.ws), os.path.basename(self.ws) + " [demo]")
+        shutil.copytree(self.ws, ws)
+        self.addCleanup(shutil.rmtree, ws, True)
+        self.assertEqual(q.report(ws)["batches"], 1)
+
+
 class LeftOut(Base):
     def test_a_case_left_out_is_reported_with_its_reason_and_bug_and_never_as_pass(self):
         self.quarantine_ios()
