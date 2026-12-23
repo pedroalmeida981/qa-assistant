@@ -31,7 +31,7 @@
 | 3 | New technique modules: API, accessibility, mobile | Done |
 | 4 | The framework's own CI | Done |
 | 5 | Interface: progress dashboard per workspace | Done |
-| 6 | Portfolio: README, demo, decision on the repository's visibility | Done (the repository public by the user's decision, 20.10.2026; private before) |
+| 6 | Portfolio: README, demo, decision on the repository's visibility | Done (public by the user's decision from 20.10.2026; private again since 23.12.2026) |
 | 7 | Closing: CI on Linux, pilot, real golden, protected history, fixed versions, reproducible demo, scope decisions, v1.0 | Done: **v1.0** (25.09.2026) |
 | 8 | `qa-audit`: automated audit engine alongside the workspace layer (`docs/qa-audit.md`); and the translation (8.11) | 8.0–8.10 done (8.10 login merged 26.09.2026; `/audit-accessibility` on `qa-audit` and `tools/a11y/` retired, 26.09.2026); 8.12 saved sessions, 8.13 sitemap discovery and 8.14 several engines in one run, 8.15 `qa-audit check` and 8.16 fixes from the first real use done (26.09.2026); 8.17 (focus visibility decided by pixels) done (26.09.2026); 8.11 (everything in English) done (27.09.2026) |
 | 9 | Conversational apps on a device and portable workspaces: drive an Android device/emulator from the framework, and clone a project's workspace on any computer and keep testing | Done (28.09.2026) |
@@ -2088,6 +2088,7 @@ below; what a user notices is in `CHANGELOG.md`.
 
 | Date | Change |
 |---|---|
+| 2026-12-23 | The repository made private again by the user; the texts that called it public corrected. |
 | 2026-12-23 | Phase 23: audit and hardening of the whole framework, 23.1–23.9 done with fictional fixtures; merged in PR #80. |
 | 2026-12-17 | 22.7: removing a worktree made the audit report kept captures as missing (absolute paths in the run log). |
 | 2026-12-17 | Phase 22 registered; 22.1–22.6 done with fictional fixtures. |

@@ -52,7 +52,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # the framework: the public repository by default (no token needed); a private fork sets the variable and the secret
+  # the framework: private, so the QA_ASSISTANT_TOKEN secret is needed; a fork also sets the variable
   QA_REPOSITORY: ${{ vars.QA_ASSISTANT_REPOSITORY || 'palmeida98/qa-assistant' }}
   QA_REF: ${{ vars.QA_ASSISTANT_REF || 'main' }}
 

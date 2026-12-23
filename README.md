@@ -69,8 +69,8 @@ flowchart TB
 
 ## Try it in five minutes
 
-You need `git` and Python 3.12 or later. Nothing here touches a real system: it works on a temporary copy of a fictional
-workspace ([`examples/demo`](examples/demo), a shop on public practice sites).
+You need access to this repository, `git` and Python 3.12 or later. Nothing here touches a real system: it works on a
+temporary copy of a fictional workspace ([`examples/demo`](examples/demo), a shop on public practice sites).
 
 ```bash
 git clone https://github.com/palmeida98/qa-assistant.git && cd qa-assistant
@@ -236,7 +236,7 @@ Details: [tracker validation](docs/tracker-validation.md) · [CI](docs/ci.md) ·
 ## Repository layout
 
 ```text
-qa-assistant/              this repository (public, no client data)
+qa-assistant/              this repository (no client data)
   .claude/skills/          the nine skills
   scripts/                 the tested scripts the skills call
   adapters/                Excel, Jira/Xray and Azure DevOps writers (dry run first) and the ticket readers
@@ -267,5 +267,5 @@ python -m unittest discover -s tests
 
 Designed and built by [Pedro Almeida](https://github.com/palmeida98), with Claude Code as the coding agent.
 
-Proprietary: publicly viewable for demonstration, not open source ([LICENSE](LICENSE)). Real projects, credentials,
+Private and proprietary, all rights reserved ([LICENSE](LICENSE)). Real projects, credentials,
 evidence and results live in private workspaces, never in this repository.
