@@ -17,8 +17,8 @@ every value comes from the workspace's `project.yaml` (`ci:` and `mobile:`). The
 - **GitHub Actions**: GitHub-hosted **standard** runners only (`ubuntu-24.04`); a larger runner is refused by
   `validate_project.py` and by the workflow (larger runners are always paid). A private repository on the Free plan has
   2 000 Linux minutes a month, shared by all the user's private repositories, and each job is rounded up to the
-  minute. The minutes are shared with any other private repository's CI too. `qa-assistant` is public since 20.10.2026,
-  so its own CI no longer spends them. A run of a batch takes about 15 minutes without the login
+  minute. The minutes are shared with any other private repository's CI too. `qa-assistant` is private since 23.12.2026,
+  so its own CI spends them too. A run of a batch takes about 15 minutes without the login
   wait (the emulator's first boot, the SDK, the agent) plus the time the issue waits for the link. Set the **spending limit to 0** (account Settings → Billing and licensing → Budgets and alerts: a budget of
   0 for Actions with "stop usage when the budget limit is reached"), so a job stops instead of being billed.
   `workspace_ci.py check` warns when it can read a non-zero limit (organisations) and shows the minutes used this
@@ -45,9 +45,8 @@ every value comes from the workspace's `project.yaml` (`ci:` and `mobile:`). The
      token valid for one year; it is not saved anywhere) and paste it when `gh secret set` asks for it;
    - `QA_ASSISTANT_TOKEN`: a fine-grained personal access token with **read-only** access to the contents of the
      `qa-assistant` repository and nothing else (expiry as short as you are comfortable with). It is what the
-     checkout of `qa-assistant` in `mobile.yml` and `apply.yml` uses, so these workflows still need it even though
-     the repository is public, and `workspace_ci.py install` still lists it. Removing it means changing the workflows
-     and the checks first, not only deleting the secret;
+     checkout of `qa-assistant` in `mobile.yml` and `apply.yml` uses: the repository is private, so neither works
+     without it, and `workspace_ci.py install` lists it;
    - every name in `ci.secrets` of `project.yaml`: the `.env` variables the runner needs (e.g. the test account's
      e-mail for the login helper flow; with Jira / Azure DevOps, the tracker's credentials for `qa-apply.yml`).
      One line each: a value of several lines is refused.
@@ -99,4 +98,4 @@ jobs" uses a new branch and a new artifact, both ending in the attempt's number.
 3. **Apply** (`mode: apply`) with `approval` = `APPLY <batch>` and, for Excel, `expect` = the token you reviewed. The adapter refuses, writing nothing, when the batch, `project.yaml` or a workbook changed since (a stale token). Jira / Azure DevOps have no preview token: the typed approval is the guard and the workflow sends with `--yes` only in this mode.
 4. The result is pushed to a **new branch** `qa-apply/<batch>-<run id>` with only the project's workbook(s) or `tracker/`; the summary prints the compare link. Open the pull request, review the diff and merge it yourself. Any other changed file stops the push.
 
-The framework is the public `qa-assistant` by default (`QA_ASSISTANT_REPOSITORY` and `QA_ASSISTANT_REF` variables override it; a private fork also sets the `QA_ASSISTANT_TOKEN` secret). Permissions: read-only, and `contents: write` only in the apply job, to push the branch. Excel needs LibreOffice, which the workflow installs. Validated with the fictional demo and a local fake remote (`tests/test_apply_template.py`); the first real run on GitHub is a dry run of a batch you already applied.
+The framework is `qa-assistant` by default (`QA_ASSISTANT_REPOSITORY` and `QA_ASSISTANT_REF` variables override it); it is private, so the `QA_ASSISTANT_TOKEN` secret is needed. Permissions: read-only, and `contents: write` only in the apply job, to push the branch. Excel needs LibreOffice, which the workflow installs. Validated with the fictional demo and a local fake remote (`tests/test_apply_template.py`); the first real run on GitHub is a dry run of a batch you already applied.

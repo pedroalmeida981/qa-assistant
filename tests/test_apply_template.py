@@ -78,7 +78,7 @@ class Structure(unittest.TestCase):
         for s in with_secrets:
             self.assertIn("!= 'excel'", s["if"])
 
-    def test_the_framework_is_configurable_with_a_public_default(self):
+    def test_the_framework_is_configurable_with_a_default(self):
         env = self.wf["env"]
         self.assertIn("vars.QA_ASSISTANT_REPOSITORY", env["QA_REPOSITORY"])
         self.assertIn("vars.QA_ASSISTANT_REF", env["QA_REF"])
