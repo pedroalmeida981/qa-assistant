@@ -97,12 +97,12 @@ class Identity(Base):
         self.assertIn("session workspace", r.stderr)
         self.assertEqual(tree(self.tmp), before)
 
-    def test_the_same_folder_written_in_another_case_is_the_same_workspace(self):
+    def test_a_folder_written_in_another_case_is_what_the_disk_says_it_is(self):
+        # macOS finds one folder under both spellings; on Linux there is no folder under the other one
         other = os.path.join(self.root, "ACME", "Shop")
-        if not os.path.exists(other):
-            self.skipTest("this file system tells upper and lower case apart")
-        self.assertIsNone(wi.session_conflict(other, self.real))
-        self.assertTrue(ws._same_path(other, self.real))
+        one_folder = os.path.exists(other)
+        self.assertEqual(wi.session_conflict(other, self.real) is None, one_folder)
+        self.assertEqual(ws._same_path(other, self.real), one_folder)
         self.assertIsNotNone(wi.session_conflict(self.sim, self.real))
 
     def test_a_folder_that_does_not_exist_is_compared_by_its_path(self):
