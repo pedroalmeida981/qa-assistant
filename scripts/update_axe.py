@@ -32,6 +32,9 @@ def fetch(url: str) -> bytes:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
     if len(argv) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+", argv[0]):
         print(__doc__)
         return 2

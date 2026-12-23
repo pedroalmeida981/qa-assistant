@@ -3,9 +3,12 @@
 import json
 import os
 import tempfile
+import types
 import unittest
 
 from qa_audit.core import auth, config
+
+from .helpers import fake_playwright
 
 ENV = {"SHOP_QA_USER": "someone", "SHOP_QA_PASS": "not-a-real-one"}
 FORM = {"method": "form", "login_url": "/login", "username_env": "SHOP_QA_USER",
@@ -145,6 +148,96 @@ class CrawlPages(unittest.TestCase):
         for bad in ({"crawl": {"pages": "/a"}}, {"crawl": {"pages": [""]}}, {"crawl": {"follow_links": "no"}}):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 config.build(None, bad)
+
+
+class ExpiredPattern(unittest.TestCase):
+    def pattern(self, login_url, target=TARGET):
+        return auth.expired_pattern(cfg_with({**FORM, "login_url": login_url}), target)
+
+    def test_only_the_login_page_itself(self):
+        p = self.pattern("/")
+        self.assertTrue(p.search("https://shop.example/"))
+        self.assertTrue(p.search("https://shop.example/?next=1"))
+        for other in ("https://shop.example/help/", "https://shop.example/a/?x=/"):
+            with self.subTest(url=other):
+                self.assertFalse(p.search(other))
+        p = self.pattern("/login")
+        self.assertFalse(p.search("https://shop.example/docs/login"))
+        self.assertFalse(p.search("https://shop.example/a?back=/login"))
+        self.assertTrue(p.search("https://shop.example/login/"))
+
+    def test_the_site_moving_to_https_or_www_keeps_the_pattern(self):
+        self.assertTrue(self.pattern("/login", "http://shop.example/").search("https://www.shop.example/login"))
+
+    def test_a_login_on_another_host_is_compared_with_its_host(self):
+        p = self.pattern("https://sso.example/")
+        self.assertTrue(p.search("https://sso.example/?client=shop"))
+        self.assertFalse(p.search("https://shop.example/"))
+
+
+class SuccessCheck(unittest.TestCase):
+    def test_success_url_is_compared_with_the_absolute_login_address(self):
+        for section in ({"success_url": "shop.example"}, {"success_url": "^https://shop.example/"}):
+            with self.subTest(section=section):
+                problems = auth.validate(cfg_with({**FORM, **section}), ENV, target=TARGET)
+                self.assertTrue(any("would look like a success" in p for p in problems), problems)
+        self.assertEqual(auth.validate(cfg_with(FORM), ENV, target=TARGET), [])
+
+    def test_values_of_the_wrong_type(self):
+        for key in ("login_url", "success_url", "username_env", "pass_selector"):
+            with self.subTest(key=key):
+                problems = auth.validate(cfg_with({**FORM, key: 5}), ENV, target=TARGET)
+                self.assertTrue(any(f"auth.{key}" in p for p in problems), problems)
+        self.assertTrue(auth.validate(cfg_with({**FORM, "login_url": "http://shop.example:x/"}), ENV, target=TARGET))
+
+
+class Login(unittest.TestCase):
+    """auth.login with a fake page: the outcomes that need no browser."""
+
+    def login(self, section, lands_on="https://shop.example/login", error=None):
+        from playwright.sync_api import Error
+        self.closed = False
+
+        def goto(url, **kw):
+            if error:
+                raise Error(error)
+
+        page = types.SimpleNamespace(url=lands_on, goto=goto, close=lambda: setattr(self, "closed", True),
+                                     wait_for_url=lambda *a, **k: None, wait_for_selector=lambda *a, **k: None)
+        return auth.login(types.SimpleNamespace(new_page=lambda: page), cfg_with(section), TARGET, environ=ENV)
+
+    def test_an_unreachable_login_page_is_a_failed_login(self):
+        with fake_playwright(), self.assertRaisesRegex(auth.AuthError, "could not open.*ERR_CONNECTION_REFUSED"):
+            self.login(FORM, error="Page.goto: net::ERR_CONNECTION_REFUSED at x\nCall log: y")
+        self.assertTrue(self.closed)
+
+    def test_a_success_url_that_already_matches_the_login_page_proves_nothing(self):
+        manual = {"method": "manual", "login_url": "/login", "success_url": "/account"}
+        there = "https://shop.example/login?next=/account"
+        with fake_playwright():
+            for section in (manual, FORM):
+                with self.subTest(method=section["method"]), self.assertRaisesRegex(auth.AuthError, "success_selector"):
+                    self.login(section, lands_on=there)
+            self.assertIn("logged in (manual)", self.login({**manual, "success_selector": "#out"}, lands_on=there))
+
+
+class Secrets(unittest.TestCase):
+    def test_two_cookies_with_one_name_are_both_redacted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"cookies": [{"name": "sid", "domain": "a.example", "value": "first-value"},
+                                       {"name": "sid", "domain": "b.example", "value": "second-value"}]}, f)
+            found = auth.state_cookies(path)
+        self.assertEqual(sorted(found.values()), ["first-value", "second-value"])
+        self.assertEqual(found["cookie:sid"], "first-value")
+
+    def test_the_environment_values_of_listed_forms(self):
+        cfg = config.build(None, {"modules": {"functional": {"forms": [
+            {"page": "/x", "selector": "form", "fields_env": {"email": "SHOP_MAIL", "country": "SHOP_COUNTRY",
+                                                              "gone": "NOT_SET"}}]}}})
+        self.assertEqual(auth.secrets(cfg, {"SHOP_MAIL": "someone@example.com", "SHOP_COUNTRY": "PT"}),
+                         {"SHOP_MAIL": "someone@example.com"})       # "PT" would redact ordinary text
 
 
 if __name__ == "__main__":

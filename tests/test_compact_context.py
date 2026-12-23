@@ -177,6 +177,49 @@ class Apply(Base):
         self.assertNotIn("\n", new.replace("\r\n", ""))
         self.assertIn("\r\n", new)
 
+    def test_each_line_keeps_its_own_ending(self):
+        self.write(CONTEXT.replace("## Pending work\n", "## Pending work\r\n").replace("tickets' states.\n", "tickets' states.\r\n"))
+        self.run_apply()
+        new = self.read("context.md")
+        self.assertEqual(new.count("\r\n"), 2)
+        self.assertIn("## Pending work\r\n- (02.11.2026)", new)
+
+    def test_an_entry_with_a_blank_line_under_its_title_moves_whole(self):
+        entries = "".join(f"**0{n}.11.2026 - session {n}**\n\n- result {n}a\n- result {n}b\n\n" for n in range(7, 0, -1))
+        self.write(f"# Context\n\n## Current state\n{entries}## Pending work\n- x\n")
+        self.run_apply(keep=2)
+        new, moved = self.read("context.md"), self.read("archive", "context", "context_archive_20261102.md")
+        for n in range(1, 8):
+            for text in (f"session {n}", f"result {n}a", f"result {n}b"):
+                self.assertEqual((text in new, text in moved), (n > 5, n <= 5), text)
+
+    def test_undated_text_after_an_old_entry_stays(self):
+        resume = "### How to resume\n1. Open the shop.\n"
+        bullets = "- The build comes from the release.\n- Sign in first.\n"
+        block = "**How to resume the work** — see `docs/resume.md`.\n"
+        self.write("# Context\n\n## Current state\n**02.11.2026 — new.**\n\n**20.10.2026 — old A.**\n- detail of A\n\n"
+                   f"{bullets}\n**19.10.2026 — old B.**\n\n{resume}\n## Work done\n- 02.11.2026: new.\n"
+                   f"- 20.10.2026: old C.\n\n{block}\n## Pending work\n- x\n")
+        self.run_apply(keep=1)
+        new, moved = self.read("context.md"), self.read("archive", "context", "context_archive_20261102.md")
+        for text in (resume, bullets, block):
+            self.assertIn(text, new)
+        for text in ("old A", "detail of A", "old B", "old C"):
+            self.assertNotIn(text, new)
+            self.assertIn(text, moved)
+
+    def test_a_fenced_block_is_never_split(self):
+        fence = "```\n## Not a heading\n**01.10.2026 not an entry**\n- neither\n```\n"
+        self.write("# Context\n\n## Current state\n**02.11.2026 — new.**\n\n**20.10.2026 — old.**\n\n" + fence
+                   + "\n## Pending work\n- x\n")
+        self.assertEqual(self.run_apply(keep=1)["moved"], 1)
+        self.assertNotIn("```", self.read("context.md"))
+        self.assertIn(fence.rstrip("\n"), self.read("archive", "context", "context_archive_20261102.md"))
+        self.assertIn("## Pending work\n- x\n", self.read("context.md"))
+        # one that is never closed hides nothing: what follows is read as before
+        self.write("# Context\n\n## Current state\n```\n**02.11.2026 — new.**\n\n**20.10.2026 — old.**\n")
+        self.assertEqual(cc.plan(self.read("context.md"), 1)["moved"], 1)
+
     def test_nothing_older_than_the_newest_n_means_nothing_to_do(self):
         before = self.read("context.md")
         self.assertEqual(self.run_apply(keep=50)["moved"], 0)
@@ -308,6 +351,31 @@ class Command(Base):
         self.assertEqual(self.run_main()[0], 2)
         self.write(CONTEXT)
         self.assertEqual(self.run_main("--keep", "0")[0], 2)
+
+    def test_files_that_cannot_be_read_are_usage_errors(self):
+        path = os.path.join(self.ws, "context.md")
+        with open(path, "wb") as f:
+            f.write("## Current state\n**20.10.2026 — caf\u00e9**\n".encode("cp1252"))
+        for args in ((), ("--apply",)):
+            code, _, err = self.run_main(*args)
+            self.assertEqual(code, 2, err)
+            self.assertIn("context.md", err)
+        self.write(CONTEXT)
+        for text in ("a: [b\nc: d", "- a\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            code, _, err = self.run_main()
+            self.assertEqual(code, 2, err)
+            self.assertIn("project.yaml", err)
+
+    def test_a_rule_word_given_as_a_text_is_one_word(self):
+        for value, words in (("regra", ["regra"]), ("[regra, nunca]", ["regra", "nunca"]), ("{a: b}", None)):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(f"context: {{rule_words: {value}}}\n")
+            if words is None:
+                self.assertEqual(self.run_main()[0], 2)
+            else:
+                self.assertEqual(cc._words(self.ws, ""), words)
 
     def test_a_workspace_held_by_another_writer_is_exit_1_and_nothing_is_written(self):
         before = self.read("context.md")

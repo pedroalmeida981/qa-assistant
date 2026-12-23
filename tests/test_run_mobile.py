@@ -9,9 +9,11 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +49,48 @@ class Units(unittest.TestCase):
                          [("TC-MOB-002", "Fail"), ("TC-MOB-001", "Pass")])
         self.assertNotIn("fictional-password-9", json.dumps(res))
         self.assertIn("«PASSWORD»", res[0]["message"])
+
+
+# a fictional password with every character that JSON or XML writes in another way
+ODD = 'fic"tio&nal<pass>çã\'9'
+
+
+class SecretForms(unittest.TestCase):
+    """A value of .env in a JSON or an XML file is not written as it is in .env."""
+
+    def test_the_forms_of_a_value(self):
+        forms = rm.secret_forms(ODD)
+        self.assertIn(ODD, forms)
+        for text in (json.dumps(ODD), json.dumps(ODD, ensure_ascii=False)):
+            self.assertIn(text[1:-1], forms)
+        e = ET.Element("a", {"b": ODD})
+        e.text = ODD
+        written = ET.tostring(e, encoding="unicode")
+        for text in (written.split(">", 1)[1].rsplit("</a>", 1)[0], written.split('b="', 1)[1].split('">', 1)[0]):
+            self.assertIn(text, forms)
+        self.assertEqual(rm.secret_forms("plain-secret"), {"plain-secret"})
+        self.assertEqual(rm.secret_forms(""), set())
+
+    def test_every_form_is_redacted_under_the_same_name(self):
+        red = rm.FormsRedactor({"SHOP_P": ODD, "EMPTY": "", "PIN": "4821"})
+        text = json.dumps({"env": ODD}) + f"<failure>{ODD.replace('&', '&amp;').replace('<', '&lt;')}</failure>" + ODD
+        self.assertEqual(red.text(text), '{"env": "«SHOP_P»"}<failure>«SHOP_P»</failure>«SHOP_P»')
+        self.assertEqual(red.text("order 148210, code 4821, icon \ue000"), "order 148210, code «PIN», icon \ue000")
+
+    def test_redact_tree_reaches_the_escaped_forms_in_the_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = ET.Element("testsuites")
+            ET.SubElement(e, "failure", {"message": ODD}).text = f"{ODD} is visible"
+            files = {"commands.json": json.dumps({"MAESTRO_SHOP_P": ODD}), "junit.xml": ET.tostring(e, encoding="unicode")}
+            for name, text in files.items():
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            self.assertEqual(rm.redact_tree(d, rm.FormsRedactor({"SHOP_P": ODD})), 2)
+            for name in files:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    text = f.read()
+                self.assertNotIn("tio", text, name)
+                self.assertIn("«SHOP_P»", text)
 
 
 class Workspace(unittest.TestCase):
@@ -335,6 +379,73 @@ class Workspace(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("device R58M not connected", out)
         self.assertEqual(calls, [])
+
+    # --- what Maestro leaves behind
+
+    def maestro_writes(self, junit, stdout="", keep_file=None):
+        def run(cmd, **kw):
+            with open(cmd[cmd.index("--output") + 1], "w", encoding="utf-8") as f:
+                f.write(junit)
+            return mock.Mock(stdout=stdout, stderr="")
+        return mock.patch.object(rm.subprocess, "run", side_effect=run)
+
+    def test_the_kept_junit_has_no_escaped_form_of_a_secret(self):
+        self.project("web")
+        with open(os.path.join(self.ws, ".env"), "w", encoding="utf-8") as f:
+            f.write("SHOP_U=ana\nSHOP_P=fic&tional<pass>9\n")
+        junit = JUNIT.replace("fictional-password-9", "fic&amp;tional&lt;pass&gt;9")
+        with mock.patch.object(rm.shutil, "which", return_value="maestro"), self.maestro_writes(junit):
+            rc, out, err = self.run_it("--evidence-dir", "evidence/b1/maestro")
+        self.assertEqual(rc, 0, err)
+        with open(os.path.join(self.ws, "evidence", "b1", "maestro", "junit.xml"), encoding="utf-8") as f:
+            kept = f.read()
+        self.assertNotIn("tional", kept + out)
+        self.assertIn("«SHOP_P»", kept)
+
+    def test_an_empty_or_cut_report_is_no_report_and_the_cases_are_blocked(self):
+        self.project("web")
+        for junit in ("", JUNIT[:200]):
+            with self.subTest(junit=junit[:20]), mock.patch.object(rm.shutil, "which", return_value="maestro"), \
+                    self.maestro_writes(junit, stdout="the disk is full"):
+                rc, out, err = self.run_it("--output", "runs/m.json")
+                self.assertEqual(rc, 3)
+                self.assertIn("TC-MOB-001: Blocked", out)
+                self.assertIn("the disk is full", err)
+                self.assertTrue(os.path.isfile(os.path.join(self.ws, "runs", "m.json")))
+
+    def test_a_secret_at_the_cut_of_the_error_is_not_left_in_half(self):
+        self.project("web")
+        output = "fictional-password-9" + "x" * 490                 # the last 500 characters start inside the value
+
+        def run(cmd, **kw):
+            return mock.Mock(stdout=output, stderr="")
+        with mock.patch.object(rm.shutil, "which", return_value="maestro"), \
+                mock.patch.object(rm.subprocess, "run", side_effect=run):
+            rc, _, err = self.run_it()
+        self.assertEqual(rc, 3)
+        self.assertNotIn("password-9", err)
+        self.assertNotIn("sword-9", err)
+
+    def test_adb_or_simctl_that_never_answers_is_no_target(self):
+        def hangs(cmd, **kw):
+            self.assertIsNotNone(kw.get("timeout"), cmd)
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        for platform in ("android", "ios"):
+            self.project(platform)
+            with self.subTest(platform=platform), mock.patch.object(rm.shutil, "which", side_effect=lambda n: n), \
+                    mock.patch.object(rm.subprocess, "run", side_effect=hangs):
+                rc, out, _ = self.run_it()
+                self.assertEqual(rc, 3)
+                self.assertIn("did not answer", out)
+
+    def test_a_project_yaml_that_cannot_be_used_is_a_usage_error(self):
+        for text in ("mobile: [", "- a list\n", "mobile: text\n",
+                     "mobile:\n  platform: web\n  timeout_s: soon\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            with self.subTest(text=text), mock.patch.object(rm.shutil, "which", return_value="maestro"):
+                self.assertEqual(self.run_it()[0], 2)
+                self.assertEqual(self.run_it("--helper", self.helper())[0], 2)
 
     # --- helper flows (plan 11.2)
 

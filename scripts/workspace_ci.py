@@ -14,6 +14,8 @@ them — they read project.yaml.
     prompt --run-log R --cases ...          the agent's prompt (.github/qa/agent-prompt.md filled in; plan 11.5)
     post-check --run-log R [--report F]     the checks after the agent, before anything is committed (plan 11.5)
     pr-body --run-log R ...                 the pull request's body from .github/qa/pr-body.md (plan 11.6)
+    redact-diagnostics --from D --to D [--file F ...]
+                                            a copy of Maestro's folder without the values of .env, for the artifact
   and the apply workflow (docs/workspace/ci/apply.yml), after the merge:
     apply-merged --before SHA --after SHA   LEGACY (no longer used by the QA apply template: it applies without a dry run and
                                             pushes to main): apply each run log the push added or changed (plan 11.6)
@@ -41,6 +43,9 @@ them — they read project.yaml.
 - pr-body: the build, the batch, a count per status (and the cases not run), the proposed bugs (title, case,
   expected -> observed, links to their evidence in the branch), the questions, the checks, the agent's summary, the
   time and the turns used.
+- redact-diagnostics: Maestro writes every MAESTRO_<VAR> in clear text in ~/.maestro/tests. The text files of the copy
+  are redacted and any other file that still holds a value is left out (named). When it fails there is no copy (exit 1)
+  and the artifact goes without it. Each --file (the agent's own result) is redacted in place, or removed when it cannot be.
 - apply-merged: every runs/batch_*.json added or changed between --before and --after; one with a new_defect that
   still has "proposed", or a Question, is refused and named (never applied); the others are applied with the
   project's adapter, as /checkpoint does (Excel: `python -m adapters.excel.apply`; Jira / Azure DevOps:
@@ -56,6 +61,7 @@ Exit codes: 0 ok · 1 problems (check) or refused (install) · 2 usage or config
 from __future__ import annotations
 
 import argparse
+import contextlib
 import filecmp
 import glob
 import json
@@ -65,13 +71,22 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
+from urllib.parse import quote
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 
 import run_log
 import workspace_git as wg
-from common import env_quoted, gh, read_project, read_workspace_env
+from common import (
+    ProjectError,
+    atomic_write,
+    env_quoted,
+    gh,
+    read_project,
+    read_workspace_env,
+    yaml_problem,
+)
 
 TEMPLATE_DIR = os.path.join(ROOT, "docs", "workspace", "ci")
 # template -> where install copies it in the workspace
@@ -80,7 +95,7 @@ TEMPLATES = {"mobile.yml": ".github/workflows/qa-mobile.yml", "apply.yml": ".git
 COMMITTED = ("runs", "evidence", "context.md")     # the only paths the workflow commits
 MIN_SECRET_LEN = 4
 WORKFLOW_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "QA_ASSISTANT_TOKEN")
-VARIABLES = ("QA_ASSISTANT_REPOSITORY",)
+BODY_LIMIT = 65536           # GitHub refuses a longer pull request body
 CASE = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 MODES = ("conversational", "flows", "both")
@@ -148,7 +163,7 @@ def output(**values) -> None:
 def project(workspace: str) -> dict:
     try:
         return read_project(workspace)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
 
 
@@ -200,8 +215,11 @@ def resolve_batch(workspace: str, text: str) -> tuple[str, list[str]]:
     path = os.path.join(workspace, "batches", f"{text}.yaml")
     if NAME.fullmatch(text) and os.path.isfile(path):
         import yaml
-        with open(path, encoding="utf-8-sig") as f:
-            doc = yaml.safe_load(f) or {}
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                doc = yaml.safe_load(f) or {}
+        except (yaml.YAMLError, ValueError) as e:      # ValueError: not UTF-8, or an impossible date
+            raise UsageError(f"batches/{text}.yaml is not valid YAML: {yaml_problem(e)}") from None
         cases = doc.get("cases") if isinstance(doc, dict) else None
         if not (isinstance(cases, list) and cases and all(isinstance(c, str) and CASE.fullmatch(c) for c in cases)):
             raise UsageError(f"batches/{text}.yaml: expected cases: [<case ID>, ...] (written by /plan-tests)")
@@ -323,7 +341,8 @@ def cmd_build_check(workspace: str, a) -> int:
     flows) The build that will really run is the APK's own manifest (versionName and versionCode), not the declared
     mobile.build.version that «Resolve the batch» used. Under policy.approvals.run: per-platform (procedures/approvals.md)
     a different build, or no valid decision for the effective build, stops the job here: nothing reaches the device.
-    Without the option a difference is only a warning, as before."""
+    Without the option a difference is only a warning, as before, and the run log (still without results) gets the build
+    that will really run: every result and report after this step names it."""
     import approvals
     from apk_manifest import ManifestError, read_manifest
     from common import same_build
@@ -350,6 +369,10 @@ def cmd_build_check(workspace: str, a) -> int:
         if strict:
             raise Refused(f"{text}: the run is not authorised for this build. Nothing reaches the device")
         print(f"warning: {text}", file=sys.stderr)
+        if not doc.get("results"):
+            doc["run"] = {**(doc.get("run") or {}), "build": effective}
+            run_log.write_log(run_log.run_log_path(workspace, name), doc)
+            print(f"run log {name}: build {effective}")
         return 0
     if strict:
         why = approvals.gate_for_add(workspace, proj, name, doc, None, effective)
@@ -360,8 +383,9 @@ def cmd_build_check(workspace: str, a) -> int:
 
 
 def cmd_blocked(workspace: str, a) -> int:
+    proj = project(workspace)
     try:
-        blocked = run_log.project_status(read_project(workspace), "blocked")
+        blocked = run_log.project_status(proj, "blocked")
         for case in a.cases:
             run_log.add(workspace, a.run_log, case, blocked, a.reason)
     except (run_log.UsageError, run_log.Refused) as e:
@@ -405,12 +429,17 @@ def cmd_write_env(workspace: str, a) -> int:
     if missing:
         raise UsageError(f"Actions secrets missing or empty: {', '.join(missing)} (Settings > Secrets and variables "
                          "> Actions; workspace_ci.py <workspace> install --yes)")
+    values = {n: str(secrets[n]).strip("\r\n") for n in names}         # a value pasted with its line end is fine
+    several = [n for n in names if re.search(r"[\r\n]", values[n])]
+    if several:
+        raise UsageError(f"Actions secrets with several lines: {', '.join(several)} (.env holds one line per variable: "
+                         "store the value on one line, e.g. in base64)")
     if wg.inside_repository(workspace) and \
             wg.git(workspace, "check-ignore", "-q", "--no-index", ".env").returncode != 0:
         raise Refused(".env is not ignored by the workspace's .gitignore: it would be committed")
     path = os.path.join(workspace, ".env")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("".join(f"{n}={env_quoted(str(secrets[n]))}\n" for n in names))
+        f.write("".join(f"{n}={env_quoted(values[n])}\n" for n in names))
     if os.name != "nt":
         os.chmod(path, 0o600)
     print(f".env: {len(names)} variable(s) from the Actions secrets ({', '.join(names) or 'none'}; values not shown)")
@@ -618,18 +647,59 @@ def files_to_commit(workspace: str) -> list[str]:
     return sorted(out)
 
 
-def leaks(workspace: str, files: list[str]) -> list[str]:
-    """'<file>: <VARIABLE>' for every .env value found in a file (text or binary). Never the value."""
-    values = [(k, v) for k, v in read_workspace_env(workspace).items() if v and len(v) >= MIN_SECRET_LEN]
+def leaks(workspace: str, files: list[str], base: str | None = None) -> list[str]:
+    """'<file>: <VARIABLE>' for every .env value found in a file (text or binary; as it is or as JSON and XML write
+    it). Never the value. The files are relative to `base` (the workspace by default)."""
+    from run_mobile import secret_forms
+    values = [(k, {v.encode("utf-16-le"), *(form.encode("utf-8") for form in secret_forms(v))})
+              for k, v in read_workspace_env(workspace).items() if v and len(v) >= MIN_SECRET_LEN]
     found = []
     for rel in files:
-        with open(os.path.join(workspace, rel), "rb") as f:
+        with open(os.path.join(base or workspace, rel), "rb") as f:
             data = f.read()
-        for name, value in values:
-            forms = {value.encode("utf-8"), value.encode("utf-16-le"), json.dumps(value)[1:-1].encode("utf-8")}
-            if any(form in data for form in forms):
-                found.append(f"{rel}: {name}")
+        found += [f"{rel}: {name}" for name, forms in values if any(form in data for form in forms)]
     return found
+
+
+def _redact_file(path: str, redactor) -> None:
+    """One text file of the runner, redacted in place; a file that cannot be redacted does not stay for the artifact."""
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        atomic_write(path, redactor.text(text))
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        print(f"left out: {os.path.basename(path)} ({type(e).__name__})")
+
+
+def cmd_redact_diagnostics(workspace: str, a) -> int:
+    """A copy of Maestro's own folder for the diagnostics artifact, without any value of .env."""
+    import run_mobile
+    redactor = run_mobile.FormsRedactor(read_workspace_env(workspace))
+    for path in a.file:
+        _redact_file(path, redactor)
+    if not os.path.isdir(a.source):
+        print(f"{a.source}: no such folder (Maestro did not run): nothing to copy")
+        return 0
+    if os.path.exists(a.to):
+        raise UsageError(f"{a.to} already exists: --to is a new folder")
+    try:
+        shutil.copytree(a.source, a.to, ignore_dangling_symlinks=True)
+        changed = run_mobile.redact_tree(a.to, redactor)
+        files = [os.path.relpath(os.path.join(folder, f), a.to) for folder, _, names in os.walk(a.to) for f in names]
+        for found in leaks(workspace, files, a.to):
+            rel = found.rpartition(": ")[0]
+            if os.path.exists(os.path.join(a.to, rel)):
+                os.remove(os.path.join(a.to, rel))
+                print(f"left out: {found}")
+    except (OSError, UnicodeError) as e:            # shutil.Error is an OSError
+        shutil.rmtree(a.to, ignore_errors=True)
+        raise Refused(f"Maestro's folder could not be redacted ({type(e).__name__}): the diagnostics go without it") from None
+    print(f"diagnostics: {len(files)} file(s) of Maestro, {changed} redacted")
+    return 0
 
 
 def adapter_problems(workspace: str, proj: dict, doc: dict, batch: str | None = None) -> list[str]:
@@ -704,7 +774,26 @@ def cmd_post_check(workspace: str, a) -> int:
 
 def blob_url(slug: str, branch: str, path: str) -> str:
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
-    return f"{server}/{slug}/blob/{branch}/{path}"
+    return f"{server}/{slug}/blob/{branch}/{quote(path)}"
+
+
+def fit_body(template: str, values: dict[str, str], where: str) -> str:
+    """The template filled in, within BODY_LIMIT: the longest free texts are cut first, saying where the rest is."""
+    def fill() -> str:
+        text = template
+        for key, value in values.items():
+            text = text.replace("{{" + key + "}}", value)
+        return text
+
+    note = f"\n\n… (cut at GitHub's limit; the rest is in {where})"
+    text = fill()
+    for key in ("summary", "checks", "questions", "proposed"):
+        over = len(text.encode("utf-16-le")) // 2 - BODY_LIMIT          # GitHub counts an emoji as two
+        if over <= 0:
+            break
+        values[key] = values[key][:max(0, len(values[key]) - over - len(note))] + note
+        text = fill()
+    return text
 
 
 def evidence_of(item: dict) -> list[str]:
@@ -787,9 +876,7 @@ def cmd_pr_body(workspace: str, a) -> int:
               "summary": summary, "run_log": f"runs/{name}.json"}
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    for key, value in values.items():
-        text = text.replace("{{" + key + "}}", value)
-    sys.stdout.write(text)
+    sys.stdout.write(fit_body(text, values, f"`runs/{name}.json` and `runs/{name}.summary.md`"))
     return 0
 
 
@@ -915,6 +1002,10 @@ def main(argv=None) -> int:
     p.add_argument("--started", default="", help="epoch seconds of the job's start")
     p.add_argument("--agent", help="claude -p --output-format json")
     p.add_argument("--checks", help="post-check's report")
+    p = sub.add_parser("redact-diagnostics", help="(workflow) a copy of Maestro's folder without the values of .env")
+    p.add_argument("--from", dest="source", required=True)
+    p.add_argument("--to", required=True, help="a new folder")
+    p.add_argument("--file", action="append", default=[], help="another text file of the artifact, redacted in place")
     p = sub.add_parser("apply-merged", help="LEGACY, no longer used by the apply template (it applies without a dry run and pushes to main): apply the run logs of a merge")
     p.add_argument("--before", required=True)
     p.add_argument("--after", required=True)
@@ -922,7 +1013,8 @@ def main(argv=None) -> int:
     workspace = os.path.abspath(a.workspace)
     commands = {"install": cmd_install, "check": cmd_check, "batch": cmd_batch, "build-check": cmd_build_check, "write-env": cmd_write_env,
                 "blocked": cmd_blocked, "import-flows": cmd_import_flows, "prompt": cmd_prompt,
-                "post-check": cmd_post_check, "pr-body": cmd_pr_body, "apply-merged": cmd_apply_merged}
+                "post-check": cmd_post_check, "pr-body": cmd_pr_body,
+                "redact-diagnostics": cmd_redact_diagnostics, "apply-merged": cmd_apply_merged}
     try:
         if not os.path.isdir(workspace):
             raise UsageError(f"{workspace} is not a folder")
@@ -930,7 +1022,7 @@ def main(argv=None) -> int:
     except Refused as e:
         print(f"REFUSED: {e}", file=sys.stderr)
         return 1
-    except UsageError as e:
+    except (UsageError, ProjectError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except (Failed, wg.Failed, subprocess.TimeoutExpired) as e:

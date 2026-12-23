@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -87,7 +88,8 @@ class Sync(unittest.TestCase):
                 f.write(f"---\nname: {name}\n---\n")
         # only what this framework's record says it installed is retired (audit 06.11.2026)
         with open(os.path.join(self.target, ss.RECORD), "w", encoding="utf-8") as f:
-            json.dump({"skills": {"executar-lote": "x", "painel": "y"}}, f)
+            json.dump({"skills": {n: ss.skill_hash(os.path.join(self.target, n, "SKILL.md"))
+                                  for n in ("executar-lote", "painel")}}, f)
         rc, out = self.run_it()
         self.assertEqual(rc, 1)
         self.assertIn("retired    executar-lote", out)
@@ -229,12 +231,74 @@ class Version2(unittest.TestCase):
             with open(os.path.join(self.target, name, "SKILL.md"), "w", encoding="utf-8") as f:
                 f.write(f"---\nname: {name}\n---\n")
         with open(os.path.join(self.target, ss.RECORD), "w", encoding="utf-8") as f:
-            json.dump({"skills": {"test-mobile": "x", "log-bug": "y"}}, f)        # installed by this framework
+            json.dump({"skills": {n: ss.skill_hash(os.path.join(self.target, n, "SKILL.md"))
+                                  for n in ("test-mobile", "log-bug")}}, f)        # installed by this framework
         self.assertEqual(self.run_it("--apply")[0], 0)
         left = set(os.listdir(self.target))
         self.assertFalse({"test-mobile", "log-bug"} & left)
         self.assertIn("my-own-skill", left)                         # a skill of another origin is never touched
         self.assertIn("dashboard", left)    # an old name the record does not list belongs to another origin: kept
+
+    def own_skill(self, name="dashboard", text="---\nname: dashboard\n---\nthe user's own\n"):
+        os.makedirs(os.path.join(self.target, name), exist_ok=True)
+        path = os.path.join(self.target, name, "SKILL.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def record(self, **doc):
+        with open(os.path.join(self.target, ss.RECORD), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+
+    def test_a_skill_the_user_creates_later_with_a_retired_name_is_kept(self):
+        path = self.own_skill(text="version 1")
+        self.record(skills={"dashboard": ss.skill_hash(path)})
+        self.assertEqual(self.run_it("--apply")[0], 0)
+        self.assertFalse(os.path.exists(path))                      # ours, unchanged: retired
+        self.own_skill()
+        notes = os.path.join(self.target, "dashboard", "my_notes.md")
+        with open(notes, "w", encoding="utf-8") as f:
+            f.write("mine")
+        for _ in range(2):                                          # nor at the sync after that one
+            rc, out = self.run_it("--apply")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(os.path.isfile(path), out)
+            self.assertIn("the user's own", read(path))
+            self.assertEqual(read(notes), "mine")
+
+    def test_a_retired_skill_edited_since_or_with_no_hash_is_kept_and_said(self):
+        path = self.own_skill()
+        for doc in ({"skills": {"dashboard": "0" * 16}}, {"installed_before": ["dashboard"], "skills": {}},
+                    {"skills": ["dashboard"]}):
+            self.record(**doc)
+            rc, out = self.run_it("--apply")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(os.path.isfile(path), doc)
+            self.assertIn("remove the folder by hand", out)
+
+    def test_removing_a_retired_skill_leaves_the_other_files_of_its_folder(self):
+        path = self.own_skill()
+        notes = os.path.join(self.target, "dashboard", "my_notes.md")
+        with open(notes, "w", encoding="utf-8") as f:
+            f.write("mine")
+        self.record(skills={"dashboard": ss.skill_hash(path)})
+        rc, out = self.run_it("--apply")
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.isfile(notes))
+        self.assertIn("other files kept", out)
+
+    def test_a_linked_skill_is_not_counted_as_in_sync(self):
+        self.run_it("--apply")
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        shutil.move(os.path.join(self.target, "run-tests"), elsewhere)
+        with open(os.path.join(elsewhere, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("other")
+        os.symlink(elsewhere, os.path.join(self.target, "run-tests"))
+        rc, out = self.run_it()
+        self.assertEqual(rc, 0)
+        self.assertIn("8 skill(s) in sync", out)
+        self.assertIn("1 link(s) not compared: run-tests", out)
 
     def test_a_linked_skill_is_never_written_through_nor_removed(self):
         elsewhere = os.path.join(self.tmp.name, "elsewhere")

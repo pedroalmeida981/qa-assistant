@@ -40,7 +40,6 @@ from adapters.excel import apply as ap
 from adapters.excel.base import (
     configured_workbook,
     route_workbook,
-    workbook_conflict,
     workbook_for,
 )
 
@@ -120,8 +119,10 @@ class Routing(unittest.TestCase):
             rl.add(self.ws, "ios_01", "TC-SHOP-002", "Pass", "late")
 
     def test_a_variable_that_contradicts_the_project_is_refused(self):
-        self.assertIsNotNone(workbook_conflict(self.excel, "batch_ios_01", self.ws, {"QA_WORKBOOK": CFG["file"]}))
-        self.assertIsNone(workbook_conflict(self.excel, "batch_ios_01", self.ws, {"QA_WORKBOOK": IOS}))
+        def problem(file):
+            return route_workbook(self.proj, "batch_ios_01", {}, environ={"QA_WORKBOOK": file}, workspace=self.ws).problem
+        self.assertIsNotNone(problem(CFG["file"]))
+        self.assertIsNone(problem(IOS))
         with mock.patch.dict(os.environ, {"QA_WORKBOOK": CFG["file"]}):
             rc, out = self.apply(self.batch("batch_ios_02"))
         self.assertEqual(rc, 4)
@@ -280,6 +281,18 @@ class RoutingStops(Routing):
         self.write_project()
         self.refused(path, "already applied to " + CFG["file"])
         self.assertIn("applied to the workbook " + CFG["file"], rl.applied(self.ws, self.proj, "batch_20261106_10"))
+
+    def test_only_the_batchs_own_workbook_stops_a_change_when_it_cannot_be_read(self):
+        self.batch("batch_ios_12")
+        self.batch("batch_20261106_12")
+        os.remove(os.path.join(self.ws, IOS))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(rl.applied(self.ws, self.proj, "batch_20261106_12"))     # the iOS workbook is not its own
+        self.assertIn("warning: the workbook " + IOS, err.getvalue())
+        with self.assertRaises(rl.UsageError) as c, contextlib.redirect_stderr(io.StringIO()):
+            rl.applied(self.ws, self.proj, "batch_ios_12")
+        self.assertIn(IOS, str(c.exception))
 
     def test_an_ambiguous_route_is_not_applied_in_the_report_nor_in_the_ui_check(self):
         import qa_report

@@ -77,17 +77,31 @@ qa-audit check --cdp URL --page-url REGEX --label NAME     audit a page another 
 | `--output DIR` | `./qa-output` | Output root. |
 | `--cleanup` | off | Delete the run folder after printing the summary. |
 | `--config FILE` | none | YAML configuration (§4). |
-| `--fail-on SEVERITY` | `high` | Exit 1 if a problem at or above this severity exists; `none` never fails. |
+| `--fail-on SEVERITY` | `high` | Exit 1 if a problem at or above this severity exists; `none` ignores the findings (an audit that could not be completed is still exit 4). |
 | `--ignore-https-errors` | off | Audit a site whose certificate the browser rejects (e.g. a self-signed staging certificate); the report notes it, and the certificate's trust is then not judged. |
 | `--allow-submit` | off | Let the functional module submit the forms **listed in the configuration** (§6, §18); forms found by discovery are never submitted. |
 | `--baseline-dir DIR` | `~/.qa-audit/baselines` | Where visual baselines are kept (§19); never inside the output folder. |
 | `--update-baseline` | off | Replace the visual baselines with this run's screenshots (after reviewing the differences). |
 | `--block-third-party` | off | Block every request the page makes outside the target origin (§8). |
 | `--sitemap` | off | Also queue the pages listed in the site's sitemap (§5.1). |
+| `--no-robots` | off | Ignore `robots.txt` (`crawl.respect_robots: false`, §5). |
 | `--no-color` | auto | Plain terminal output (also `NO_COLOR`). |
 
 Exit codes: `0` ok · `1` problems at or above `--fail-on` · `2` usage or configuration error ·
-`3` target unreachable or login failed · `4` browser could not start (run `qa-audit doctor`).
+`3` target unreachable or login failed · `4` the audit could not be completed.
+
+Exit 4 never says anything about the site. It means one of:
+
+- the browser could not start (run `qa-audit doctor`);
+- an internal error: one line on stderr, with the details in the run's `logs/run.log`, or on stderr too with the
+  environment variable `QA_AUDIT_DEBUG=1`;
+- a module failed on every audited page, or while finishing: its checks are missing, so "no problems" would be false.
+  The reports are written, and the terminal and the notes name the module. This is exit 4 with `--fail-on none` too;
+- the automated rules of a module ran on no page (`axe-not-run`, §11) and `--fail-on` is not `none`: the gate asked
+  for cannot be judged.
+
+When problems at or above `--fail-on` were found as well, `1` wins; the output still names the module that failed. A
+module that failed on **some** pages does not change the exit code: the notes and the terminal say on how many.
 
 Login is configured in the configuration file (`auth:`, §20), not on the command line.
 
@@ -108,7 +122,9 @@ src/qa_audit/
 │   └── console.py      terminal output (UTF-8, colours only on a TTY)
 ├── browser/
 │   ├── session.py      engine abstraction (chromium / firefox / webkit), viewport, device, video, trace
-│   └── discovery.py    same-origin crawl (§5)
+│   ├── discovery.py    same-origin crawl (§5)
+│   ├── robots.py       robots.txt rules, RFC 9309 (§5)
+│   └── sitemap.py      sitemap discovery (§5.1)
 ├── modules/
 │   └── <name>/         one folder per module (§10)
 └── reports/            terminal, json, csv, markdown, html
@@ -162,14 +178,22 @@ modules:
 **No credentials in configuration files.** A key whose name looks like a secret (`password`, `passwd`,
 `secret`, `token`, `api_key`, `apikey`, `authorization`, `cookie`) with a literal value is a configuration error
 (exit 2). Credentials, when login exists (§12), come from environment variables named in the file
-(`pass_env: SHOP_ADMIN_PASS`) or from a hidden terminal prompt.
+(`pass_env: SHOP_ADMIN_PASS`) or from a hidden terminal prompt. A target URL with a user name or password in it
+(`https://user:…@host`) is refused for the same reason.
+
+Every section and value is checked before the browser starts: a wrong type or an unreadable file is exit 2 with the
+name of the key or the file and the line, never its content. A section left empty (every line commented out) keeps the
+defaults.
 
 ---
 
 ## 5. Discovery
 
 1. Validate the URL: `http` or `https`, with a host. Anything else is a usage error.
-2. Fetch `robots.txt` (when `respect_robots`) through the same browser context and user agent.
+2. Fetch `robots.txt` (when `respect_robots`) through the same browser context and user agent. Its rules are read as
+   RFC 9309 defines: the group of `qa-audit`, else the group of `*`; the longest matching rule decides and `Allow` wins
+   a tie; `*` and a final `$` are wildcards. A `robots.txt` that redirects to another origin is not followed there and
+   counts as none.
 3. Visit the start URL; if it cannot be loaded, exit 3.
 4. For each visited page record: requested and final URL, HTTP status, redirect chain, title, `lang`,
    response headers, links, forms (method, action, fields with name/type/required/label), interactive element
@@ -184,6 +208,9 @@ modules:
    module reports them as `error-status-served` (§18), not as broken links. Pages found by following links, and 5xx
    answers, are never audited that way.
 8. With `crawl.sitemap: true` (or `--sitemap`), the pages listed in the site's sitemap are queued too (§5.1).
+9. A link that answers with a download or an empty answer (`204`) is recorded as "not an HTML page", not as a broken
+   link. A link that is not a valid address (e.g. a template placeholder left in the page) is recorded as skipped.
+   A page whose own scripts prevent reading it is recorded with the error, and the crawl goes on.
 
 **Safety rules (risk 3):**
 
@@ -193,7 +220,8 @@ modules:
 - Built-in exclusions (case-insensitive, on the URL path and query): `logout`, `log-out`, `signout`,
   `sign-out`, `logoff`, `delete`, `remove`, `destroy`, `unsubscribe`, `deactivate`, `cancel`, plus
   `javascript:`, `mailto:`, `tel:` links and non-HTML resources (`.pdf`, `.zip`, images, media, office files).
-- Disallowed paths in `robots.txt` are skipped (recorded as skipped, not as findings).
+- Disallowed paths in `robots.txt` are skipped (recorded as skipped, not as findings). The start URL and the pages
+  listed in `crawl.pages` are visited even when `robots.txt` disallows them, because the person named them.
 - `delay_ms` between visits; one page at a time.
 
 **User agent (risk 4):** the engine's default user agent with ` qa-audit/<version>` appended, so site
@@ -206,7 +234,7 @@ Pages that no link points to (landing pages, old campaigns) are only found throu
 
 1. Where: the `Sitemap:` lines of `robots.txt` (when it was read, §5 step 2), else `/sitemap.xml`. Only sitemaps on
    the target origin are fetched, through the same browser context and user agent as `robots.txt`; a sitemap
-   elsewhere is recorded as skipped and never requested.
+   elsewhere is recorded as skipped and never requested, and one that redirects to another origin is not followed.
 2. What is read: `urlset` files and one level of `sitemapindex` (at most 10 sitemap files), at most 5 MB per file
    and 5000 URLs in total; compressed sitemaps (`.gz`) are skipped with the reason. A file with a `<!DOCTYPE` or
    `<!ENTITY` is refused (entity expansion and external entities; sitemaps never need them), as is anything that is
@@ -216,7 +244,8 @@ Pages that no link points to (landing pages, old campaigns) are only found throu
    `crawl.follow_links: false` the sitemap's pages are still visited (the option was asked for); the links on them
    are not followed.
 4. The report records what happened (`crawl.sitemap` in `results.json`, and a note): e.g. `read: 12 URLs from
-   /sitemap.xml`, `none (HTTP 404)`, `refused: DOCTYPE`. A missing or unreadable sitemap never stops the audit.
+   /sitemap.xml`, `none (HTTP 404)`, `refused: DOCTYPE`. A missing or unreadable sitemap never stops the audit, and an
+   entry that is not a valid URL is only skipped.
 
 ---
 
@@ -249,13 +278,16 @@ qa-output/
 Risk 5 (evidence holds sensitive data):
 
 - The output root always gets a `.gitignore` containing `*`, so a run inside any Git repository never stages
-  evidence. The `qa-assistant` repository also ignores `qa-output/`, and a guard test fails if any tracked path
+  evidence. A `.gitignore` that already exists there is never changed: when it lets files through, each run folder
+  gets its own. The `qa-assistant` repository also ignores `qa-output/`, and a guard test fails if any tracked path
   sits under a `qa-output/` folder.
 - Traces and videos store page content, cookies and tokens and cannot be redacted inside their files: both are
   off by default, and the terminal warns when they are on.
 - `--cleanup` deletes the run folder after the summary is printed.
 - Text evidence (logs, headers) goes through the redactor (`core/privacy.py`): `Authorization`, `Cookie`,
-  `Set-Cookie` and API-key headers become `«redacted»`.
+  `Set-Cookie` and API-key headers become `«redacted»`. Known secret values (§20) are replaced as typed,
+  percent-encoded or HTML-escaped.
+- Reports are written in one step: an interrupted run leaves no half-written file.
 
 ---
 
@@ -264,9 +296,12 @@ Risk 5 (evidence holds sensitive data):
 Risk 6. By default the engine:
 
 - has **no telemetry, analytics or uploads** of any kind;
-- makes requests only to the target origin (`robots.txt`, pages). The page itself loads its own third-party
-  resources, exactly as a visitor's browser would; `--block-third-party` blocks them (and records what was
-  blocked), at the cost of an audit that no longer matches what visitors see;
+- makes requests only to the target origin (`robots.txt`, sitemaps, pages, link checks), and does not follow a
+  redirect of its own requests out of it. The page itself loads its own third-party resources, exactly as a visitor's
+  browser would; `--block-third-party` blocks them (and records what was blocked), at the cost of an audit that no
+  longer matches what visitors see. When the start URL redirects to another origin (e.g. to `www`), that origin becomes
+  the target from the first page on; nothing else moves it. One limit: the browser follows a **redirect** of the
+  site's own resource to a third party without asking, so it cannot be blocked; the report counts those;
 - ships axe-core inside the package (§11): nothing is fetched from a CDN;
 - writes self-contained HTML reports: inline CSS, no external resources, and a Content-Security-Policy
   `default-src 'none'` meta tag so the report cannot load anything even if audited content slipped through
@@ -337,6 +372,7 @@ class AuditModule:
     def on_page(self, page, info, ctx) -> None: ...      # called once per visited page, page is live
     def finalize(self, ctx) -> None: ...                 # after the crawl
     manual_checks: list[dict] = []                       # human checklist shown in the report
+    not_run_check = "axe-not-run"   # the check that says "my automated rules did not run on this page" (§2)
 ```
 
 Modules run on each page in ascending `order`: modules that only read the page first (performance measures an
@@ -344,6 +380,10 @@ untouched page), modules that interact with it (Tab key, viewport changes) last.
 `ctx.add_finding(...)`, `ctx.passed(...)` and `ctx.add_metric(...)`, and may reject their configuration with
 `validate_config` (exit 2 before the audit starts). Every visited page is loaded once
 and shared by all modules (one visit per page, polite to the target).
+
+An exception in a module never stops the others or the crawl: it goes to `errors` in `results.json` and to `run.log`.
+The module's row in `results.json` has `failed` (it completed on no page) and `not_run` (its automated rules ran on
+none); §2 says what they do to the exit code.
 
 External modules register through the `qa_audit.modules` entry point group; the core needs no change.
 
@@ -383,7 +423,8 @@ Automated checks:
   again blurred (transitions finished, caret hidden), identical in both states is `focus-not-visible` (`problem`,
   `medium`, confidence high, both screenshots as evidence), different passes (a ring drawn by a pseudo-element or a
   parent). Where the pixels cannot decide (no size, outside the viewport, an area that keeps changing on its own)
-  the element stays `focus-visible` (`needs-human`, confidence low). Only Tab is pressed; the focus and the scroll
+  the element stays `focus-visible` (`needs-human`, confidence low). Only Tab is pressed (Option+Tab in WebKit on macOS, where Tab alone skips links and buttons, as in
+  Safari); the focus and the scroll
   are put back where they were at the end of the walk.
 - **Reflow** (WCAG 1.4.10): at 320 CSS px wide, horizontal scrolling of the page is a `warning`, `medium`, with a
   screenshot; data tables and maps can legitimately scroll.
@@ -483,11 +524,11 @@ flags.
 | `mixed-content-passive` | … `http://` images, audio or video | warning · low |
 | `http-not-redirected` | `http://` start URL answers without redirecting to `https://` | warning · medium |
 | `tls-old-protocol` | TLS 1.1 or older | problem · high |
-| `tls-cert-expiring` | the certificate expires within 14 days | warning · medium |
+| `tls-cert-expiring` | the certificate expires within 14 days, or has expired (the title says so) | warning · medium |
 | `hsts-missing`, `hsts-short` | `https://` without `Strict-Transport-Security`, or `max-age` under 180 days | warning · low |
 | `csp-missing` | no `Content-Security-Policy` header or meta tag | warning · low |
 | `csp-unsafe` | `script-src` (or `default-src`) allows `'unsafe-inline'` without nonce or hash, `'unsafe-eval'`, or `*` | warning · low |
-| `clickjacking` | neither `X-Frame-Options` nor CSP `frame-ancestors` | warning · low (medium on pages with a password field) |
+| `clickjacking` | neither `X-Frame-Options` nor CSP `frame-ancestors` limits who can frame the page. `frame-ancestors` decides when both exist, as in browsers; `*`, `http:` and `https:` limit nothing | warning · low (medium on pages with a password field) |
 | `nosniff-missing` | no `X-Content-Type-Options: nosniff` | warning · low |
 | `version-disclosure` | `Server`, `X-Powered-By`, `X-AspNet-Version` or `X-AspNetMvc-Version` carry a version number | warning · low |
 | `cookie-not-secure` | an `https://` site sets a cookie without `Secure` | problem · medium |
@@ -563,10 +604,11 @@ to itself is not its own referrer.
 
 Links: every same-origin link seen on the audited pages is judged. Visited pages give their status directly; links
 the crawl did not visit (beyond depth or `max_pages`, or non-HTML such as PDFs) are checked with `HEAD` (falling
-back to `GET` when `HEAD` is refused), at most `max_link_checks` (default 50), with the crawl delay between them.
+back to `GET` when `HEAD` answers any error, since many servers refuse `HEAD` with a 403, 404 or 500), at most `max_link_checks` (default 50), with the crawl delay between them.
 Links excluded by the safety rules (§5) or disallowed by `robots.txt` are **never** requested. External links are
 not requested unless `check_external_links: true` (it sends traffic to third parties). Each finding lists the
-broken URLs with the pages that link to them. Aborted requests (navigation away, `--block-third-party`) are not
+broken URLs with the pages that link to them, and counts all those pages. A link that redirects to another origin
+works; the other origin is not requested. Aborted requests (navigation away, `--block-third-party`) are not
 failures.
 
 Listed forms (`--allow-submit` required):
@@ -617,6 +659,13 @@ does not delete them (they must survive between runs); `qa-audit baselines` list
 `qa-audit baselines --delete <host>` (or `all`) removes them. `--update-baseline` replaces them after a reviewed
 change. The report says where they are.
 
+The file is named after the page's path and query. When that name cannot say them exactly (`/shop/shoes` and
+`/shop-shoes` would share one, and so would `/Help` and `/help` on some disks), a short hash is added:
+`shop-shoes-1a2b3c4d.png`. A baseline an earlier version stored under the plain name is used and renamed when it can
+only belong to one known page; otherwise a new baseline is created, and the report says which happened. A baseline that
+is no longer a readable image makes the module fail on that page (§10), with the file and the way out
+(`--update-baseline`) in the message.
+
 Screenshots taller than `max_height` (default 8000 px) are cut there. The viewport is restored after the module
 runs; it runs after the modules that only read the page and before accessibility (whose keyboard walk leaves
 focus rings on screen).
@@ -637,7 +686,7 @@ auth:
   # username_selector / pass_selector / submit_selector: optional; detected otherwise
   success_url: "/account"           # regular expression on the URL after login ...
   # success_selector: "#logout"     # ... or a CSS selector that appears after login (one of the two is required)
-  # expired_url: "/login"           # optional; default: the path of login_url
+  # expired_url: "/login"           # optional; default: exactly the page of login_url
   # manual_timeout_s: 300
 ```
 
@@ -651,12 +700,20 @@ Rules:
 
 - **One attempt.** A failed login (success check not met within the timeout) stops the audit with exit 3 and is
   never retried, so a shared account is not locked.
+- **The success check must mean something.** A `success_url` that already matches the page that opens **before** the
+  login (e.g. `login_url` redirects to `/account/login` and `success_url` is `/account`) would call every login a
+  success: it is refused before anything is typed, with the advice to use `success_selector`.
 - **The login is the only form the engine submits without `--allow-submit`**, and only because it is configured.
   Logout-style links stay excluded (§5), so the crawl does not end the session.
-- **Session expiry.** A page whose final URL matches `expired_url` (default: the login path) after the login means
+- **Session expiry.** A page whose final URL matches `expired_url` (default: the login page itself, not a page whose
+  address only ends the same way) after the login means
   the session ended: the crawl stops, the page is not audited, and the report says so.
 - **Credentials.** Values are read from the environment at run time and never written anywhere: the redactor
-  replaces them (username and password) in every text the engine writes — findings, evidence, page data and logs.
+  replaces them (username and password) in every text the engine writes — findings, evidence, page data, addresses,
+  file names and logs —, also when percent-encoded or HTML-escaped. So are the `fields_env` values of listed forms
+  (§18), from six characters on: a shorter one would redact ordinary text. Two exceptions, for the user name only: the
+  scheme and host of an address, and the addresses the person listed (the start URL and `crawl.pages`), stay as
+  written.
   Traces are refused together with `auth` (they record what is typed); screenshots and videos can show the
   logged-in user's data, as any page content can.
 - **Configuration errors are exit 2 before the browser starts**: unknown method, `form` without `username_env` /
@@ -683,7 +740,7 @@ auth:
    storage) to `state_file` and exits: nothing is audited and no output folder is created. Exit codes: `0` saved ·
    `2` configuration error · `3` login failed · `4` browser could not start.
 2. An audit with `method: storage-state` starts the browser context from that file and does not log in. If the
-   start URL lands on the login page (`expired_url`, default the path of `login_url`), the saved session has
+   start URL lands on the login page (`expired_url`, default the page of `login_url`), the saved session has
    expired: exit 3 with a hint to run `qa-audit login` again. A page that lands there later stops the crawl, as in
    §20. The report notes the file's age.
 
@@ -725,12 +782,15 @@ exit codes as before.
    compatibility. Notes the engine records about an engine (e.g. the Firefox `crypto.getRandomValues` substitute,
    §13). Visual baseline comparisons (`visual-diff`, `visual-size-changed`), whose baselines are already per engine
    (§19); the visual module's overflow checks are compared.
-5. **Engines that cannot start.** Recorded in the compatibility report; the other engines still run.
+5. **Engines that cannot start, or fail with an internal error.** Recorded in the compatibility report; the other
+   engines still run.
 6. **Login.** `form` logs in once per engine (one attempt each): the account receives one login per engine, and the
    report says how many. `manual` is refused with several engines (exit 2), because the person would have to log in
    once per engine; the message suggests `storage-state` (§20.1), whose saved session works in every engine.
 7. **Exit code.** The worst of the runs: `1` if any engine has problems at or above `--fail-on`; `3` if the target
-   is unreachable (or the login fails) in every engine that started; `4` only when no engine starts. A target
+   is unreachable (or the login fails) in every engine that started; `4` when no engine starts, or when an engine
+   that started could not complete its audit (§2) and none found such problems. An engine that does not start beside
+   one that completes does not change the code. A target
    unreachable in some engines only is recorded as a difference. Compatibility differences are `needs-human` and
    never change the exit code. `--cleanup` removes the whole run folder.
 
@@ -764,9 +824,12 @@ qa-audit check --cdp http://127.0.0.1:9222 --page-url REGEX --label NAME
    itself in Git) with `check.json`, `check.md` and, per `--screenshots`, element screenshots. Findings, evidence,
    severities and the evidence rule are those of §9 and §11.
 5. **Redaction.** The values of the environment variables named with `--redact-env` (e.g. the credentials the test
-   typed) are replaced by `«NAME»` in everything written, as with `auth` (§20).
+   typed) are replaced by `«NAME»` in everything written, as with `auth` (§20). A name that is not set in the
+   environment cannot be redacted: stderr and the report's notes say which.
 6. **Exit codes.** `0` ok · `1` problems at or above `--fail-on` (default `none`: a check records, the test decides)
-   · `2` usage error (e.g. `--cdp` not on loopback) · `3` CDP unreachable or no tab matching.
+   · `2` usage error (e.g. `--cdp` not on loopback) · `3` CDP unreachable or no tab matching · `4` the check could not
+   be completed (the reason is on stderr, the details in `logs/run.log`), or axe did not run and `--fail-on` is not
+   `none`.
 
 The workspace side is a TypeScript helper, `tools/playwright/qa-audit.ts`: `await auditState(page,
 "checkout-error", { failOn: "high" })` runs `qa-audit check` for the page's current URL, attaches the report to the

@@ -229,6 +229,60 @@ class SpecRefs(unittest.TestCase):
             code = sr.main([self.ws, "compare", "analysis/plan.md"])
         self.assertEqual((code, out.getvalue().strip()), (0, "the workspace has no specs: section: nothing to compare"))
 
+    def cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = sr.main([self.ws, *args])
+        return code, out.getvalue()
+
+    def test_a_project_that_cannot_be_read_is_an_error_and_not_a_project_without_specs(self):
+        self.plan(self.SCEN)
+        path = os.path.join(self.ws, "project.yaml")
+        write(path, "specs: [\n")
+        code, out = self.cli("compare", "analysis/plan.md")
+        self.assertEqual(code, 2, out)
+        self.assertIn("project.yaml", out)
+        self.assertEqual(self.cli("compare", "analysis/plan.md", "--spec-root", self.v1)[0], 0)      # it needs no project
+        os.remove(path)
+        code, out = self.cli("compare", "analysis/plan.md")
+        self.assertEqual(code, 2, out)
+        self.assertIn("project.yaml", out)
+
+    def raw_plan(self, doc, name="raw.md"):
+        write(os.path.join(self.ws, "analysis", name), "# Plan\n\n```json spec_refs\n" + json.dumps(doc) + "\n```\n")
+        return f"analysis/{name}"
+
+    def test_a_reference_that_is_not_one_leaves_the_scenario_pending(self):
+        good = sr.cite(self.source, "specs/cart.md", "r-00000003")
+        for bad in ("specs/cart.md#r-00000002", None, {"path": 5, "rule_id": "r-00000002", "text": "x"},
+                    {"path": "specs/cart.md", "rule_id": "r-00000002", "text": 5}):
+            code, out = self.cli("compare", self.raw_plan({"scenarios": {"P1": [good, bad], "P2": [good]}}))
+            self.assertEqual(code, 3, out)
+            self.assertIn("pending review (could not be verified): P1", out)
+            self.assertIn("reusable as they are (every cited rule has the same text): P2", out)
+
+    def test_a_block_whose_scenarios_are_not_a_map_is_an_error_and_not_a_plan_without_references(self):
+        for doc in ({"scenarios": [{"id": "P1", "refs": []}]}, {"source": {}}, []):
+            code, out = self.cli("compare", self.raw_plan(doc))
+            self.assertEqual(code, 2, out)
+            self.assertIn("scenarios", out)
+
+    def test_two_scenarios_with_two_texts_of_one_rule_are_judged_apart(self):
+        now = sr.cite(self.source, "specs/cart.md", "r-00000003")
+        old = {**now, "text": "An older text.", "text_sha256": sr.digest("An older text.")}
+        for scenarios in ({"P1": [now], "P2": [old]}, {"P1": [old], "P2": [now]}):
+            code, out = self.cli("compare", self.raw_plan({"scenarios": scenarios}))
+            stale = next(s for s, refs in scenarios.items() if refs == [old])
+            self.assertEqual(code, 1)
+            self.assertRegex(out, rf"CHANGED specs/cart.md . r-00000003 .*scenarios {stale}\n")
+            self.assertIn("An older text.", out)
+
+    def test_a_manifest_that_is_not_one_only_leaves_the_revision_unknown(self):
+        self.plan(self.SCEN)
+        for content in ("[]", '{"files": ["specs/cart.md"]}', '{"snapshot": "x"}'):
+            write(os.path.join(self.v1, "MANIFEST.json"), content)
+            self.assertEqual(self.cli("compare", "analysis/plan.md")[0], 0, content)
+
     # --- the resume of a PBI record
 
     def run_(self, *args):

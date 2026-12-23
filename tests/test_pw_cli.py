@@ -115,14 +115,14 @@ class PwCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(os.path.basename(cmd[0]).split(".")[0], pw_cli.BIN)
         self.assertIn(os.path.join("e2e", "node_modules", ".bin"), cmd[0])
-        self.assertEqual(cmd[1:], ["-s=qa-repo", "goto", "https://example.com"])
+        self.assertEqual(cmd[1:], [f"-s={pw_cli.session_name(self.ws)}", "goto", "https://example.com"])
         self.assertEqual(kw["cwd"], os.path.join(self.ws, "e2e"))
 
     def test_a_session_given_by_the_caller_is_kept(self):
         self.install()
         _, _, _, fake = self.run_cli(["-s=other", "snapshot"], session=None)
         self.assertEqual(fake.calls[0][0].count("-s=other"), 1)
-        self.assertNotIn("-s=qa-repo", fake.calls[0][0])
+        self.assertEqual([a for a in fake.calls[0][0] if a.startswith("-s")], ["-s=other"])
 
     def test_placeholders_become_values_that_never_reach_the_output(self):
         self.install()
@@ -167,6 +167,56 @@ class PwCli(unittest.TestCase):
         self.install()
         with self.assertRaises(common.OutsideWorkspace):
             self.run_cli(["snapshot"], batch="../../outside")
+
+    # --- audit of 23.12.2026 ------------------------------------------------------------------------------------
+    def test_two_projects_never_share_a_session(self):
+        root = os.path.realpath(self._tmp.name)
+        folders = [os.path.join(root, *p) for p in (("shop", "repo"), ("bank", "repo"), ("other", "shop", "repo"))]
+        for folder in folders:
+            os.makedirs(folder)
+        names = [pw_cli.session_name(f) for f in folders]
+        self.assertEqual(len(set(names)), 3, names)
+        self.assertTrue(names[0].startswith("qa-shop-"), names[0])       # the project, not "repo"
+        self.assertEqual(pw_cli.session_name(folders[0] + os.sep), names[0])        # the same in every command
+        long = pw_cli.session_name(os.path.join(root, "a very long name of a project " * 4, "repo"))
+        self.assertRegex(long, r"^qa-[a-z0-9-]{1,40}$")
+
+    def test_a_file_named_by_the_caller_is_redacted_too(self):
+        self.install()
+        for args in ([f"--filename={os.path.join(self.ws, 'mine.md')}"], ["--filename=../mine.txt"], ["--filename=../mine.out"]):
+            path = os.path.join(self.ws, "e2e", args[-1].split("=", 1)[1])
+
+            def fake(cmd, path=path, **kw):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f"- textbox: {FAKE_LOGIN}")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            self.assertEqual(self.run_cli(["snapshot", *args], fake=fake)[0], 0)
+            with open(path, encoding="utf-8") as f:
+                self.assertNotIn(FAKE_LOGIN, f.read(), args)
+
+    def test_a_command_that_never_ends_is_exit_1(self):
+        self.install()
+
+        def hangs(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+        code, _, err, _ = self.run_cli(["fill", "e1", "{{SHOP_PASS}}"], fake=hangs)
+        self.assertEqual(code, 1)
+        self.assertIn("did not end", err)
+        self.assertNotIn(FAKE_LOGIN, err)
+
+    def test_a_project_it_cannot_read_is_said_without_a_traceback(self):
+        self.write("project.yaml", "web: [unclosed")
+        for args in (["check", self.ws], ["run", self.ws, "--", "snapshot"], ["check", os.path.join(self.ws, "missing")]):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pw_cli.main(args), 1)
+            self.assertIn("NOT READY", err.getvalue())
+        self.write("project.yaml", f'web:\n  cli_version: "{PIN}"\n')
+        self.install()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pw_cli.main(["run", self.ws, "--batch", "../../x", "--", "snapshot"]), 2)
+        self.assertIn("REFUSED", err.getvalue())
 
 
 if __name__ == "__main__":

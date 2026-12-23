@@ -1,7 +1,10 @@
 """Functional checks as pure functions (docs/qa-audit.md §18). No browser, no network."""
 
+import types
 import unittest
 
+from qa_audit.browser.discovery import CrawlResult, PageInfo
+from qa_audit.core import config, runner
 from qa_audit.modules.functional import checks
 from qa_audit.modules.functional.module import MODULE
 
@@ -68,6 +71,62 @@ class Configuration(unittest.TestCase):
         problems = MODULE.validate_config({"forms": [{"page": "("}, {"page": "/x", "selector": "form",
                                                                      "fields": ["a"]}], "max_link_checks": -1})
         self.assertEqual(len(problems), 3)
+
+
+class LinkReport(unittest.TestCase):
+    """The links of a finished crawl judged with a fake HTTP client: {(method, path): status or exception}."""
+
+    def audit(self, pages, answers):
+        self.asked = []
+
+        def ask(url, method="GET", **kw):
+            path = url[len(OWN):]
+            self.asked.append((method, path))
+            status = answers.get((method, path), 200)
+            if isinstance(status, Exception):
+                raise status
+            return types.SimpleNamespace(status=status, url=url, headers={})
+
+        client = types.SimpleNamespace(fetch=ask)
+        from qa_audit.browser.session import Session
+        cfg = config.build(None, {"crawl": {"delay_ms": 0}}, module_defaults={"functional": MODULE.default_config()})
+        ctx = runner.RunContext(cfg, None, None)
+        ctx.session = Session(cfg, None, OWN + "/")
+        ctx.session.request = lambda: client
+        ctx.crawl = CrawlResult(pages=pages)
+        MODULE.finalize(ctx)
+        return {f.check: f for f in ctx.findings}
+
+    def page(self, path, links=(), **over):
+        over = {"status": 200, "audited": True, **over}
+        return PageInfo(url=OWN + path, depth=0, final_url=OWN + path, links=[OWN + x for x in links], **over)
+
+    def test_every_page_that_links_to_a_broken_address_is_counted_and_a_comma_is_kept(self):
+        found = self.audit([self.page("/", ["/a,b"]), self.page("/x,y", ["/a,b", "/gone"])],
+                           {(m, p): 404 for m in ("HEAD", "GET") for p in ("/a,b", "/gone")})
+        f = found["broken-link"]
+        self.assertEqual(f.actual, "2 occurrence(s) on 2 page(s)")
+        self.assertEqual(f.url, OWN + "/")
+        self.assertEqual(f.description, f"Pages: {OWN}/, {OWN}/x,y")
+        self.assertIn(f"{OWN}/a,b: HTTP 404; linked from {OWN}/, {OWN}/x,y", f.evidence[0].value)
+
+    def test_a_head_refused_with_any_error_is_asked_again_with_get(self):
+        for status in (403, 404, 405, 500, 501):
+            with self.subTest(status=status):
+                self.assertEqual(self.audit([self.page("/", ["/doc"])], {("HEAD", "/doc"): status}), {})
+                self.assertEqual(self.asked, [("HEAD", "/doc"), ("GET", "/doc")])
+        self.assertEqual(self.audit([self.page("/", ["/doc"])], {}), {})
+        self.assertEqual(self.asked, [("HEAD", "/doc")])
+
+    def test_a_download_or_an_empty_answer_is_not_a_broken_link(self):
+        from qa_audit.browser.discovery import NOT_A_PAGE
+        start = self.page("/", ["/export", "/ping"])
+        known = self.page("/export", status=200, audited=False, error=NOT_A_PAGE)
+        unknown = self.page("/ping", status=None, audited=False, error=NOT_A_PAGE)
+        self.assertEqual(self.audit([start, known, unknown], {("HEAD", "/ping"): 204}), {})
+        self.assertEqual(self.asked, [("HEAD", "/ping")])
+        gone = self.audit([start, known, unknown], {("HEAD", "/ping"): 404, ("GET", "/ping"): 404})
+        self.assertIn("/ping: HTTP 404", gone["broken-link"].evidence[0].value)
 
 
 if __name__ == "__main__":

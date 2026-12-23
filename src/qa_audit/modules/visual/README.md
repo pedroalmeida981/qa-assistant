@@ -41,7 +41,8 @@ Baselines are screenshots of the audited site, so they are personal to your mach
 `~/.qa-audit/baselines/<host_port>/<engine>/<viewport>/<page>.png`, outside any repository and the output folder,
 with a `.gitignore` of `*` at the root. `--cleanup` does not delete them (they must survive between runs);
 `qa-audit baselines` lists them and `qa-audit baselines --delete <host>` (or `all`) removes them. The report says
-where they are.
+where they are. `<page>` is the path and query, plus a short hash when the name alone could mean two pages
+(docs/qa-audit.md §19).
 
 Workflow: first run creates the baselines; later runs compare; review a `visual-diff`, and if the change is
 intended, run once with `--update-baseline`.

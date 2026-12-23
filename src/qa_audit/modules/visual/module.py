@@ -53,6 +53,13 @@ class Visual(AuditModule):
             problems.append("modules.visual.max_diff_ratio must be a number from 0 to 1")
         if not isinstance(cfg.get("tolerance", 16), int) or not 0 <= cfg.get("tolerance", 16) <= 255:
             problems.append("modules.visual.tolerance must be an integer from 0 to 255")
+        mask = cfg.get("mask") or []
+        if not isinstance(mask, list) or not all(isinstance(x, str) for x in mask):
+            problems.append("modules.visual.mask must be a list of CSS selectors")
+        if not isinstance(cfg.get("max_height", 8000), int) or cfg.get("max_height", 8000) < 1:
+            problems.append("modules.visual.max_height must be an integer (pixels)")
+        if cfg.get("baseline_dir") is not None and not isinstance(cfg["baseline_dir"], str):
+            problems.append("modules.visual.baseline_dir must be a folder")
         return problems
 
     # --- per page ------------------------------------------------------------------------------------------
@@ -99,9 +106,12 @@ class Visual(AuditModule):
         compare.crop_height(current, int(cfg.get("max_height", 8000)))
         baseline = compare.baseline_path(st["root"], url, engine, vp["name"])
         label = f"{vp['name']} {vp['width']}x{vp['height']}"
+        known = {u for p in ctx.pages for u in (p.url, p.final_url, *p.links) if u}
+        old = compare.adopt_old_baseline(st["root"], url, engine, vp["name"], known)
+        if old:
+            st[f"old {old}"] = st.get(f"old {old}", 0) + 1
         if cfg.get("update_baseline") or not os.path.isfile(baseline):
-            os.makedirs(os.path.dirname(baseline), exist_ok=True)
-            shutil.copyfile(current, baseline)
+            compare.save_baseline(current, baseline)
             result = "baseline updated" if cfg.get("update_baseline") else "baseline created"
             st[result] = st.get(result, 0) + 1
             ctx.add_metric(self.name, url, f"visual diff ({label})", None, "%", "", result)
@@ -142,6 +152,13 @@ class Visual(AuditModule):
             ctx.notes.append(f"visual: baselines in {st['root']}" + (f" ({made})" if made else "")
                              + "; they are screenshots of the audited site and are not removed by --cleanup "
                                "(qa-audit baselines --delete <host>)")
+        if st.get("old renamed"):
+            ctx.notes.append(f"visual: {st['old renamed']} baseline(s) of an earlier version were used and renamed "
+                             "(docs/qa-audit.md §19)")
+        if st.get("old ambiguous"):
+            ctx.notes.append(f"visual: {st['old ambiguous']} baseline(s) of an earlier version were not used, because "
+                             "two pages of the site shared the same file: a new baseline was created for each page "
+                             "(docs/qa-audit.md §19)")
         for check, hits in st.get("hits", {}).items():
             title, status, severity, confidence, expected, recommendation = RULES[check]
             url0 = hits[0][0]

@@ -14,7 +14,7 @@ from __future__ import annotations
 import base64
 import urllib.parse
 
-from adapters.tracker.errors import ConfigError, Conflict, HttpError
+from adapters.tracker.errors import ConfigError, Conflict, HttpError, InvalidInput
 from adapters.tracker.http import paginate_offset, paginate_token
 
 BATCH = 200          # work items per workitemsbatch (the documented maximum)
@@ -156,7 +156,8 @@ class AdoApi:
     # -- work items ---------------------------------------------------------------------------------------------------
 
     def wiql(self, query: str, top: int = WIQL_TOP) -> list[int]:
-        """The ids a flat WIQL returns (a read sent with POST)."""
+        """The ids a flat WIQL returns (a read sent with POST), at most `top`: with that many, some may be missing. A
+        query over links (a tree or direct links) answers without `workItems`: exit 4, never "no work items"."""
         try:
             data = self.client.post(self.path(f"{self.p}/_apis/wit/wiql", **{"$top": top}), json_body={"query": query},
                                     read=True).json() or {}
@@ -164,7 +165,10 @@ class AdoApi:
             if e.status == 400:
                 raise Conflict(f"Azure DevOps refused the WIQL ({_message(e.body)})") from None
             raise
-        return [int(w["id"]) for w in data.get("workItems") or []]
+        if not isinstance(data.get("workItems"), list):
+            raise InvalidInput(f"the WIQL is not a flat query (Azure DevOps answered {data.get('queryType') or 'no list'}"
+                               "): use SELECT [System.Id] FROM WorkItems, not WorkItemLinks")
+        return [int(w["id"]) for w in data["workItems"]]
 
     def batch(self, ids: list, fields: list[str] | None = None, expand: str | None = None) -> dict[int, dict]:
         """id -> work item, in groups of 200; ids that do not exist are left out (errorPolicy Omit)."""

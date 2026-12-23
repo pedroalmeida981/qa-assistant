@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from typing import ClassVar
 from unittest import mock
@@ -847,6 +848,59 @@ class CommandLine(Base):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = ws.main(list(args))
         return code, out.getvalue()
+
+    def test_one_broken_project_never_hides_the_others(self):
+        make_project(self.root, "good")
+        for n, bad in enumerate(({"modules": 5}, {"modules": [{"api": "x"}]}, {"modules": ["api"], "api": "x"},
+                                 {"mobile": "x"}, {"environments": {"test": "https://[bad"}}, {"web": {1: "a", "b": "c"}})):
+            make_project(self.root, f"bad{n}", **bad)
+        with mock.patch("validate_project.workspace_identity.problems",
+                        side_effect=lambda p: 1 / 0 if p.get("company") == "odd" else []):      # a check that breaks
+            make_project(self.root, "odd", company="odd")
+            code, out = self.run_("list", "--root", self.root)
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"valid +good")
+        self.assertRegex(out, r"incomplete +odd")
+        for n in range(4):
+            self.assertRegex(out, rf"incomplete +bad{n}")
+
+    def test_the_parsers_message_is_shown_without_the_content(self):
+        path = make_project(self.root, "good")
+        with open(os.path.join(path, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write("token: [s3cr3t\nb: c")
+        code, out = self.run_("resolve", "good", "--root", self.root)
+        self.assertEqual(code, 1)
+        self.assertIn("project.yaml is not valid YAML: line 2, column 2", out)
+        self.assertNotIn("s3cr3t", out)
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "permissions do not apply")
+    def test_a_root_that_cannot_be_read_is_an_error(self):
+        make_project(self.root, "good")
+        os.chmod(self.root, 0)
+        self.addCleanup(os.chmod, self.root, 0o755)
+        for args in (("list",), ("resolve", "good"), ("resolve",)):
+            with self.subTest(args=args), mock.patch("os.getcwd", return_value=self.neutral):
+                code, out = self.run_(*args, "--root", self.root)
+                self.assertEqual(code, 4)
+                self.assertIn("cannot be read", out)
+
+    def test_a_name_matches_whatever_its_unicode_form(self):
+        nfd, nfc = unicodedata.normalize("NFD", "Café Zürich"), unicodedata.normalize("NFC", "Café Zürich")
+        make_project(self.root, nfd)
+        self.assertEqual(self.resolve(nfc).outcome, "selected")
+        self.assertEqual(self.resolve(nfd).outcome, "selected")
+
+    def test_a_tilde_in_the_root_and_a_bare_configuration_name(self):
+        home = os.path.expanduser("~")
+        self.assertEqual(ws.workspaces_root(environ={"QA_WORKSPACES_ROOT": "~/shops"}, config_path=self.config)[0],
+                         os.path.join(home, "shops"))
+        self.assertEqual(ws.workspaces_root("~/shops", {}, self.config)[0], os.path.join(home, "shops"))
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.neutral)
+        code, text = ws.set_root(self.root, {"QA_ASSISTANT_CONFIG": "config.json"})
+        self.assertEqual(code, 0, text)
+        self.assertTrue(os.path.isfile(os.path.join(self.neutral, "config.json")))
 
     def test_list_and_resolve_and_exit_codes(self):
         make_project(self.root, "demo/shop")

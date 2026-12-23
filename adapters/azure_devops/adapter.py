@@ -12,36 +12,52 @@ Azure DevOps makes them wrong; the plan's note of 10.3 lists where and why.
 from __future__ import annotations
 
 import base64
-import os
 
 from adapters.tracker.base import (
     Plan,
     TrackerAdapter,
     batch_marker,
+    bug_status_changes,
     case_marker,
+    evidence_bytes,
+    evidence_label,
     fill_template,
     significant_words,
     split_evidence,
+    upload_names,
 )
 from adapters.tracker.config import is_question
-from adapters.tracker.errors import ConfigError, Conflict, HttpError, UncertainWrite
-from adapters.tracker.record import IdCache, read_cases, write_cases
+from adapters.tracker.errors import (
+    ConfigError,
+    Conflict,
+    HttpError,
+    InvalidInput,
+    UncertainWrite,
+)
+from adapters.tracker.record import IdCache, read_cases, write_cases, writer_lock
 
 from . import fields as F
 from . import steps as S
-from .api import AdoApi, chunks, wiql_string
+from .api import WIQL_TOP, AdoApi, chunks, wiql_string
 from .html import plain, to_html
 
 ZERO = "00000000-0000-0000-0000-000000000000"
 ID_CHUNK = 50             # IDs per resolution WIQL (field/tag)
 RESULTS_CHUNK = 100       # results per PATCH
 COMMENT_MAX = 1000        # a test result's comment (the documented maximum)
+CANDIDATES = 50           # bug-search shows at most this many
 CASE_KEYS = ("area", "feature", "preconditions", "priority", "role", "platform", "technique", "origin")
 STEPS = "Microsoft.VSTS.TCM.Steps"
 PARAMETERS = "Microsoft.VSTS.TCM.Parameters"
 TESTED_BY = "Microsoft.VSTS.Common.TestedBy-Forward"
 BASIC = ("the project uses the Basic process, which has no Bug work item type: the adapter needs Agile or Scrum "
          "(or a process inherited from one of them)")
+
+
+def _points_by_case(suite_cases: list[dict]) -> dict[int, dict]:
+    """work item id -> {configuration name: test point id}, from a suite's test cases."""
+    return {int((tc.get("workItem") or {}).get("id") or 0):
+            {a.get("configurationName"): a.get("id") for a in tc.get("pointAssignments") or []} for tc in suite_cases}
 
 
 def _int(value) -> int | None:
@@ -151,8 +167,16 @@ class AzureDevOpsAdapter(TrackerAdapter):
     # shared resolution
     # =============================================================================================================
 
+    def _all_ids(self, query: str) -> list[int]:
+        """Every id of a query, or exit 4: at the limit nobody knows what was cut."""
+        ids = self.api.wiql(query)
+        if len(ids) >= WIQL_TOP:
+            raise InvalidInput(f"the query gives {WIQL_TOP} work items or more: narrow the query (e.g. --query with an "
+                               "area, a tag or a state)")
+        return ids
+
     def _wiql(self, where: str) -> list[int]:
-        return self.api.wiql(f"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND {where} "
+        return self._all_ids(f"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND {where} "
                              "ORDER BY [System.Id]")
 
     def _type_clause(self, type_name: str) -> str:
@@ -406,12 +430,26 @@ class AzureDevOpsAdapter(TrackerAdapter):
         problems += self._required(ops, on_type, type_name, what)
         return ops
 
-    def _evidence(self, item, plan: Plan) -> list[str]:
+    def _evidence(self, item, plan: Plan, record) -> list[tuple[str, str, str]]:
+        """(file, its path in the run log, the name it is uploaded with) of what the record does not have yet."""
         files = item.data.get("evidence")
         files = [files] if isinstance(files, str) else list(files or [])
         send, skipped = split_evidence(self.ctx.workspace, files, self.config)
         plan.not_sent += [f"{item.tc} (evidence) {s}" for s in skipped]
-        return send
+        done = record.find("attachment", item.tc)
+        paths = {w["path"] for w in done if w.get("path")}
+        names = [w.get("file") for w in done if not w.get("path")]      # a record from before the path was kept
+        out = []
+        for path, name in upload_names(self.ctx.workspace, send).items():
+            label = evidence_label(self.ctx.workspace, path)
+            base = label.rsplit("/", 1)[-1]
+            if label in paths:
+                continue
+            if base in names:
+                names.remove(base)
+                continue
+            out.append((path, label, name))
+        return out
 
     def plan_apply(self, batch, record):
         api, plan = self.api, Plan()
@@ -421,7 +459,8 @@ class AzureDevOpsAdapter(TrackerAdapter):
         plan.notes += notes
         points = self.resolve_points(batch.to_send, cases) if tcs else {}
         # existing bugs of the batch (linked to the results, commented, their state changed)
-        refs = sorted({str(i.data["bug"]).strip() for i in batch.items if i.data.get("bug") not in (None, "")})
+        refs = sorted({i.bug for i in batch.items if i.bug})
+        changes = bug_status_changes(batch, record, "state")
         bad = [b for b in refs if _int(b) is None]
         if bad:
             raise Conflict(f"bug(s) of the batch that are not work item ids: {bad}: nothing sent")
@@ -460,22 +499,19 @@ class AzureDevOpsAdapter(TrackerAdapter):
         # bug to a test result and commenting add revisions to it)
         states = {}
         allowed = None
-        for item in batch.items:
-            want = item.data.get("bug_status")
-            if want in (None, "") or record.find("state", item.tc):
-                continue
-            bug = bugs[str(item.data["bug"]).strip()]
-            if str(bug["state"]).lower() == str(want).lower():
-                plan.notes.append(f"{item.tc}: {bug['id']} is already {want}: no state change")
+        for ref, (want, tcs_of_bug) in changes.items():
+            bug, who = bugs[ref], ", ".join(tcs_of_bug)
+            if str(bug["state"]).lower() == want.lower():
+                plan.notes.append(f"{who}: {bug['id']} is already {want}: no state change")
                 continue
             if allowed is None:
                 allowed = [str(s) for s in (api.type_fields(bug_type).get("System.State") or {})
                            .get("allowedValues") or []]
             if allowed and want not in allowed:
-                raise Conflict(f"{item.tc}: {want!r} is not a state of {bug_type!r} ({allowed}): nothing sent")
-            states[item.tc] = {"bug": bug["id"], "rev": bug["rev"], "state": want}
+                raise Conflict(f"{who}: {want!r} is not a state of {bug_type!r} ({allowed}): nothing sent")
+            states[ref] = {"bug": bug["id"], "rev": bug["rev"], "state": want, "cases": tcs_of_bug}
             plan.add("updated bugs", "PATCH", f"/_apis/wit/workitems/{bug['id']}",
-                     f"{bug['id']}: {bug['state']} -> {want} (test /rev {bug['rev']})", item.tc)
+                     f"{bug['id']}: {bug['state']} -> {want} (test /rev {bug['rev']}) for {who}", tcs_of_bug[0])
         # results: one test run per batch
         run = None
         for w in record.find("run"):
@@ -484,7 +520,8 @@ class AzureDevOpsAdapter(TrackerAdapter):
                              environment=batch.run["environment"], build=batch.run["build"])
         comment = f"{marker} · environment {batch.run['environment']} · build {batch.run['build']}"
         if run is None and batch.to_send and record.exists:
-            hits = [r for r in api.runs(self.plan_id) if str(r.get("comment") or "").startswith(marker)]
+            hits = [r for r in api.runs(self.plan_id)       # the whole marker: qa-batch-b_1 is not qa-batch-b_12
+                    if (str(r.get("comment") or "") + " ").startswith(marker + " ")]
             if len(hits) > 1:
                 raise Conflict(f"{len(hits)} test runs of plan {self.plan_id} carry {marker}: "
                                f"{[r.get('id') for r in hits]}")
@@ -504,34 +541,37 @@ class AzureDevOpsAdapter(TrackerAdapter):
                 if n in done_chunks:
                     continue
                 desc = ", ".join(f"{i.tc} (point {points[i.tc]['point']}) {i.target}"
-                                 + (f" [bug {i.data['bug']}]" if i.data.get("bug") else "")
+                                 + (f" [bug {i.bug}]" if i.bug else "")
                                  + (" [bug: the new one]" if i.tc in new_bugs or i.tc in reused
                                     or i.tc in recorded_bugs else "") for i in group)
                 plan.add("results", "PATCH", "/_apis/test/Runs/<run>/results",
                          f"chunk {n}/{len(groups)}: {desc}")
+                plan.notes += [f"{i.tc}: the result's comment is cut at {COMMENT_MAX} characters (the limit of Azure "
+                               "DevOps): the whole text stays in the run log" for i in group
+                               if len(self._redact(i.data.get("actual_result"), i.tc, [])) > COMMENT_MAX]
             for item in batch.to_send:
-                files = [f for f in self._evidence(item, plan)
-                         if not any(w.get("file") == os.path.basename(f) for w in record.find("attachment", item.tc))]
+                files = self._evidence(item, plan, record)
                 if files:
                     evidence[item.tc] = files
-                    for f in files:
+                    for _, label, name in files:
                         plan.add("results", "POST", "/_apis/test/Runs/<run>/Results/<result>/attachments",
-                                 f"{item.tc}: {os.path.basename(f)}", item.tc)
+                                 f"{item.tc}: attaches {label}" + (f" as {name}" if not label.endswith(f"/{name}")
+                                                                   else ""), item.tc)
             if not record.find("run_completed"):
                 plan.add("results", "PATCH", "/_apis/test/runs/<run>", "state Completed")
         # existing bugs: a comment on each
         comments = []
         for item in batch.to_send:
-            ref = item.data.get("bug")
-            if ref in (None, "") or record.find("comment", item.tc):
+            ref = item.bug
+            if not ref or record.find("comment", item.tc):
                 continue
-            tag = f"{marker} · {item.tc}"
+            tag = f"{marker} · {item.tc}:"      # with the colon: TC-1 is not TC-12
             if record.exists and any(tag in plain(c.get("text")) for c in api.comments(int(ref))):
                 plan.notes.append(f"{item.tc}: the comment on {ref} is already there (an earlier run): not repeated")
                 continue
             comments.append(item.tc)
             plan.add("updated bugs", "POST", f"/_apis/wit/workItems/{ref}/comments",
-                     f"{ref}: comment \"{tag}: {item.status}\" with the actual result", item.tc)
+                     f"{ref}: comment \"{tag} {item.status}\" with the actual result", item.tc)
         plan.data = {"cases": cases, "points": points, "bugs": bugs, "new_bugs": new_bugs, "reused": reused,
                      "states": states, "run": run, "name": name, "comment": comment, "groups": len(groups),
                      "evidence": evidence, "comments": comments}
@@ -557,10 +597,11 @@ class AzureDevOpsAdapter(TrackerAdapter):
             record.add("bug", tc, id=int(created["id"]))
         new_bug = {w["case"]: int(w["id"]) for w in record.find("bug")}
         # 2. bug_status (the rev read at the resolution: a concurrent edit is a 412, exit 2)
-        for tc, st in d["states"].items():
+        for st in d["states"].values():
             api.update_work_item(st["bug"], [{"op": "test", "path": "/rev", "value": st["rev"]},
                                              {"op": "add", "path": "/fields/System.State", "value": st["state"]}])
-            record.add("state", tc, bug=st["bug"], state=st["state"])
+            for tc in st["cases"]:
+                record.add("state", tc, bug=st["bug"], state=st["state"])
         if not batch.to_send:
             self._comments(batch, d, record)
             return
@@ -601,7 +642,7 @@ class AzureDevOpsAdapter(TrackerAdapter):
                 text = self._redact(item.data.get("actual_result"), item.tc, [])
                 if text:
                     entry["comment"] = text[:COMMENT_MAX]
-                linked = [str(item.data["bug"]).strip()] if item.data.get("bug") not in (None, "") else []
+                linked = [item.bug] if item.bug else []
                 if item.tc in new_bug:
                     linked.append(str(new_bug[item.tc]))
                 if linked:
@@ -615,19 +656,15 @@ class AzureDevOpsAdapter(TrackerAdapter):
             # a run from an earlier send may have them already (an upload without an answer): looked up first
             existing = {a.get("fileName") or a.get("name") for a in api.attachments(run_id, rid)} \
                 if d["run"] is not None else set()
-            for path in files:
-                fname = os.path.basename(path)
+            for path, label, fname in files:
                 if fname in existing:
-                    record.add("attachment", tc, result=rid, file=fname, reused=True)
+                    record.add("attachment", tc, result=rid, file=fname, path=label, reused=True)
                     continue
-                with open(path, "rb") as f:
-                    data = f.read()
-                if fname.lower().endswith((".txt", ".log", ".json", ".md", ".csv", ".xml", ".html")):
-                    data = self.ctx.redactor.text(data.decode("utf-8", errors="replace")).encode("utf-8")
+                data = evidence_bytes(path, self.ctx.redactor)
                 created = api.add_attachment(run_id, rid, {"stream": base64.b64encode(data).decode("ascii"),
                                                            "fileName": fname, "comment": batch_marker(batch.batch_id),
                                                            "attachmentType": "GeneralAttachment"})
-                record.add("attachment", tc, result=rid, file=fname, id=created.get("id"))
+                record.add("attachment", tc, result=rid, file=fname, path=label, id=created.get("id"))
         # 6. the run completed
         if not record.find("run_completed"):
             api.update_run(run_id, {"state": "Completed"})
@@ -640,7 +677,7 @@ class AzureDevOpsAdapter(TrackerAdapter):
         items = {i.tc: i for i in batch.items}
         for tc in d["comments"]:
             item = items[tc]
-            ref = int(item.data["bug"])
+            ref = int(item.bug)
             text = (f"{marker} · {tc}: {item.status} · environment {batch.run['environment']} · build "
                     f"{batch.run['build']}\n{self._redact(item.data.get('actual_result'), tc, [])}").strip()
             created = self.api.add_comment(ref, to_html(text))
@@ -669,7 +706,7 @@ class AzureDevOpsAdapter(TrackerAdapter):
             if str(got).lower() != str(item.target).lower():
                 differences.append(f"{item.tc} (result {rid}): {item.target} sent, {got} read back")
             linked = {str(b.get("id")) for b in r.get("associatedBugs") or []}
-            wanted = [str(item.data["bug"]).strip()] if item.data.get("bug") not in (None, "") else []
+            wanted = [item.bug] if item.bug else []
             if item.tc in new_bug:
                 wanted.append(str(new_bug[item.tc]))
             differences += [f"{item.tc} (result {rid}): bug {b} not linked to the result" for b in wanted
@@ -725,9 +762,13 @@ class AzureDevOpsAdapter(TrackerAdapter):
             if len(nxt) != len(passes[-1]):
                 passes.append(nxt)
         for n, crit in enumerate(passes, 1):
-            ids = self._wiql(" AND ".join([base] + [c[1] for c in crit]))[:50]
+            ids = sorted(self._wiql(" AND ".join([base] + [c[1] for c in crit])), reverse=True)     # newest first
             if not ids:
                 continue
+            if len(ids) > CANDIDATES:
+                self.ctx.out(f"{len(ids) - CANDIDATES} older one(s) not shown: give the draft more fields (area, feature, "
+                             "platform) to narrow the search.")
+                ids = ids[:CANDIDATES]
             items = self.api.batch(ids, list(dict.fromkeys(wanted)))
             out = []
             for wid in ids:
@@ -735,7 +776,7 @@ class AzureDevOpsAdapter(TrackerAdapter):
                 matched = [c[0] for c in crit] + [c[0] for c in criteria if c not in crit and self._matches(f, c[2])]
                 out.append({"key": str(wid), "summary": f.get("System.Title"), "status": f.get("System.State"),
                             "matched": [c[0] for c in criteria if c[0] in matched], "pass": n})
-            out.sort(key=lambda c: (-len(c["matched"]), int(c["key"])))
+            out.sort(key=lambda c: (-len(c["matched"]), -int(c["key"])))
             return out
         return []
 
@@ -762,7 +803,7 @@ class AzureDevOpsAdapter(TrackerAdapter):
         type_name = self.cases_cfg["work_item_type"]
         in_plan: dict[int, list[dict]] = {}
         if query:
-            ids = api.wiql(query)
+            ids = self._all_ids(query)
         else:
             ids = []
             for sid in self._suite_ids():
@@ -774,13 +815,15 @@ class AzureDevOpsAdapter(TrackerAdapter):
         items = api.batch(ids, wanted)
         meta = api.fields()
         # shared steps: expanded to text from their own Steps
-        refs, parsed = set(), {}
+        parsed, shared = {}, {}
         for wid, wi in items.items():
             steps, simplified = S.parse((wi.get("fields") or {}).get(STEPS))
             parsed[wid] = (steps, simplified)
-            refs |= {s["shared"] for s in steps if "shared" in s}
-        shared = {k: S.parse((v.get("fields") or {}).get(STEPS))[0]
-                  for k, v in (api.batch(sorted(refs), ["System.Id", STEPS]) if refs else {}).items()}
+        refs = {s["shared"] for steps, _ in parsed.values() for s in steps if "shared" in s}
+        while refs:     # shared steps may use other shared steps
+            read = api.batch(sorted(refs), ["System.Id", STEPS])
+            shared.update({k: S.parse((read[k].get("fields") or {}).get(STEPS))[0] if k in read else None for k in refs})
+            refs = {s["shared"] for k in refs for s in shared[k] or [] if "shared" in s} - set(shared)
         if ids:
             in_plan = self.case_points(list(items))
         back: dict[str, str] = {}
@@ -818,14 +861,8 @@ class AzureDevOpsAdapter(TrackerAdapter):
                     simplified = simplified or s
             steps, s = parsed[wid]
             simplified = simplified or s
-            expanded = []
-            for step in steps:
-                if "shared" in step:
-                    expanded += shared.get(step["shared"]) or []
-                    flags.append({"case": cid, "flag": f"shared_steps: work item {step['shared']} expanded to text "
-                                                       "(never written back)"})
-                else:
-                    expanded.append(step)
+            expanded, how = S.expand(steps, shared)
+            flags += [{"case": cid, "flag": f"shared_steps: {x}"} for x in how]
             case["steps"] = expanded
             case["expected"] = expanded[-1]["expected"] if expanded else None
             if "<param" in str(f.get(PARAMETERS) or ""):
@@ -868,11 +905,12 @@ class AzureDevOpsAdapter(TrackerAdapter):
         if dup:
             raise Conflict("two work items with the same internal ID: nothing written",
                            [f"{c}: {w}" for c, w in dup.items()])
-        cache = IdCache(self.ctx.workspace, "azure-devops")
-        for case in cases:
-            cache.set(case["id"], id=int(case["key"]), points=points_of.get(case["id"]) or None)
-        cache.save()
-        write_cases(self.ctx.workspace, "azure-devops", cases, flags, self.ctx.now)
+        with writer_lock(self.ctx.workspace):
+            cache = IdCache(self.ctx.workspace, "azure-devops")
+            for case in cases:
+                cache.set(case["id"], id=int(case["key"]), points=points_of.get(case["id"]) or None)
+            cache.save()
+            write_cases(self.ctx.workspace, "azure-devops", cases, flags, self.ctx.now)
         return {"cases": len(cases), "flags": [f"{x['case']}: {x['flag']}" for x in flags]}
 
     # =============================================================================================================
@@ -935,17 +973,16 @@ class AzureDevOpsAdapter(TrackerAdapter):
         if problems:
             raise ConfigError(f"{len(problems)} problem(s) with the cases' fields: nothing created", problems)
         # added to the suite: the cases created, and those an earlier run created but did not add
-        in_suite = set()
+        in_suite = {}
         waiting = [int(w["id"]) for w in recorded.values()] + list(reused.values())
-        if waiting and not record.find("suite"):
-            in_suite = {int((tc.get("workItem") or {}).get("id") or 0)
-                        for tc in api.suite_cases(self.plan_id, int(suite), waiting)}
-        pending_suite = [w for w in waiting if w not in in_suite]
+        if waiting:
+            in_suite = _points_by_case(api.suite_cases(self.plan_id, int(suite), waiting))
+        pending_suite = [] if record.find("suite") else [w for w in waiting if w not in in_suite]
         if todo or pending_suite:
             plan.add("cases", "POST", f"/_apis/testplan/Plans/{self.plan_id}/Suites/{suite}/TestCase",
                      f"add the {len(todo) + len(pending_suite)} new case(s) to suite {suite} (its configurations make "
                      "the test points)")
-        plan.data = {"creates": creates, "reused": reused, "suite": int(suite), "in_suite": sorted(in_suite)}
+        plan.data = {"creates": creates, "reused": reused, "suite": int(suite), "in_suite": in_suite}
         return plan
 
     def _case_ops(self, case, name, meta, on_type, problems, notes) -> list:
@@ -990,13 +1027,11 @@ class AzureDevOpsAdapter(TrackerAdapter):
                 raise UncertainWrite(f"{cid}: the new case's answer has no id; the next run searches the marker first")
             record.add("case", cid, id=int(created["id"]))
         cases = record.find("case")
-        points: dict[int, dict] = {}
+        points: dict[int, dict] = dict(d["in_suite"])
         if not record.find("suite"):
-            add = [int(w["id"]) for w in cases if int(w["id"]) not in set(d["in_suite"])]
+            add = [int(w["id"]) for w in cases if int(w["id"]) not in points]
             if add:
-                for tc in api.add_to_suite(self.plan_id, d["suite"], add):
-                    wid = int((tc.get("workItem") or {}).get("id") or 0)
-                    points[wid] = {a.get("configurationName"): a.get("id") for a in tc.get("pointAssignments") or []}
+                points.update(_points_by_case(api.add_to_suite(self.plan_id, d["suite"], add)))
             record.add("suite", suite=d["suite"], cases=[int(w["id"]) for w in cases])
         cache = IdCache(self.ctx.workspace, "azure-devops")
         for w in cases:

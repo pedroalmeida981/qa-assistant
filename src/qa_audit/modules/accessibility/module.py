@@ -12,7 +12,6 @@ from . import axe, checks
 SEVERITY = {"critical": "high", "serious": "medium", "moderate": "low", "minor": "low"}
 WCAG_TAG = re.compile(r"^wcag(\d)(\d)(\d+)$")
 WCAG_LEVEL_TAG = re.compile(r"^wcag(\d)(\d?)(a{1,3})$")  # wcag2a -> WCAG 2.0 A, wcag21aa -> WCAG 2.1 AA
-WCAG_UNDERSTANDING = "https://www.w3.org/WAI/WCAG21/quickref/"
 
 MANUAL = [
     {"id": "screen-reader", "title": "Screen reader walk-through of the key flows",
@@ -77,6 +76,7 @@ class Accessibility(AuditModule):
     manual_checks = MANUAL
     disclaimer = ("An automated audit finds only part of the WCAG issues and is not a conformance certification; "
                   "see the manual checks.")
+    not_run_check = "axe-not-run"
 
     def on_page(self, page, info, ctx) -> None:
         cfg = ctx.module_config(self.name)

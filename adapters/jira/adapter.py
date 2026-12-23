@@ -11,21 +11,24 @@ from __future__ import annotations
 
 import base64
 import mimetypes
-import os
 from datetime import datetime
 
 from adapters.tracker.base import (
     Plan,
     TrackerAdapter,
     batch_marker,
+    bug_status_changes,
     case_marker,
+    evidence_bytes,
+    evidence_label,
     fill_template,
     significant_words,
     split_evidence,
+    upload_names,
 )
 from adapters.tracker.config import is_question
 from adapters.tracker.errors import ConfigError, Conflict, UncertainWrite
-from adapters.tracker.record import IdCache, write_cases
+from adapters.tracker.record import IdCache, write_cases, writer_lock
 
 from . import fields as F
 from .adf import to_adf
@@ -310,21 +313,19 @@ class JiraAdapter(TrackerAdapter):
         ts = _iso(item.data.get("ts"))
         if ts:
             entry["start"] = entry["finish"] = ts
-        if item.data.get("bug") not in (None, ""):
-            entry["defects"] = [str(item.data["bug"]).strip()]
+        if item.bug:
+            entry["defects"] = [item.bug]
         files = item.data.get("evidence")
         files = [files] if isinstance(files, str) else list(files or [])
         send, skipped = split_evidence(self.ctx.workspace, files, self.config)
         not_sent += [f"{item.tc} (evidence) {s}" for s in skipped]
         evidence = []
-        for path in send:
-            with open(path, "rb") as f:
-                data = f.read()
-            ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-            if ctype.startswith("text/") or path.lower().endswith((".json", ".log", ".txt", ".md")):
-                data = self.ctx.redactor.text(data.decode("utf-8", errors="replace")).encode("utf-8")
-            evidence.append({"data": base64.b64encode(data).decode("ascii"), "filename": os.path.basename(path),
-                             "contentType": ctype})
+        for path, name in upload_names(self.ctx.workspace, send).items():
+            data = evidence_bytes(path, self.ctx.redactor)
+            evidence.append({"data": base64.b64encode(data).decode("ascii"), "filename": name,
+                             "contentType": mimetypes.guess_type(path)[0] or "application/octet-stream"})
+            notes.append(f"{item.tc}: attaches {evidence_label(self.ctx.workspace, path)} ({len(data)} bytes)"
+                         + (f" as {name}" if not path.endswith(name) else ""))
         if evidence:
             entry["evidence"] = evidence
         return entry
@@ -336,8 +337,8 @@ class JiraAdapter(TrackerAdapter):
         cases, notes = self.resolve_cases(tcs, ids) if tcs else ({}, [])
         plan.notes += notes
         # existing bugs of the batch (linked, commented, transitioned)
-        bug_keys = sorted({str(i.data["bug"]).strip() for i in batch.items if i.data.get("bug") not in (None, "")},
-                          key=key_number)
+        bug_keys = sorted({i.bug for i in batch.items if i.bug}, key=key_number)
+        changes = bug_status_changes(batch, record, "transition")
         bugs: dict[str, dict] = {}
         for chunk in chunks(bug_keys, JQL_CHUNK):
             for issue in api.search_or_conflict(f"key in ({', '.join(jql_string(k) for k in chunk)})",
@@ -382,6 +383,11 @@ class JiraAdapter(TrackerAdapter):
             if self.bugs_cfg["link_type"] not in api.link_types():
                 problems.append(f"jira.bugs.link_type {self.bugs_cfg['link_type']!r}: no such issue link type")
             links = [i.tc for i in new_items if not record.find("link", i.tc)]
+        linked = self._links_there({tc: (recorded_bugs.get(tc) or reused.get(tc) or {}).get("key") for tc in links},
+                                   cases)
+        links = [tc for tc in links if tc not in linked]
+        plan.notes += [f"{tc}: the link of {linked[tc]} is already there (an earlier run): not repeated"
+                       for tc in linked]
         if problems:
             raise ConfigError(f"{len(problems)} problem(s) with the new bugs' fields: nothing sent", problems)
 
@@ -404,7 +410,7 @@ class JiraAdapter(TrackerAdapter):
             plan_chunks[n] = [(i.tc, self._test_entry(i, cases[i.tc]["key"], plan.notes, plan.not_sent))
                               for i in group]
             desc = ", ".join(f"{cases[i.tc]['key']} {i.target}"
-                             + (f" [defect {i.data['bug']}]" if i.data.get("bug") else "")
+                             + (f" [defect {i.bug}]" if i.bug else "")
                              + (" [defect: the new bug]" if i.tc in new_bugs or i.tc in reused
                                 or i.tc in recorded_bugs else "") for i in group)
             if n == 1:
@@ -417,39 +423,50 @@ class JiraAdapter(TrackerAdapter):
         # existing bugs: a comment on each, and the bug_status transitions
         comments, transitions = [], {}
         for item in batch.to_send:
-            key = item.data.get("bug")
-            if key in (None, "") or record.find("comment", item.tc):
+            key = item.bug
+            if not key or record.find("comment", item.tc):
                 continue
-            tag = f"{marker} · {item.tc}"
+            tag = f"{marker} · {item.tc}:"      # with the colon: TC-1 is not TC-12
             if record.exists and any(tag in (F.read_value(c.get("body"))[0] or "") for c in api.comments(key)):
                 plan.notes.append(f"{item.tc}: the comment on {key} is already there (an earlier run): not repeated")
                 continue
             comments.append(item.tc)
             plan.add("updated bugs", "POST", f"/rest/api/3/issue/{key}/comment",
-                     f"{key}: comment \"{tag}: {item.status}\" with the actual result", item.tc)
-        for item in batch.items:
-            want = item.data.get("bug_status")
-            if want in (None, "") or record.find("transition", item.tc):
-                continue
-            key = item.data["bug"]
-            if bugs[key]["status"].lower() == str(want).lower():
-                plan.notes.append(f"{item.tc}: {key} is already {want}: no transition")
+                     f"{key}: comment \"{tag} {item.status}\" with the actual result", item.tc)
+        for key, (want, tcs_of_bug) in changes.items():
+            who = ", ".join(tcs_of_bug)
+            if bugs[key]["status"].lower() == want.lower():
+                plan.notes.append(f"{who}: {key} is already {want}: no transition")
                 continue
             options = api.transitions(key)
-            match = [t for t in options if str((t.get("to") or {}).get("name", "")).lower() == str(want).lower()]
+            match = [t for t in options if str((t.get("to") or {}).get("name", "")).lower() == want.lower()]
             if not match:
-                raise Conflict(f"{item.tc}: {key} ({bugs[key]['status']}) has no transition to {want!r}; available: "
+                raise Conflict(f"{who}: {key} ({bugs[key]['status']}) has no transition to {want!r}; available: "
                                f"{[(t.get('to') or {}).get('name') for t in options]}: nothing sent")
-            transitions[item.tc] = str(match[0]["id"])
+            transitions[key] = {"id": str(match[0]["id"]), "status": want, "cases": tcs_of_bug}
             plan.add("updated bugs", "POST", f"/rest/api/3/issue/{key}/transitions",
-                     f"{key}: {bugs[key]['status']} -> {want}", item.tc)
+                     f"{key}: {bugs[key]['status']} -> {want} for {who}", tcs_of_bug[0])
         for tc in links:
             plan.add("links", "POST", "/rest/api/3/issueLink",
                      f"the new bug of {tc} {self.bugs_cfg['link_type']} {cases[tc]['key']}", tc)
         plan.data = {"cases": cases, "bugs": bugs, "new_bugs": new_bugs, "reused": reused, "execution": execution,
                      "chunks": plan_chunks, "groups": len(groups), "summary": summary, "test_plan": test_plan,
-                     "comments": comments, "transitions": transitions, "links": links, "moved": notes}
+                     "comments": comments, "transitions": transitions, "links": links, "linked": linked,
+                     "moved": notes}
         return plan
+
+    def _links_there(self, bugs: dict[str, str | None], cases: dict) -> dict[str, str]:
+        """case -> its bug, for the bugs an earlier run created AND linked (a link whose answer was lost)."""
+        keys = sorted({k for k in bugs.values() if k}, key=key_number)
+        found = {}
+        for chunk in chunks(keys, JQL_CHUNK):
+            for issue in self.api.search(f"key in ({', '.join(jql_string(k) for k in chunk)})", ["issuelinks"]):
+                found[issue["key"]] = {
+                    (other.get("key"), str((link.get("type") or {}).get("name")).lower())
+                    for link in (issue.get("fields") or {}).get("issuelinks") or []
+                    for other in (link.get("inwardIssue") or {}, link.get("outwardIssue") or {})}
+        kind = str(self.bugs_cfg.get("link_type")).lower()
+        return {tc: key for tc, key in bugs.items() if key and (cases[tc]["key"], kind) in found.get(key, ())}
 
     def send_apply(self, batch, plan, record):
         d, api = plan.data, self.api
@@ -463,7 +480,9 @@ class JiraAdapter(TrackerAdapter):
             record.add("bug", tc, key=ref["key"], id=ref["id"], reused=True)
         for tc, fields in d["new_bugs"].items():
             created = api.create_issue(fields)
-            record.add("bug", tc, key=created.get("key"), id=str(created.get("id")))
+            if not created.get("key") or not created.get("id"):
+                raise UncertainWrite(f"{tc}: the new bug's answer has no key; the next run searches the marker first")
+            record.add("bug", tc, key=created["key"], id=str(created["id"]))
         new_bug = {w["case"]: w for w in record.find("bug")}
         # 2. the results
         execution = d["execution"]
@@ -481,7 +500,10 @@ class JiraAdapter(TrackerAdapter):
                         "xrayFields": {"environments": [batch.run["environment"]],
                                        **({"testPlanKey": d["test_plan"]["key"]} if d["test_plan"] else {})}}
                 created = api.import_new({"tests": tests}, info)
-                execution = {"key": created.get("key"), "id": str(created.get("id"))}
+                if not created.get("key") or not created.get("id"):
+                    raise UncertainWrite(f"the new {EXECUTION_TYPE}'s answer has no key; the next run searches the "
+                                         "marker first")
+                execution = {"key": created["key"], "id": str(created["id"])}
                 record.add("execution", key=execution["key"], id=execution["id"], chunk=1,
                            tests=[t["testKey"] for t in tests])
             else:
@@ -492,15 +514,17 @@ class JiraAdapter(TrackerAdapter):
         items = {i.tc: i for i in batch.items}
         for tc in d["comments"]:
             item = items[tc]
-            key = item.data["bug"]
+            key = item.bug
             text = (f"{marker} · {tc}: {item.status} · environment {batch.run['environment']} · build "
                     f"{batch.run['build']}\n{self._redact(item.data.get('actual_result'), tc, [])}").strip()
             created = api.add_comment(key, to_adf(text))
             record.add("comment", tc, bug=key, id=str((created or {}).get("id")))
-        for tc, transition_id in d["transitions"].items():
-            key = items[tc].data["bug"]
-            api.transition(key, transition_id)
-            record.add("transition", tc, bug=key, status=items[tc].data["bug_status"])
+        for key, change in d["transitions"].items():
+            api.transition(key, change["id"])
+            for tc in change["cases"]:
+                record.add("transition", tc, bug=key, status=change["status"])
+        for tc, bug in d["linked"].items():
+            record.add("link", tc, bug=bug, test=d["cases"][tc]["key"], reused=True)
         for tc in d["links"]:
             bug = new_bug[tc]["key"]
             api.link(self.bugs_cfg["link_type"], bug, d["cases"][tc]["key"])
@@ -527,8 +551,8 @@ class JiraAdapter(TrackerAdapter):
                 differences.append(f"{item.tc} ({ref['key']}): {item.target} sent, {got} read back")
             defects = {str(x) for x in run.get("defects") or []}
             wanted = []
-            if item.data.get("bug"):
-                wanted.append((item.data["bug"], bugs.get(item.data["bug"], {}).get("id")))
+            if item.bug:
+                wanted.append((item.bug, bugs.get(item.bug, {}).get("id")))
             if item.tc in new_bug:
                 wanted.append((new_bug[item.tc]["key"], new_bug[item.tc].get("id")))
             for key, iid in wanted:
@@ -667,12 +691,13 @@ class JiraAdapter(TrackerAdapter):
         dup = {cid: keys for cid, keys in seen.items() if len(keys) > 1}
         if dup:
             raise Conflict("two tests with the same internal ID: nothing written", [f"{c}: {k}" for c, k in dup.items()])
-        ids = IdCache(self.ctx.workspace, "jira")
         issue_ids = {i["key"]: str(i["id"]) for i in issues}
-        for case in cases:
-            ids.set(case["id"], key=case["key"], id=issue_ids[case["key"]])
-        ids.save()
-        write_cases(self.ctx.workspace, "jira", cases, flags, self.ctx.now)
+        with writer_lock(self.ctx.workspace):
+            ids = IdCache(self.ctx.workspace, "jira")
+            for case in cases:
+                ids.set(case["id"], key=case["key"], id=issue_ids[case["key"]])
+            ids.save()
+            write_cases(self.ctx.workspace, "jira", cases, flags, self.ctx.now)
         return {"cases": len(cases), "flags": [f"{x['case']}: {x['flag']}" for x in flags]}
 
     # =============================================================================================================
@@ -722,8 +747,15 @@ class JiraAdapter(TrackerAdapter):
         if conflicts:
             raise Conflict(f"{len(conflicts)} case(s) already in Jira: nothing created", conflicts)
         test_plan = self._test_plan()
-        meta = api.create_meta(type_name) if todo else {}
+        # the fields createTest cannot take are a second request: a case an earlier run created may still lack them
+        # (found by its marker, or recorded without its case_fields), so they are worked out again
+        known = {**{cid: w["key"] for cid, w in recorded.items()}, **{cid: ref["key"] for cid, ref in reused.items()}}
+        half = [c for c in doc["cases"] if str(c["id"]).strip() in known
+                and not record.find("case_fields", str(c["id"]).strip())]
+        meta = api.create_meta(type_name) if todo or half else {}
         problems, creates = [], {}
+        for case in half:
+            self._test_variables(case, name, meta, problems, [])
         for case in todo:
             cid = str(case["id"]).strip()
             creates[cid] = self._test_variables(case, name, meta, problems, plan.notes)
@@ -734,10 +766,15 @@ class JiraAdapter(TrackerAdapter):
                      + f", label {marker})", cid)
         if problems:
             raise ConfigError(f"{len(problems)} problem(s) with the cases' fields: nothing created", problems)
-        if test_plan and (todo or reused):
+        for case in doc["cases"]:
+            cid = str(case["id"]).strip()
+            if cid in self._rich:
+                plan.add("cases", "PUT", f"/rest/api/3/issue/{known.get(cid, '<new test>')}",
+                         f"{cid}: its rich text field(s) {', '.join(sorted(self._rich[cid]))}", cid)
+        if test_plan and not record.find("test_plan"):
             plan.add("cases", "POST", "/api/v2/graphql",
-                     f"addTestsToTestPlan {test_plan['key']}: the {len(todo) + len(reused)} new test(s)")
-        if todo:
+                     f"addTestsToTestPlan {test_plan['key']}: the {len(doc['cases'])} new test(s)")
+        if todo or test_plan:
             api.authenticate()
         plan.data = {"creates": creates, "reused": reused, "test_plan": test_plan, "rich": self._rich}
         return plan
@@ -799,7 +836,7 @@ class JiraAdapter(TrackerAdapter):
                 api.update_issue(w["key"], rich)
                 record.add("case_fields", w["case"], key=w["key"], fields=sorted(rich))
         ids.save()
-        if d["test_plan"] and created_ids:
+        if d["test_plan"] and created_ids and not record.find("test_plan"):
             api.add_to_plan(d["test_plan"]["id"], created_ids)
             record.add("test_plan", key=d["test_plan"]["key"], tests=[w["key"] for w in record.find("case")])
         for w in record.find("case"):

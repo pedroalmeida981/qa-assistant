@@ -181,7 +181,8 @@ def jql_match(jql: str, issue: dict) -> bool:
 
 class FakeJiraXray:
     """Transport of a fake Jira + Xray. `drop_answer_at=n`: the n-th request is DONE, but its answer is lost
-    (timeout): the uncertain write. `fail_at=n`: the n-th request never reaches the server. `token_uses`: an Xray
+    (timeout): the uncertain write. `fail_at=n`: the n-th request never reaches the server. `down_from=n`: neither does
+    any request from the n-th on. `refuse_at=(n, status)`: the n-th request is refused with that status, not done. `token_uses`: an Xray
     token expires after this many uses (a 401, then the adapter authenticates again). `automation`: test status
     replaced by an automation rule on import (the read back sees a difference)."""
 
@@ -196,6 +197,7 @@ class FakeJiraXray:
         self.statuses = ["TODO", "EXECUTING", "PASSED", "FAILED", "ABORTED", "BLOCKED"]
         self.requests: list[Request] = []
         self.fail_at, self.drop_answer_at = fail_at, drop_answer_at
+        self.down_from, self.refuse_at = None, None
         self.token_uses, self.automation, self.page = token_uses, automation, page
         self.token_n, self.token_left = 0, None
         self.next_id = 20000
@@ -239,8 +241,10 @@ class FakeJiraXray:
     def __call__(self, req: Request) -> Response:
         self.requests.append(req)
         n = len(self.requests)
-        if self.fail_at == n:
+        if self.fail_at == n or (self.down_from and n >= self.down_from):
             raise TransportTimeout(f"fault injected at request {n}")
+        if self.refuse_at and self.refuse_at[0] == n:
+            return self.error(self.refuse_at[1], ["refused"])
         resp = self.handle(req)
         if self.drop_answer_at == n:
             raise TransportTimeout(f"answer lost at request {n} (the server did it)")
@@ -324,6 +328,8 @@ class FakeJiraXray:
                                                 if t["to"]["name"] != issue["fields"]["status"]["name"]]})
             if sub == "/transitions":
                 t = next(t for t in TRANSITIONS if t["id"] == req.json()["transition"]["id"])
+                if t["to"]["name"] == issue["fields"]["status"]["name"]:
+                    return self.error(400, ["It is not on the appropriate step to perform this action"])
                 issue["fields"]["status"] = {"name": t["to"]["name"],
                                              "statusCategory": {"name": "Done" if t["to"]["name"] == "Done"
                                                                 else "To Do"}}
@@ -348,6 +354,11 @@ class FakeJiraXray:
         self.search_pages.append(len(page))
         last = start + size >= len(found)
         fields = body.get("fields") or []
+        for i in page:      # each link, as the issue at one of its ends shows it
+            i["fields"]["issuelinks"] = [
+                {"type": link["type"], there: link[there]} for link in self.links
+                for here, there in (("inwardIssue", "outwardIssue"), ("outwardIssue", "inwardIssue"))
+                if link[here]["key"] == i["key"]]
         issues = [{"id": i["id"], "key": i["key"],
                    "fields": {k: v for k, v in i["fields"].items() if k in fields}} for i in page]
         return self.ok({"issues": issues, "isLast": last, **({} if last else {"nextPageToken": str(start + size)})})

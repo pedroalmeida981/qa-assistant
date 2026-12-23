@@ -35,7 +35,7 @@ a preview, and the user's approval of that exact set.
 What the code enforces is in [technique-ado-write-guard.md](technique-ado-write-guard.md); what is *evidence* is kept apart here.
 
 - **In this repository (verifiable):** the tool list of `scripts/ado_write_guard.py` (nine tools: status, probe, check, comment,
-  comment preview, Markdown rendering, bug preview, bug creation, attachment), 90 tests of the guard on a fake transport plus
+  comment preview, Markdown rendering, bug preview, bug creation, attachment), 102 tests of the guard on a fake transport plus
   the bug-creation tests, and one fix in the changelog that came from a **real read** (the bug-creation preview was blocked for
   every parent until the id was read from the top level of the response).
 - **Outside this repository (the author's statement, not reproducible here):** comments and attachments were written with the

@@ -26,7 +26,11 @@
      argument /booking reaches the script converted into C:/Program Files/Git/booking;
    - credentials always as {{VARIABLE}}; tokens always with --save-secret, used afterwards as
      {{TOKEN}}. Never write a credential or token value in a command, note or file;
-   - exit 3 (no response) = Blocked by environment: one retry and, if it fails, Blocked;
+   - a redirect (3xx) is the response, not followed: "redirect" says where it points; request that address only if it
+     is inside the test environment;
+   - exit 1 = another status code than --expected, or a field that was not saved ("not_saved" says why): the request was
+     made, so read the evidence before repeating a POST;
+   - exit 3 (no response, or an incomplete one) = Blocked by environment: one retry and, if it fails, Blocked;
    - persistence confirmed with a GET when the case claims it.
 7. Classify by methodology.md section 8 and technique-api.md section 8 (5xx to invalid input
    = Fail). Write to the run log (format of methodology section 7.1): actual_result = status code +

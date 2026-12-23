@@ -61,6 +61,16 @@ class Parse(unittest.TestCase):
         msgs, _ = sbm.parse(RAW, CH, "acme")
         self.assertEqual(msgs[0]["link"], f"https://acme.slack.com/archives/{CH}/p1793354493683729")
 
+    def test_a_line_of_the_text_that_looks_like_metadata_is_kept(self):
+        raw = RAW.split("=== Message from CI")[0].replace("Reactions: white", (
+            "Files: Android 1.0.0 (38) dev is in the folder\nThread: see above\nthanks\n\nFiles: a.apk (1 MB)\n"
+            "Thread: 2 replies (latest: 2026-11-03 11:11:26 GMT)\nReactions: white"))
+        [m], _ = sbm.parse(raw, CH)
+        self.assertIn("Files: Android 1.0.0 (38) dev is in the folder\nThread: see above\nthanks", m["text"])
+        self.assertNotIn("a.apk", m["text"])
+        self.assertNotIn("white_check_mark", m["text"])
+        self.assertEqual((m["files"], m["thread_replies"]), (1, 2))
+
     def test_the_concise_output_has_no_ts_and_yields_nothing(self):
         msgs, skipped = sbm.parse("Dev A <dev.a@example.invalid>: build 1.0.0 (34) [2026-10-30 10:01:33 GMT]", CH)
         self.assertEqual((msgs, skipped), ([], []))

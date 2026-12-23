@@ -12,15 +12,16 @@ never credentials; what it keeps goes through the redaction.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 from datetime import datetime
 
 import yaml
-from common import OutsideWorkspace, workspace_path
+from common import OutsideWorkspace, WorkspaceBusy, workspace_lock, workspace_path
 
-from .errors import ConfigError, InvalidInput
+from .errors import ConfigError, InvalidInput, Unavailable
 
 FOLDER = "tracker"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -37,6 +38,30 @@ def safe_path(workspace: str, *parts: str) -> str:
         return workspace_path(workspace, FOLDER, *parts)
     except OutsideWorkspace as e:
         raise ConfigError(str(e)) from None
+
+
+@contextlib.contextmanager
+def writer_lock(workspace: str):
+    """One writer of tracker/ at a time (common.workspace_lock): two sends of one batch would each read a record without
+    the other's writes, and create everything twice. Busy: exit 3, nothing sent nor written."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(workspace_lock(workspace))
+        except WorkspaceBusy as e:
+            raise Unavailable(str(e)) from None
+        yield
+
+
+def _load(path: str, parse, error: type, advice: str) -> dict:
+    """The map in a file of tracker/; `error`, naming the file and what to do, when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            doc = parse(f)
+    except (ValueError, yaml.YAMLError):        # ValueError: not JSON, or not UTF-8
+        raise error(f"{path} cannot be read (cut or edited by hand?): {advice}") from None
+    if not isinstance(doc, dict):
+        raise error(f"{path} is not a map: {advice}")
+    return doc
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -63,8 +88,13 @@ class SentRecord:
         self.path = safe_path(workspace, "sent", f"{batch_id}.json")
         self.data: dict | None = None
         if os.path.isfile(self.path):
-            with open(self.path, encoding="utf-8-sig") as f:
-                self.data = json.load(f)
+            advice = ("it says what was already sent, so nothing is sent without it. Restore it from the workspace's "
+                      "git; do not delete it, or the comments of this batch may be sent twice")
+            self.data = _load(self.path, json.load, InvalidInput, advice)
+            writes = self.data.get("writes")
+            if writes is not None and not (isinstance(writes, list) and all(isinstance(w, dict) for w in writes)):
+                raise InvalidInput(f"{self.path}: 'writes' is not a list of writes: {advice}")
+            self.data["writes"] = writes or []
 
     @property
     def exists(self) -> bool:
@@ -91,6 +121,12 @@ class SentRecord:
         if self.data.get("tracker") != self.tracker:
             raise InvalidInput(f"{self.batch_id} was sent to {self.data.get('tracker')!r}, not {self.tracker!r}")
         return "complete" if self.complete else "incomplete"
+
+    @property
+    def read_back_pending(self) -> bool:
+        """Everything was sent, and the run stopped before the read back. A record from before this key was kept
+        never says so: it is complete, as it always was."""
+        return self.complete and self.data.get("read_back") == "pending"
 
     def _save(self) -> None:
         data = self.redactor.json(self.data) if self.redactor is not None else self.data
@@ -124,6 +160,11 @@ class SentRecord:
         self.data["finished_at"] = _now(self.now)
         self._save()
 
+    def read_back(self, result: str) -> None:
+        """"ok" or "differs", once the tracker was read after the send."""
+        self.data["read_back"] = result
+        self._save()
+
 
 class IdCache:
     """`tracker/ids.yaml`: internal case ID -> the tracker's references ({key, id} in Jira; {id, points} in Azure
@@ -134,11 +175,14 @@ class IdCache:
         self.path = safe_path(workspace, "ids.yaml")
         self.cases: dict[str, dict] = {}
         if os.path.isfile(self.path):
-            with open(self.path, encoding="utf-8-sig") as f:
-                doc = yaml.safe_load(f) or {}
+            advice = "it is a cache: delete it and run import-cases"
+            doc = _load(self.path, lambda f: yaml.safe_load(f) or {}, ConfigError, advice)
+            cases = doc.get("cases") or {}
+            if not isinstance(cases, dict) or not all(isinstance(v or {}, dict) for v in cases.values()):
+                raise ConfigError(f"{self.path}: 'cases' is not a map of case ID to its references: {advice}")
             if doc.get("tracker") not in (None, tracker):
                 raise ConfigError(f"{self.path} is for tracker {doc.get('tracker')!r}, not {tracker!r}")
-            self.cases = {str(k): dict(v or {}) for k, v in (doc.get("cases") or {}).items()}
+            self.cases = {str(k): dict(v or {}) for k, v in cases.items()}
 
     def get(self, case_id: str) -> dict | None:
         return self.cases.get(str(case_id))
@@ -165,5 +209,4 @@ def read_cases(workspace: str) -> dict:
     path = safe_path(workspace, "cases.json")
     if not os.path.isfile(path):
         return {"cases": [], "flags": []}
-    with open(path, encoding="utf-8-sig") as f:
-        return json.load(f)
+    return _load(path, json.load, ConfigError, "it is a copy of the tracker's cases: run import-cases again")

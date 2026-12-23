@@ -35,8 +35,9 @@ from qa_audit.core.console import Console
 ENGINES = [e.strip() for e in os.environ.get("QA_AUDIT_TEST_ENGINES", "chromium,firefox").split(",") if e.strip()]
 # never requested in any way (safety exclusions and robots.txt)
 TRAPS = ("/logout", "/account/delete", "/private/")
-# not visited as pages, only checked as links with HEAD (docs/qa-audit.md §18)
-HEAD_ONLY = ("/files/brochure.pdf", "/deep/level3.html", "/deep/level-missing.html")
+# not visited as pages, only checked as links: HEAD, then GET when HEAD answers an error (docs/qa-audit.md §18)
+HEAD_ONLY = ("/deep/level3.html",)
+HEAD_THEN_GET = ("/files/brochure.pdf", "/deep/level-missing.html")
 _unavailable: dict[str, str] = {}
 
 
@@ -106,6 +107,8 @@ class EngineTests:
                 self.assertFalse(path.startswith(trap), f"{method} {path} must never be requested")
             if path.startswith(HEAD_ONLY):
                 self.assertEqual(method, "HEAD", path)
+        for path in HEAD_THEN_GET:
+            self.assertEqual([m for m, p in self.requests if p == path], ["HEAD", "GET"], path)
 
     def test_pages_visited_within_limits(self):
         visited = {p.url.split("/", 3)[3] for p in self.result.pages}
@@ -314,6 +317,8 @@ class NoExternalTraffic:
 
     def test_all_browser_traffic_stays_local(self):
         reason = engine_available(self.engine)
+        if self.engine == "webkit" and sys.platform == "darwin":
+            reason = "WebKit on macOS sends the requests to this machine past any proxy: nothing to record (CI runs it on Linux)"
         if reason:
             self.skipTest(reason)
         with FixtureSite() as site, RecordingProxy(f"127.0.0.1:{site.port}") as proxy, \
@@ -372,6 +377,114 @@ class SitemapTests:
         r, requested = self.audit(on=False)
         self.assertEqual(r.crawl["sitemap"], "off")
         self.assertFalse([p for p in requested if "sitemap" in p or p == "/orphan.html"])
+
+
+def html(body: str, head: str = "") -> tuple:
+    return 200, {}, (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fictional Shop</title>{head}'
+                     f"</head><body><main><h1>Shop</h1>{body}</main></body></html>")
+
+
+class OddPageTests:
+    """Pages, links and redirects that used to stop an audit, or to make it say something false."""
+
+    engine = ""
+
+    def setUp(self):
+        reason = engine_available(self.engine)
+        if reason:
+            self.skipTest(reason)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def site(self) -> FixtureSite:
+        s = FixtureSite().__enter__()
+        self.addCleanup(s.__exit__, None, None, None)
+        s.routes["/robots.txt"] = (404, {}, "")
+        return s
+
+    def audit(self, url, modules=("functional",), **over):
+        mods = registry.discover(use_entry_points=False)
+        return runner.run(url, make_cfg(self.engine, self.tmp, **over), [mods[m] for m in modules])
+
+    def test_a_page_that_shadows_its_own_properties_is_read(self):
+        s = self.site()
+        s.routes["/odd"] = html(
+            '<svg width="20" height="20"><a href="/about.html"><rect width="20" height="20"/></a></svg>'
+            '<a href="http://{{host}}:{{port}}/x">template</a> <a href="http://[::1/x">broken</a>'
+            '<img name="title" alt="" src="data:,"><img name="querySelectorAll" alt="" src="data:,">'
+            '<form action="http://pay.example/send"><label>A <input name="action" value="save"></label>'
+            '<label>E <input name="elements"></label><label>M <input name="getAttribute"></label></form>',
+            "<script>window.performance.getEntriesByType = () => { throw new Error('no'); };</script>")
+        r = self.audit(s.url + "odd")
+        page = r.pages[0]
+        self.assertTrue(page.audited, page.error)
+        self.assertEqual(page.title, "Fictional Shop")
+        self.assertEqual(page.links, [s.url + "about.html"])
+        self.assertEqual([(f["action"], [x["name"] for x in f["fields"]]) for f in page.forms],
+                         [("http://pay.example/send", ["action", "elements", "getAttribute"])])
+        self.assertEqual({x["url"] for x in r.crawl["skipped"] if x["reason"] == "not a valid URL"},
+                         {"http://{{host}}:{{port}}/x", "http://[::1/x"})
+        self.assertTrue(any(p.url.endswith("/about.html") and p.audited for p in r.pages))
+
+    def test_a_page_that_cannot_be_read_does_not_stop_the_audit(self):
+        s = self.site()
+        s.routes["/start"] = html('<a href="/hostile">a</a> <a href="/about.html">b</a>')
+        s.routes["/hostile"] = html("", "<script>Object.defineProperty(Document.prototype, 'title', "
+                                        "{get() { throw new Error('planted'); }});</script>")
+        r = self.audit(s.url + "start", crawl={"max_depth": 1})
+        pages = {p.url.rsplit("/", 1)[-1]: p for p in r.pages}
+        self.assertFalse(pages["hostile"].audited)
+        self.assertIn("could not be read", pages["hostile"].error)
+        self.assertTrue(pages["about.html"].audited)
+
+    def test_downloads_and_empty_answers_are_not_broken_links(self):
+        s = self.site()
+        s.routes["/start"] = html('<a href="/export">a</a> <a href="/ping">b</a> <a href="/gone-file">c</a>')
+        s.routes["/export"] = (200, {"Content-Type": "application/octet-stream",
+                                     "Content-Disposition": 'attachment; filename="x.bin"'}, "data")
+        s.routes["/ping"] = (204, {}, "")
+        s.routes["/gone-file"] = (404, {}, "gone")
+        r = self.audit(s.url + "start", crawl={"max_depth": 1})
+        broken = next(f for f in r.findings if f.check == "broken-link")
+        self.assertEqual([e.value.split(";")[0] for e in broken.evidence], [s.url + "gone-file: HTTP 404"])
+        errors = {p.url.rsplit("/", 1)[-1]: p.error for p in r.pages if not p.audited}
+        self.assertIn("a download or an empty answer", errors["export"])
+        self.assertIn("a download or an empty answer", errors["ping"])
+
+    def test_the_engine_itself_never_follows_a_redirect_to_another_site(self):
+        s, other = self.site(), self.site()
+        for path in ("/robots.txt", "/sitemap.xml", "/doc.pdf"):
+            s.routes[path] = (302, {"Location": other.url + path.strip("/")}, "")
+        s.routes["/start"] = html('<a href="/doc.pdf">a</a>')
+        r = self.audit(s.url + "start", crawl={"sitemap": True})
+        self.assertEqual(other.requests, [])
+        self.assertIn("outside the target origin", r.crawl["robots"])
+        self.assertIn("outside the target origin", r.crawl["sitemap"])
+        self.assertNotIn("broken-link", {f.check for f in r.findings})
+
+    def test_block_third_party_keeps_the_resources_of_the_origin_the_start_url_moved_to(self):
+        old, new, third = self.site(), self.site(), self.site()
+        old.routes["/"] = (302, {"Location": new.url + "home"}, "")
+        new.routes["/home"] = html(f'<img alt="" src="/own.png"><img alt="" src="{third.url}ad.png">'
+                                   f'<img alt="" src="{old.url}old.png"><img alt="" src="/hop.png">')
+        new.routes["/hop.png"] = (302, {"Location": third.url + "hop-target.png"}, "")
+        r = self.audit(old.url, network={"block_third_party": True}, crawl={"follow_links": False})
+        self.assertIn(("GET", "/own.png"), new.requests)
+        self.assertNotIn(("GET", "/ad.png"), third.requests)
+        self.assertNotIn(("GET", "/old.png"), old.requests)                # no longer the audited origin
+        self.assertTrue(any(n.startswith("2 third-party requests were blocked") for n in r.notes), r.notes)
+        self.assertTrue(any("1 request(s) to the site were redirected to a third party" in n for n in r.notes), r.notes)
+
+    def test_a_module_the_page_breaks_is_exit_4_and_said(self):
+        s = self.site()
+        s.routes["/start"] = html('<img src="data:,">', "<script>Array.prototype.toJSON = () => 1;</script>")
+        out = io.StringIO()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = cli.audit([s.url + "start", "--browser", self.engine, "--type", "accessibility", "--output", self.tmp,
+                              "--delay-ms", "0"], Console(out, False))
+        self.assertEqual(code, 4, out.getvalue())
+        self.assertIn("could not complete on any page", out.getvalue())
 
 
 class CompatibilityRun(unittest.TestCase):
@@ -939,7 +1052,7 @@ for _engine in ENGINES:
     for _mixin, _suffix in ((EngineTests, "Audit"), (NoExternalTraffic, "Network"), (CliTests, "Cli"),
                             (HttpsTests, "Https"), (FormSubmitTests, "Forms"), (VisualTests, "Visual"),
                             (AuthTests, "Auth"), (ErrorPageTests, "ErrorPages"), (SavedSessionTests, "Sessions"),
-                            (SitemapTests, "Sitemap"), (FocusTests, "Focus")):
+                            (SitemapTests, "Sitemap"), (FocusTests, "Focus"), (OddPageTests, "OddPages")):
         _name = f"{_engine.capitalize()}{_suffix}"
         globals()[_name] = type(_name, (_mixin, unittest.TestCase), {"engine": _engine})
 del _engine, _mixin, _suffix, _name

@@ -56,7 +56,7 @@ In this order, each named in the output as the source of the value:
 3. `workspaces_root` in `~/.qa-assistant/config.json` (`python scripts/workspace_select.py set-root PATH`, which refuses a folder that does not exist or lies inside the framework);
 4. `qa-workspaces/` next to the **main checkout** (the default only; a root set with `set-root`, e.g. `~/workspaces`, wins), so a worktree finds the same root as its main checkout.
 
-**A root is never created.** One that does not exist is an error that names where the value came from and how to set it, because a wrongly resolved path must not leave an empty root in the wrong place.
+**A root is never created.** One that does not exist is an error that names where the value came from and how to set it, because a wrongly resolved path must not leave an empty root in the wrong place. One that exists and cannot be read (permissions, macOS privacy) is an error too, never an empty list. A `~` at the start of any of these values is the home folder, also when no shell expanded it.
 
 ## 4. Discovery
 
@@ -76,6 +76,8 @@ Any folder name is accepted, spaces and accents included; a folder starting with
 | `not-configured` | No `project.yaml`: incomplete in the strongest sense, a new folder | `/project-context` |
 | `inaccessible` | A link, or the system refused to read it | Check the folder |
 
+An environment named `prod` or `production`, as a whole word (`prod-eu`, `ShopProd`), makes the configuration invalid; `preprod`, `pre-prod`, `non-prod` and `product-qa` do not. A URL belongs to the declared environment with the longest matching path. A value of the wrong type in `project.yaml` is a problem of that project, never an error that hides the others.
+
 `valid` says the configuration is well formed, not that the tools are there: that is `preflight`.
 
 **Listing reads only each `project.yaml`.** It never opens tickets, evidence, workbooks, `.env` or memory, and it shows the name, the id, the status and the path relative to the root. Listing does not authorise reading more.
@@ -94,7 +96,7 @@ Any folder name is accepted, spaces and accents included; a folder starting with
 `python scripts/workspace_init.py <project> [--yes]` creates it (a dry run without `--yes`; it never overwrites and never
 creates the root), then `workspace_git.py <root>/<project>/repo init` and `/project-context`. Backups of a workbook are
 not folders: the workbook is committed, and the previous result of an apply stays in `apply --keep-previous`.
-Anything archived gets a line in `_arquivo/INDICE.md` (with a `Delete after` date); what has no line and is older than 30 days, or whose date has passed, is a candidate to delete. `python scripts/archive_check.py <workspace>` lists them and never deletes.
+Anything archived gets a line in `_arquivo/INDICE.md` (with a `Delete after` date); what has no line and is older than 30 days, or whose date has passed, is a candidate to delete. A line is for the name in its first cell, and only a date in its last cell counts. `python scripts/archive_check.py <workspace>` lists them and never deletes.
 
 ### 4.1 Identity of a workspace and the session's workspace
 
@@ -143,7 +145,7 @@ workspace:
 `python scripts/workspace_select.py resolve [<project>] [--workspace PATH] [--root PATH]`, in this order:
 
 1. **An explicit path:** normalised with links resolved. It must exist and lie outside the framework (`examples/` is the exception: the demo).
-2. **A name:** matched against the discovery by id, then folder, then the `project:` of `project.yaml`, then a part of the id or name. One match is selected; several are ambiguous.
+2. **A name:** matched against the discovery by id, then folder, then the `project:` of `project.yaml`, then a part of the id or name; case and the Unicode form of an accent do not matter. One match is selected; several are ambiguous.
 3. **The current directory**, or the nearest parent with a `project.yaml`; inside the framework this step is skipped. A new folder inside the root is selected too, as `not-configured`, so `/project-context` can start there.
 4. **The root:** selected only when it holds exactly one project and that project is `valid`. Otherwise the list is shown and the user chooses.
 
@@ -168,7 +170,7 @@ Then it presents the project, the task, the environment keys, the tools, the wri
 | 1 | Found, not usable: `incomplete`, `not-configured`, `inaccessible`, or a configuration the skill needs is missing | Shows why and proposes `/project-context` |
 | 2 | Ambiguous: several candidates | Asks which one, with the list |
 | 3 | The skill and the code do not match | Stops and shows the instruction, which names the checkout that has the code. Nothing is installed or changed |
-| 4 | Nothing to select: the root or the path does not exist, or a usage error | Shows the expected configuration |
+| 4 | Nothing to select: the root or the path does not exist or cannot be read, or a usage error | Shows the expected configuration |
 
 **Unattended runs skip this step.** The prompt of the runner (`docs/workspace/ci/agent-prompt.md`) already names the workspace and `<qa>`, and its tool list allows only the commands it needs.
 
@@ -177,17 +179,18 @@ Then it presents the project, the task, the environment keys, the tools, the wri
 - **Writes** go through `common.workspace_path(workspace, ...)`: the path, with links resolved, must stay inside the workspace and outside `history/` (in any case: `History/` is the same folder on macOS and Windows). A whole file is written by `common.atomic_write`: an exclusive temporary file next to it (a link planted at `<file>.tmp` is never followed), flushed to the disk, then put in place; a stopped write removes its temporary file. Appended files (the context archive) are opened without following a link. A traversal, an absolute path elsewhere or a link pointing out is refused before anything is written. It guards the ticket memory, the tracker's records, `run_log.py`, the `--output` of `api_request.py`, `audit_a11y.py` and `run_mobile.py`, the evidence folder of `device.py` and the `--dest` of `workspace_build.py`.
 - **Two explicit exceptions, both stated by configuration or by the runner:** the workbook lives where `excel.file` of `project.yaml` says, possibly a synced folder (`technique-excel.md` §2); on a runner, `run_mobile.py` may keep its report in `$RUNNER_TEMP`, a throwaway folder, as `docs/workspace/ci/mobile.yml` does.
 - **Routes per module.** For a skill with `routes` (`/run-tests`), preflight prints one `Route:` line per active module, with its procedure and whether its tools and configuration are ready. In a project whose modules are only `mobile` and `exploratory`, the charters take the mobile route and the browser MCP is not listed as missing (§8).
-- **One writer at a time.** The ticket memory (`record_check`, `record_analysis`), `run_log.py add` (with the check that the batch is not applied), the Excel apply and the interface's run-log edits read, change and write under `common.workspace_lock`: a file `.qa-assistant.lock` in the workspace, linked into place already naming its holder (process, its start time, machine, a token), so it is never seen empty. A second writer waits up to 30 seconds (`QA_LOCK_WAIT`), then stops with exit 5 (tickets) or 1 (`run_log.py`), having written nothing. The file is in the workspace's `.gitignore`.
+- **One writer at a time.** The ticket memory (`record_check`, `record_analysis`), `run_log.py add` (with the check that the batch is not applied), the Excel apply, `adapters.tracker` (`apply` and `export-cases` with `--yes`, and the files `import-cases` writes) and the interface's run-log edits read, change and write under `common.workspace_lock`: a file `.qa-assistant.lock` in the workspace, linked into place already naming its holder (process, its start time, machine, a token), so it is never seen empty. A second writer waits up to 30 seconds (`QA_LOCK_WAIT`), then stops with exit 5 (tickets), 3 (`adapters.tracker`) or 1 (`run_log.py`), having written nothing. The file is in the workspace's `.gitignore`.
 
   | Situation | What happens |
   |---|---|
   | The holder is alive on this computer | The lock stays, however old: never removed by a timeout. A stuck process is said by id, for the user to stop |
   | The holder died | Taken over at once by the next writer |
-  | The id now belongs to another process | Its start time differs: taken over. Where the start time cannot be read, the lock is respected while that process lives |
+  | The id now belongs to another process | Its start time (read in UTC, whatever the session's zone and language) differs: taken over. Where the start time cannot be read, the lock is respected while that process lives |
   | The holder is on another machine (a synced folder) | Its heartbeat touches the file every minute; 15 minutes without one and it is taken over. A file nobody can read is treated the same |
   | An operation inside another, in one thread | Keeps the same lock (the same workspace through a link or another case too); released by the outermost |
   | A lock file that names nobody (a writer stopped while creating it, before this was linked into place) | Respected for 10 seconds, then taken over |
-  | Several waiters on an abandoned lock | One at a time removes it, through a small takeover file, so nobody removes the new lock of another; a holder only removes a lock with its own token |
+  | Several waiters on an abandoned lock | One at a time removes it, through a small takeover file, so nobody removes the new lock of another; a holder only removes a lock with its own token. A takeover that does not go through still ends when the wait does |
+  | The folder cannot be written | Said at once, as a permission problem and not as another writer |
 
 - **Redaction by value.** A variable is **sensitive** when the caller names it (those `project.yaml` refers to, `--save-secret`, the variables of a mobile flow, a tracker's credentials) or its name says so (`SECRET_KEY` and `SENSITIVE_WORDS` in `scripts/common.py`: `APP_PIN`, `DB_PASS`): its value is hidden **whatever its length**, in text and in JSON numbers. Any other value is left alone under 4 characters (6 in tickets) or when it is a common word (`HEADLESS=1`, `DEBUG=true`). A value under 8 characters is matched as a whole word or number, so a PIN `4821` is hidden and `148210` stays. **Limits:** a short secret in a variable with a neutral name that the project does not refer to is not recognised, nor is one glued to letters or digits (`pin4821`); a legitimate number equal to a PIN is hidden too, on purpose. This is a safety net: evidence is still reviewed, and a secret should not be typed where it can be echoed.
 - **`.env`.** One `KEY=value` per line, `export ` allowed, a line starting with `#` is a comment. A quoted value is what is between the quotes, `#` included, and a comment may follow the closing quote. In an unquoted value a `#` after a space starts a comment; a `#` inside a word or at the start of the value is part of it. An unbalanced quote is kept as it is. Before this rule ` #` was part of the value, so `validate_project.py` warns, by name only, about each variable cut this way; put the value in quotes if it was a password. The interface and the runner's `write-env` quote what needs it.
@@ -258,8 +261,9 @@ Analysis and execution stay apart. "Analyse these tickets" gives an analysis. "T
 
 - It copies only `SKILL.md`, so **a skill folder holds nothing else** (a test keeps it so). Detail lives in `docs/`, found through `<qa>`. No secret or foreign file can travel this way.
 - It refuses to install a skill whose `requires-modules`, `requires-scripts` or `requires-docs` are missing from the same checkout.
-- It keeps the global skills of other origins and removes only the framework's retired names (version 1 included).
-- Syncing from a worktree or another branch is allowed and said aloud: workspaces then run that checkout's code until the next sync. It never merges anything.
+- It keeps the global skills of other origins. A retired name of the framework (version 1 included) is removed only when its `SKILL.md` is the one the record says was installed (the same hash), and only that file: other files of the folder stay. An edited copy, a skill the user made later with that name, or a record without the hash is kept and said; remove that folder by hand if you do not want it.
+- A skill that is a link is not touched, nor compared: the output says so, apart from the skills in sync.
+- `--apply` from a worktree or a branch other than `main` is refused, because the installed skills would depend on a folder that goes away with the worktree. `--allow-worktree` allows it on purpose: the output says it, and workspaces then run that checkout's code until the next sync. It never merges anything.
 - `sync_skills.py` without `--apply` also says when the record names another checkout.
 
 ## 10. Failure and recovery
@@ -268,8 +272,8 @@ Analysis and execution stay apart. "Analyse these tickets" gives an analysis. "T
 |---|---|
 | The recorded checkout was removed | `<qa>` falls to the next option of §2; preflight catches any mismatch |
 | `<qa>` is older than the skill | Exit 3, or no script at all: stop, with the instruction |
-| A broken `project.yaml` | `incomplete`, with the parser's message for the selected project |
-| A folder without permission | `inaccessible`; the rest of the list still works |
+| A broken `project.yaml` | `incomplete`, with the line and the column; a script given that workspace stops with the same message (exit 2; `validate_project.py` prints it as a problem, exit 1) |
+| A folder without permission | `inaccessible`; the rest of the list still works. The root itself: exit 4, with what to check |
 | Another session is writing the same workspace | The second writer waits, then stops with nothing written and the command to run again (§7) |
 
 ## 11. Validation

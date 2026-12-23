@@ -11,6 +11,8 @@ from unittest import mock
 from qa_audit import __version__, cli
 from qa_audit.core.console import Console
 
+from .helpers import fake_playwright, fake_result
+
 
 def never_audit(*args, **kwargs):
     raise AssertionError("a unit test reached the runner: it would launch a browser and use the network")
@@ -142,6 +144,91 @@ class AsAModule(unittest.TestCase):
                               check=False, cwd=root, env={**os.environ, "PYTHONPATH": os.path.join(root, "src")})
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), f"qa-audit {__version__}")
+
+
+def outcome(**modules):
+    """A finished run without findings, one module row."""
+    row = {"name": "accessibility", "title": "Accessibility", "passed": 0, "findings": 0, "disclaimer": "",
+           "errors": 0, "failed": False, "not_run": False, **modules}
+    return types.SimpleNamespace(findings=[], modules=[row])
+
+
+class IncompleteAudit(unittest.TestCase):
+    """Exit 4: the audit could not be completed (docs/qa-audit.md §2)."""
+
+    def test_exit_code(self):
+        self.assertEqual(cli.exit_code(outcome(failed=True), "none"), 4)
+        self.assertEqual(cli.exit_code(outcome(failed=True), "high"), 4)
+        self.assertEqual(cli.exit_code(outcome(not_run=True), "low"), 4)      # a gate must not pass on checks not run
+        self.assertEqual(cli.exit_code(outcome(not_run=True), "none"), 0)     # only recorded
+        self.assertEqual(cli.exit_code(outcome(), "low"), 0)
+        r = outcome(failed=True)
+        r.findings = [types.SimpleNamespace(status="problem", severity="high")]
+        self.assertEqual(cli.exit_code(r, "high"), 1)                         # problems win
+        self.assertEqual(cli.exit_code(r, "none"), 4)
+
+    def audit(self, *argv, run):
+        out, err = io.StringIO(), io.StringIO()
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch("qa_audit.core.runner.run", run),
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+            self.folder = tmp
+            code = cli.main(["https://shop.example", "--output", tmp, "--no-color", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_module_that_completed_no_page_is_not_shown_as_passed(self):
+        def run(target, cfg, modules, progress=None, run_name=None):
+            progress("module_done", module=modules[0], findings=0, errors=3, failed=True, not_run=False)
+            r = fake_result(self.folder, findings=[])
+            r.modules[0].update(failed=True, not_run=False, errors=3)
+            return r
+        code, out, _ = self.audit("--type", "accessibility", "--report", "json", run=run)
+        self.assertEqual(code, 4)
+        step = next(line for line in out.splitlines() if line.startswith("[2/3]"))
+        self.assertIn("could not complete on any page", step)
+        self.assertNotIn("\u2713", step)
+        self.assertIn("Accessibility could not complete on any page: exit 4", out)
+
+    def test_an_internal_error_is_one_line_and_exit_4(self):
+        def run(*args, **kwargs):
+            raise KeyError("planted")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("QA_AUDIT_DEBUG", None)
+            code, _, err = self.audit(run=run)
+            self.assertEqual((code, len(err.strip().splitlines())), (4, 1), err)
+            self.assertIn("KeyError: 'planted'", err)
+            os.environ["QA_AUDIT_DEBUG"] = "1"
+            code, _, err = self.audit(run=run)
+        self.assertEqual(code, 4)
+        self.assertIn("Traceback", err)
+
+
+class LoginEngines(unittest.TestCase):
+    def test_login_uses_the_first_engine_of_a_list(self):
+        used = []
+
+        class FakeSession:
+            context = None
+
+            def __init__(self, cfg, run, target):
+                used.append(cfg["browser"]["engine"])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return None
+
+        for engine, first in (("[firefox, chromium]", "firefox"), ("all", "chromium")):
+            with (self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp, fake_playwright(),
+                  mock.patch("qa_audit.browser.session.Session", FakeSession),
+                  mock.patch("qa_audit.core.auth.login", return_value="logged in"),
+                  mock.patch("qa_audit.core.auth.save_state"), contextlib.redirect_stdout(io.StringIO())):
+                path = os.path.join(tmp, "auth.yaml")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f"browser: {{engine: {engine}}}\nauth: {{method: storage-state, login_url: /login, "
+                            f"success_url: /account, state_file: '{os.path.join(tmp, 's.json')}'}}\n")
+                self.assertEqual(cli.main(["login", "https://shop.example", "--config", path, "--no-color"]), 0)
+                self.assertEqual(used[-1], first)
 
 
 if __name__ == "__main__":

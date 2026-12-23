@@ -1,7 +1,7 @@
 # Accessibility technique
 
 > **Layer 2 — Technique for web accessibility audits (WCAG 2.1 AA)**
-> Version 1.2 · 2026-09-26 · Plan, tasks 3.2 and 8.10 (automated part on the `qa-audit` engine); in English since plan 8.11.
+> Version 1.3 · 2026-12-23 · Plan, tasks 3.2 and 8.10 (automated part on the `qa-audit` engine); in English since plan 8.11.
 >
 > Describes **how** the assistant audits a web application's accessibility. It is project agnostic: it contains no URLs, accounts nor rules of any client. The examples use the fictional project **Demo Shop**.
 >
@@ -38,9 +38,10 @@
    `python scripts/audit_a11y.py <workspace> [--output runs/a11y_<date>.json]`
    The script translates the `accessibility:` section into a configuration of the `qa-audit` engine and runs it with the accessibility module only, only on the declared pages (without following links):
    - the pages without login in an anonymous run; the pages with login in another, after **one** login through the declared form (`accessibility.login`). The credentials come from the workspace's `.env` and reach the engine through environment variables, never on the command line nor in files;
-   - the login only counts as done when the URL leaves the login page (or when `login.success_url` / `login.success_selector` is met, if defined). A failed login is not repeated (the shared account is not locked) and the pages with login stay **not audited**;
+   - the login only counts as done when the URL leaves the login page (or when `login.success_url` / `login.success_selector` is met, if defined). A login page that already matches `success_url` before anything is typed is refused by the engine (exit 3): set `login.success_selector` there. A failed login is not repeated (the shared account is not locked) and the pages with login stay **not audited**;
    - a page that opens at another URL (e.g. session lost, sent back to the login) stays **not audited**, so as not to give a false Pass;
    - a page that answers 4xx/5xx stays **not audited** (it is an error page, not the content). Exception: in an SPA whose server answers 404 to a direct link and shows the page anyway, `accessibility.audit_error_pages: true` audits the declared pages that answer 4xx; the report names each one in the notes. The 404 is still a server problem, to record as an observation;
+   - a page whose view is chosen after the `#` (`/#/cart`, `/#!orders`, or two declared pages that only differ there) stays **not audited**: the engine opens the URL without the fragment, so every route would get the result of the first view, a false Pass. Audit it with the guided part (§3), or with a spec that navigates to the route and runs `@axe-core/playwright` (N2). A plain anchor (`/help#contact`) is the same page and is audited;
    - the engine's configuration and report are temporary: only the workspace's report is kept (`--output`).
 3. The report separates, per page:
    - **WCAG violations** (axe rules with a WCAG criterion of the standard): each with the rule, criterion(s), level, suggested impact, number of elements and the first selectors;
@@ -48,7 +49,7 @@
    - **incomplete** (axe could not decide, e.g. contrast over images): they go to the manual review (§3), neither Fail nor Pass;
    - **the engine's other checks**: keyboard trap (2.1.2), focus not visible (2.4.7: `focus-not-visible` when the element's screenshot is identical with and without focus; `focus-visible` when the screenshots are not enough to decide) and horizontal scrolling at 320 px (1.4.10). They are leads for the manual part (§3), which confirms or discards them; on their own they do not give Fail.
 4. axe's impact (`critical`, `serious`, `moderate`, `minor`) goes through the engine as a severity (`high`, `medium`, `low`) and is only a suggested severity; the decision is the user's (methodology §9.2).
-5. Exit codes: `0` audit done (violations are results, not errors) · `2` invalid configuration or engine not installed (nothing run) · `3` the browser did not start, the login failed or a page was not audited (Blocked by environment).
+5. Exit codes: `0` audit done (violations are results, not errors) · `2` invalid configuration or engine not installed (nothing run) · `3` the audit could not be completed (the browser did not start, an internal error, the module failed), the login failed or a page was not audited (Blocked by environment). A page where the module failed is NOT AUDITED, never zero violations.
 
 ---
 
@@ -80,7 +81,7 @@ Each manual check is a case (or a step of a case) with a verifiable expected res
 - A typical automated case: *"Page X has no WCAG 2.1 A/AA violations detected by axe-core"*. Technique: tool-assisted error guessing.
 - **Pass**: 0 WCAG violations on the page (the incomplete results go to the manual part).
 - **Fail**: at least one WCAG violation; the `actual_result` lists the rules and the criteria.
-- **Blocked**: the page did not open, the login failed, or the browser did not start (environment/tool).
+- **Blocked**: the page did not open, the login failed, the browser did not start or the audit could not be completed (environment/tool).
 - Best practices without a WCAG criterion: observation, never Fail.
 
 ---

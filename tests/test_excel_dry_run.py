@@ -34,6 +34,7 @@ import workspace_kit as kit
 from build_fixture import build
 
 from adapters.excel import apply as ap
+from adapters.excel.writing import shell_word
 
 with open(os.path.join(ROOT, "adapters", "excel", "example.yaml"), encoding="utf-8") as _f:
     CFG = yaml.safe_load(_f)
@@ -41,7 +42,7 @@ IOS = "plan-ios.xlsx"
 NOW = datetime(2026, 11, 7, 10, 30, 0)
 
 
-class DryRun(unittest.TestCase):
+class TwoWorkbooks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = self.tmp.name
@@ -94,6 +95,8 @@ class DryRun(unittest.TestCase):
             rc = ap.main([self.ws, *args])
         return rc, out.getvalue() + err.getvalue()
 
+
+class DryRun(TwoWorkbooks):
     # ------------------------------------------------------------------ routing
 
     def test_an_android_batch_goes_to_the_default_workbook_and_an_ios_batch_to_the_ios_one(self):
@@ -370,6 +373,61 @@ class DryRun(unittest.TestCase):
             self.cli(path, "--json")
         with self.assertRaises(SystemExit):
             self.cli(path, "--dry-run", "--expect", "abc")
+
+
+class WhatIsApproved(TwoWorkbooks):
+    """What the preview must show, and the command it prints (audit of 23.12.2026)."""
+
+    def test_bad_input_is_exit_4_with_the_file_named(self):
+        path = self.batch("batch_20261107_01")
+        for content, words in ((b"", "not valid JSON"), (b"{", "not valid JSON"), (b'\xff"', "not UTF-8")):
+            with open(path, "wb") as f:
+                f.write(content)
+            for extra in ((), ("--dry-run", "--detail")):
+                rc, out = self.cli(path, *extra)
+                self.assertEqual(rc, 4, out)
+                self.assertIn(words, out)
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write("excel: [")
+        rc, out = self.cli(self.batch("batch_20261107_01"), "--dry-run")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("project.yaml is not valid YAML", out)
+
+    def test_the_printed_command_can_be_pasted(self):
+        import shlex
+        self.assertEqual([shell_word(x) for x in ("runs/b.json", "/a/my space", "[review]")],
+                         ["runs/b.json", '"/a/my space"', '"[review]"'])
+        for text in ("/a/my space", "it's $HOME", 'say "x"', "`id`", "ação!"):
+            self.assertEqual(shlex.split(shell_word(text)), [text])
+
+    def test_a_result_cannot_close_its_block_in_the_review(self):
+        path = self.batch("batch_20261107_01", [{"tc": "TC-SHOP-001", "status": "Fail", "ts": "2026-11-07T10:00:00",
+                                                 "actual_result": "a\n~~~\n# heading\n~~~\nb"}])
+        rc, out = self.cli(path, "--dry-run", "--no-recalc")
+        self.assertEqual(rc, 0, out)
+        with open(path.replace(".json", ".dryrun.md"), encoding="utf-8") as f:
+            self.assertIn("~~~~\na\n~~~\n# heading\n~~~\nb\n~~~~", f.read())
+
+    def test_a_formatted_cell_far_below_does_not_create_the_rows_in_between(self):
+        path = os.path.join(self.ws, CFG["file"])
+        wb = openpyxl.load_workbook(path)
+        wb["Shop"]["A200000"].number_format = "0.00"
+        wb.save(path)
+        with mock.patch.object(ap.openpyxl.worksheet.worksheet.Worksheet, "_get_cell", autospec=True,
+                               side_effect=ap.openpyxl.worksheet.worksheet.Worksheet._get_cell) as get:
+            res = self.dry(self.batch("batch_20261107_01"))
+        self.assertEqual(res["problems"], [])
+        self.assertLess(get.call_count, 20000)
+
+    def test_another_workbook_that_cannot_be_read_is_said_and_does_not_stop_the_apply(self):
+        with open(os.path.join(self.ws, IOS), "wb") as f:
+            f.write(b"broken")
+        path = self.batch("batch_20261107_01")
+        res = self.dry(path)
+        self.assertEqual((res["problems"], res["code"]), ([], 0))
+        self.assertTrue(any(IOS in w and "could not be read" in w for w in res["warnings"]), res["warnings"])
+        _rc, out = self.cli(path, "--dry-run", "--no-recalc")
+        self.assertIn(f"Warning: {IOS} could not be read", out)
 
 
 if __name__ == "__main__":

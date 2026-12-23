@@ -68,7 +68,8 @@ import urllib.parse
 import urllib.request
 
 SERVER_NAME = "ado-write-guard"
-SERVER_VERSION = "1.2.0"   # 1.2.0 (13.11.2026): final preview of the fields, project mapping, patch hash; 1.1.0: unassigned bugs, ledger, video
+# 1.3.0 (23.12.2026): file_sha256, uncertain comments and links looked for, credentials refused in comments
+SERVER_VERSION = "1.3.0"   # 1.2.0 (13.11.2026): final preview of the fields, project mapping, patch hash; 1.1.0: unassigned bugs, ledger, video
 MAX_COMMENT = 20000
 MAX_FILE = 10 * 1024 * 1024
 MAX_VIDEO = 60 * 1024 * 1024        # Azure DevOps accepts up to 130 MB in one upload; a demonstration clip should be short
@@ -91,7 +92,16 @@ EXTRA_REF_DENIED = {"Microsoft.VSTS.Common.Priority", "Microsoft.VSTS.Common.Sev
                     "Microsoft.VSTS.Build.FoundIn", "Microsoft.VSTS.Build.IntegrationBuild", "Microsoft.VSTS.Common.Activity",
                     "Microsoft.VSTS.Scheduling.Effort", "Microsoft.VSTS.Common.StateCode", *BUG_FIELDS.values()}
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
-CREDENTIAL = re.compile(r"\b(password|passwd|pwd|senha|palavra-passe|token|pat)\s*[:=]\s*\S", re.IGNORECASE)
+# a credential word (alone or at the end of a longer key: access_token, userPassword), perhaps in quotes, then ":" or "=" and
+# something after it. "senha" and "pat" also end ordinary words (desenha, compat): they count only as a word of their own
+CREDENTIAL = re.compile(r"""(?:password|passwd|pwd|palavra-passe|token|(?<![^\W_])(?:senha|pat))["'`]*\s*[:=]\s*\S""", re.IGNORECASE)
+_TAG = re.compile(r"</?[A-Za-z!][^<>]*>")
+MAX_ATTACH_COMMENT = 200
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+READ_GROUP = 200                    # work items the service accepts in one read
+MAX_REASON = 300                    # characters kept of the reason the service gives when it refuses
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+LINE_BREAK = re.compile(r"[\n\r\x7f-\x9f\u2028\u2029]")          # what a one-line title cannot have either
 BUG_CONFIG_KEYS = {"labels", "fields", "checks", "notices", "require_patch_hash"}
 ATOMICITY_PROVEN = False   # fields and Parent link in one request: the API accepts it; a guarantee that it is all-or-nothing is not documented
 PARENT_REL = "System.LinkTypes.Hierarchy-Reverse"
@@ -111,9 +121,30 @@ class ConfigError(ValueError):
     """The project's write_guard.bugs section cannot be used: the guard does not start."""
 
 
+def as_read(text: str) -> str:
+    """The text a person reads: tags removed and entities decoded."""
+    return html.unescape(_TAG.sub("", text))
+
+
+def has_email(text: str) -> bool:
+    return any(EMAIL.search(t) for t in {text, as_read(text)})
+
+
+def has_credential(text: str) -> bool:
+    """In the text as sent or as a person reads it: `<b>Password</b>: x` shows the same as `Password: x`."""
+    return any(CREDENTIAL.search(t) for t in {text, as_read(text)})
+
+
+def _map(section, what: str) -> dict:
+    """A section of write_guard.bugs that must be a map; absent or empty is {}."""
+    if section and not isinstance(section, dict):
+        raise ConfigError(f"{what} must be a map of keys (it is a {type(section).__name__})")
+    return section or {}
+
+
 def _rules(section, what: str, keys) -> dict:
     out = {}
-    for key, rules in (section or {}).items():
+    for key, rules in _map(section, f"write_guard.bugs.{what}").items():
         if key not in keys:
             raise ConfigError(f"write_guard.bugs.{what}: {key!r} is not a field of the bug ({', '.join(sorted(keys))})")
         if not isinstance(rules, list):
@@ -140,12 +171,12 @@ def load_bug_config(section) -> dict:
     if unknown:
         raise ConfigError(f"write_guard.bugs: unknown key(s) {sorted(unknown)} (known: {sorted(BUG_CONFIG_KEYS)})")
     fields = {}
-    for key, spec in (section.get("fields") or {}).items():
-        spec = {"reference": spec} if isinstance(spec, str) else spec
+    for key, spec in _map(section.get("fields"), "write_guard.bugs.fields").items():
+        spec = {"reference": spec} if isinstance(spec, str) else _map(spec, f"write_guard.bugs.fields.{key}")
         if not EXTRA_KEY.match(str(key)) or key in BUG_FIELDS:
             raise ConfigError(f"write_guard.bugs.fields: {key!r} is not a valid extra key (lower case; not one of "
                               f"{', '.join(BUG_FIELDS)})")
-        ref = str((spec or {}).get("reference") or "")
+        ref = str(spec.get("reference") or "")
         if not EXTRA_REF.match(ref) or ref.startswith("System.") or ref in EXTRA_REF_DENIED:
             raise ConfigError(f"write_guard.bugs.fields.{key}: {ref!r} cannot be written by the guard (a confirmed "
                               "reference name of a content field; never System.*, management fields or the four standard ones)")
@@ -153,7 +184,7 @@ def load_bug_config(section) -> dict:
             raise ConfigError(f"write_guard.bugs.fields.{key}: {ref} is mapped twice")
         fields[key] = {"reference": ref, "label": str(spec.get("label") or ref), "required": bool(spec.get("required"))}
     labels = dict(BUG_LABELS)
-    for key, label in (section.get("labels") or {}).items():
+    for key, label in _map(section.get("labels"), "write_guard.bugs.labels").items():
         if key not in BUG_FIELDS or not str(label or "").strip():
             raise ConfigError(f"write_guard.bugs.labels: {key!r} is not a standard field (extra fields carry their own label)")
         labels[key] = str(label).strip()
@@ -170,11 +201,11 @@ def load_project_bug_config(path: str) -> dict:
     except ImportError:
         raise ConfigError("--project-yaml needs PyYAML (run the guard with the framework's interpreter)") from None
     try:
-        with open(path, encoding="utf-8") as fh:
-            doc = yaml.safe_load(fh) or {}
-    except (OSError, yaml.YAMLError) as e:
+        with open(path, encoding="utf-8-sig") as fh:
+            doc = yaml.safe_load(fh)
+    except (OSError, ValueError, yaml.YAMLError) as e:              # ValueError: not UTF-8, or an impossible date
         raise ConfigError(f"{path} cannot be read ({type(e).__name__})") from None
-    return load_bug_config(((doc.get("write_guard") or {}) if isinstance(doc, dict) else {}).get("bugs"))
+    return load_bug_config(_map(_map(doc, path).get("write_guard"), "write_guard").get("bugs"))
 
 
 def sha256_text(text: str) -> str:
@@ -352,9 +383,35 @@ class Http:
             dest = _safe_destination(e.headers.get("Location") if e.headers else None)
             if dest:
                 data["redirect_to"] = dest
+            reason = self._reason(e)
+            if reason:
+                data["message"] = reason
             return e.code, data
         except Exception as e:  # noqa: BLE001 - network, timeout: no HTTP response at all
             return 0, {"error": f"no HTTP response ({type(e).__name__})"}
+
+    def _reason(self, answer) -> str:
+        """The `message` of a JSON error body in one short line, without the credentials; "" when there is none."""
+        try:
+            message = json.loads(answer.read()).get("message")
+        except Exception:  # noqa: BLE001 - no body, not JSON, not an object: the status is the answer
+            return ""
+        if not isinstance(message, str):
+            return ""
+        return redact(" ".join(message.split()), (self.write_pat, self.read_pat))[:MAX_REASON]
+
+
+def _rows(data, key: str) -> list | None:
+    """The list of objects of an answer; None when it is not there. An answer that is not the API's (a sign-in page, a
+    proxy) is never read as an empty list."""
+    rows = data.get(key) if isinstance(data, dict) else None
+    return rows if isinstance(rows, list) and all(isinstance(r, dict) for r in rows) else None
+
+
+def _refusal(status: int, data) -> str:
+    """"HTTP 400: <the reason the service gave>", or only the status."""
+    message = str(data.get("message") or "")[:MAX_REASON] if isinstance(data, dict) else ""
+    return f"HTTP {status}" + (f": {message}" if message else "")
 
 
 class Guard:
@@ -382,6 +439,13 @@ class Guard:
         self.created_bugs_file = created_bugs_file or None
         self._created_bugs: dict = {}       # bug id -> parent id, for the bugs this process created
         self.bug_config = bug_config if bug_config is not None else load_bug_config(None)
+        self.writes_sent = 0               # write requests that left, whatever the answer (see call_tool)
+
+    def _send(self, method: str, url: str, body: bytes, content_type: str):
+        """The one door of every write request: counted BEFORE it leaves, so that an error after it is never told as
+        "nothing was written"."""
+        self.writes_sent += 1
+        return self.http.request(method, url, body, content_type)
 
     # ---- the ledger of bugs this guard created ----------------------------------------------------------------------
     def _ledger(self) -> dict:
@@ -565,14 +629,30 @@ class Guard:
         problem; returns the item as read, the comments URL and whether an identical comment exists."""
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_COMMENT:
             raise Blocked(f"comment text must be 1..{MAX_COMMENT} characters")
+        self._no_credential(text, "the comment")
         first = self.check(wid)
         url_c = f"{self.base}/{urllib.parse.quote(self.project)}/_apis/wit/workItems/{wid}/comments?api-version={API_COMMENTS}"
-        status, data = self.http.request("GET", url_c + "&$top=200")
-        if status != 200 or not isinstance(data, dict):
+        comments, _all = self._comments(url_c)
+        if comments is None:
             raise Blocked("existing comments could not be read to rule out a duplicate: write blocked")
         want = sha256_text(text.strip())
-        duplicate = any(sha256_text(str(c.get("text", "")).strip()) == want for c in data.get("comments", []))
-        return {"first": first, "url": url_c, "duplicate": duplicate}
+        duplicate = any(sha256_text(str(c.get("text", "")).strip()) == want for c in comments)
+        return {"first": first, "url": url_c, "duplicate": duplicate, "ids": {c.get("id") for c in comments}}
+
+    @staticmethod
+    def _no_credential(text: str, what: str) -> None:
+        if has_credential(text):
+            raise Blocked(f"{what} looks like it carries a credential (password/token/pat followed by : or =): credentials "
+                          "never go to Azure DevOps. If it only names the field, write it without the : or =")
+
+    def _comments(self, url_c: str) -> tuple[list | None, bool]:
+        """(up to 200 comments, whether that is all of them); (None, False) when the answer does not hold the list."""
+        status, data = self.http.request("GET", url_c + "&$top=200")
+        rows = _rows(data, "comments") if status == 200 else None
+        if rows is None:
+            return None, False
+        total = data.get("totalCount")
+        return rows, not data.get("continuationToken") and not (isinstance(total, int) and total > len(rows))
 
     def preview_comment(self, wid, text) -> dict:
         """Read only: what ado_guard_add_comment would do with this exact text, and why not. Never writes."""
@@ -640,20 +720,37 @@ class Guard:
             raise Blocked(DUPLICATE_MSG)
         first, url_c = gate["first"], gate["url"]
         self._recheck(wid, first)
-        status, data = self.http.request("POST", url_c, json.dumps({"text": text}).encode(), "application/json")
-        if status not in (200, 201):
-            raise Blocked(f"comment was not created (status {status})")
-        out = {"ok": True, "work_item_id": wid, "comment_id": data.get("id"), "text_sha256": text_sha256,
+        status, data = self._send("POST", url_c, json.dumps({"text": text}).encode(), "application/json")
+        if 400 <= status < 500:                                   # a definite refusal
+            raise Blocked(f"comment was not created ({_refusal(status, data)}); nothing was repeated")
+        comment_id = data.get("id") if isinstance(data, dict) else None
+        out = {"ok": True, "work_item_id": wid, "comment_id": comment_id, "text_sha256": text_sha256,
                "url": f"{self.base}/{urllib.parse.quote(self.project)}/_workitems/edit/{wid}"}
+        if status not in (200, 201) or not isinstance(comment_id, int):
+            # no HTTP response, a 5xx or an answer without an id: UNCERTAIN. Look for the comment; never resend
+            comment_id, created = self._locate_comment(url_c, gate["ids"], text)
+            out.update({"ok": comment_id is not None, "comment_id": comment_id, "created": created, "http_status": status,
+                        "note": "the answer did not say whether the comment exists and the request was NOT sent again"
+                                + ("" if comment_id is not None else ": read the work item's comments before any new attempt")})
+            if comment_id is None:
+                return out
         if self.report_dir:
-            back = self._read_back_comment(wid, data.get("id"))
+            back = self._read_back_comment(wid, comment_id)
             err = self._write_report("comment", wid, {
-                "comment_id": data.get("id"), "text_sha256": sha256_text(text), "readback_equal": None if back is None else back == text,
+                "comment_id": comment_id, "text_sha256": sha256_text(text), "readback_equal": None if back is None else back == text,
                 "readback_sha256": None if back is None else sha256_text(back),
                 "revision_before": first["rev"], "revision_after": self._revision_now(wid)})
             if err:
                 out["report_error"] = err
         return out
+
+    def _locate_comment(self, url_c: str, before: set, text: str) -> tuple[int | None, str]:
+        """(id, what was found) of a comment that was not there before and has this text."""
+        comments, complete = self._comments(url_c)
+        for c in comments or []:
+            if isinstance(c.get("id"), int) and c["id"] not in before and html_equivalent(c.get("text"), text):
+                return c["id"], "found after an uncertain answer"
+        return None, "not found" if complete else "unknown"
 
     def _file(self, file_path: str) -> tuple[str, bytes]:
         if not self.allowed_dir:
@@ -689,26 +786,48 @@ class Guard:
         if not isinstance(r, dict) or r.get("reviewed") is not True or r.get("personal_data") not in VIDEO_PERSONAL_DATA_OK:
             raise Blocked('the video\'s review record must say "reviewed": true and "personal_data": "none" or "masked"')
 
-    def attach_file(self, wid, file_path, comment="") -> dict:
+    def attach_file(self, wid, file_path, comment="", file_sha256=None) -> dict:
         self._require_write()
+        if not isinstance(comment, str) or len(comment) > MAX_ATTACH_COMMENT:
+            raise Blocked(f"the attachment's comment must be a text of up to {MAX_ATTACH_COMMENT} characters: nothing was sent")
+        self._no_credential(comment, "the attachment's comment")
+        if file_sha256 is not None and not SHA256.match(str(file_sha256).lower()):
+            raise Blocked("file_sha256 must be the SHA-256 (64 hex characters) of the file approved; leave it out to send "
+                          "the file without comparing: nothing was sent")
         name, content = self._file(str(file_path))
+        digest = hashlib.sha256(content).hexdigest()
+        if file_sha256 is not None and digest != str(file_sha256).lower():
+            raise Blocked(f"file_sha256 does not match {name}: the file changed since it was approved. Review it and ask for "
+                          "approval again: nothing was sent")
         first = self.check(wid)
         self._recheck(wid, first)
         up = (f"{self.base}/{urllib.parse.quote(self.project)}/_apis/wit/attachments"
               f"?fileName={urllib.parse.quote(name)}&api-version={API}")
-        status, data = self.http.request("POST", up, content, "application/octet-stream")
-        if status not in (200, 201) or not data.get("url"):
-            raise Blocked(f"upload failed (status {status}); nothing was linked")
+        status, data = self._send("POST", up, content, "application/octet-stream")
+        if status not in (200, 201) or not isinstance(data, dict) or not data.get("url"):
+            raise Blocked(f"upload failed ({_refusal(status, data)}); nothing was linked")
         patch = [{"op": "test", "path": "/rev", "value": first["rev"]},
                  {"op": "add", "path": "/relations/-",
-                  "value": {"rel": "AttachedFile", "url": data["url"], "attributes": {"comment": str(comment)[:200]}}}]
+                  "value": {"rel": "AttachedFile", "url": data["url"], "attributes": {"comment": comment}}}]
         link = f"{self.base}/_apis/wit/workitems/{wid}?api-version={API}"
-        status, _ = self.http.request("PATCH", link, json.dumps(patch).encode(), "application/json-patch+json")
-        if status not in (200, 201):
-            raise Blocked(f"the file was uploaded but NOT linked (status {status}, a concurrent change or a refusal): "
-                          "it stays unattached and invisible; nothing else was changed")
-        out = {"ok": True, "work_item_id": wid, "file": name, "attachment_url": data["url"],
-               "file_sha256": hashlib.sha256(content).hexdigest()}
+        status, answer = self._send("PATCH", link, json.dumps(patch).encode(), "application/json-patch+json")
+        if 400 <= status < 500:                                   # a definite refusal
+            raise Blocked(f"the file was uploaded but NOT linked ({_refusal(status, answer)}: a concurrent change or a "
+                          "refusal): it stays unattached and invisible; nothing else was changed")
+        out = {"ok": True, "work_item_id": wid, "file": name, "attachment_url": data["url"], "file_sha256": digest,
+               "file_sha256_compared": file_sha256 is not None}
+        notes = []
+        if file_sha256 is None:
+            notes.append("file_sha256 was not given: the hash of the file sent was not compared with an approved one")
+        if status not in (200, 201):                              # no HTTP response or a 5xx: UNCERTAIN. Look; never resend
+            linked = self._locate_attachment(wid, data["url"])
+            out.update({"ok": linked.startswith("found"), "linked": linked, "http_status": status})
+            notes.append("the answer did not say whether the file is linked and the request was NOT sent again"
+                         + ("" if out["ok"] else ": look at the work item's attachments before any new attempt"))
+        if notes:
+            out["note"] = "; ".join(notes)
+        if not out["ok"]:
+            return out
         if self.report_dir:
             err = self._write_report("attachment", wid, {
                 "file_name": name, "file_sha256": out["file_sha256"], "revision_before": first["rev"],
@@ -717,6 +836,18 @@ class Guard:
                 out["report_error"] = err
         return out
 
+    def _locate_attachment(self, wid: int, url: str) -> str:
+        """After an uncertain answer to the link: is this upload (by its id, the last part of its address) on the item?"""
+        try:
+            relations = self._wi_full(wid).get("relations") or []
+        except Blocked:
+            return "unknown"
+
+        def upload_id(address) -> str:
+            return str(address).partition("?")[0].rsplit("/", 1)[-1].lower()
+        there = any(isinstance(r, dict) and r.get("rel") == "AttachedFile" and upload_id(r.get("url")) == upload_id(url)
+                    for r in relations)
+        return "found after an uncertain answer" if there else "not found"
 
     # ---- bug creation (plan C) -----------------------------------------------------------------------------------
     @staticmethod
@@ -740,7 +871,7 @@ class Guard:
                 continue
             if not isinstance(v, str) or not v.strip() or len(v) > limit:
                 raise Blocked(f"{key} must be a text of 1..{limit} characters")
-            if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", v) or (key == "title" and ("\n" in v or "\r" in v)):
+            if CONTROL.search(v) or (key == "title" and LINE_BREAK.search(v)):
                 raise Blocked(f"{key} has characters that are not allowed (control characters; a title is one line)")
             out[key] = v
         extra = args.get("extra_fields")
@@ -762,15 +893,15 @@ class Guard:
                 continue
             if not isinstance(v, str) or len(v) > MAX_BODY:
                 raise Blocked(f"{key} must be a text of 1..{MAX_BODY} characters")
-            if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", v):
+            if CONTROL.search(v):
                 raise Blocked(f"{key} has characters that are not allowed (control characters)")
             out["extra_fields"][key] = {"reference": spec["reference"], "value": v}
         texts = [(k, out[k]) for k in BUG_FIELDS] + [(k, e["value"]) for k, e in out["extra_fields"].items()]
         for key, text in texts:
-            if EMAIL.search(text or ""):
+            if has_email(text or ""):
                 raise Blocked(f"{key} has an e-mail address: personal addresses never go in a bug (name the QA account "
                               "by its alias or role, or say it is to confirm)")
-            if CREDENTIAL.search(text or ""):
+            if has_credential(text or ""):
                 raise Blocked(f"{key} looks like it carries a credential (password/token/pat followed by : or =): "
                               "credentials never go in a bug")
         return out
@@ -850,15 +981,16 @@ class Guard:
         """Bugs with the same normalised title: under the same parent and anywhere in the project (read only)."""
         want = self._norm_title(title)
         found: dict = {}
-        if parent_children:
-            ids = ",".join(str(i) for i in parent_children[:200])
+        for start in range(0, len(parent_children), READ_GROUP):
+            ids = ",".join(str(i) for i in parent_children[start:start + READ_GROUP])
             url = (f"{self.base}/{urllib.parse.quote(self.project)}/_apis/wit/workitems?ids={ids}"
                    f"&fields=System.Title,System.WorkItemType&api-version={API}")
             status, data = self.http.request("GET", url)
-            if status != 200 or not isinstance(data, dict):
+            rows = _rows(data, "value") if status == 200 else None
+            if rows is None:
                 raise Blocked("the parent's children could not be read to rule out a duplicate: bug creation blocked")
-            for it in data.get("value", []):
-                f = it.get("fields", {}) if isinstance(it, dict) else {}
+            for it in rows:
+                f = it.get("fields") or {}
                 if f.get("System.WorkItemType") == BUG_TYPE and self._norm_title(f.get("System.Title", "")) == want:
                     found[it.get("id")] = "under the same parent"
         for wid in self._wiql_same_title(title):
@@ -866,14 +998,18 @@ class Guard:
         return [f"{wid} ({where})" for wid, where in sorted(found.items(), key=lambda kv: str(kv[0]))]
 
     def _wiql_same_title(self, title: str) -> list:
-        escaped = title.replace("'", "''")
+        # the service compares the title as written: ask for it as typed and with single spaces
+        forms = list(dict.fromkeys((title, " ".join(title.split()))))
+        same = " OR ".join("[System.Title] = '" + t.replace("'", "''") + "'" for t in forms)
+        same = f"({same})" if len(forms) > 1 else same
         query = (f"SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = '{BUG_TYPE}' "
-                 f"AND [System.Title] = '{escaped}'")
+                 f"AND {same}")
         url = f"{self.base}/{urllib.parse.quote(self.project)}/_apis/wit/wiql?api-version={API}"
         status, data = self.http.request("POST", url, json.dumps({"query": query}).encode(), "application/json", read=True)
-        if status != 200 or not isinstance(data, dict):
+        rows = _rows(data, "workItems") if status == 200 else None
+        if rows is None:
             raise Blocked(f"the duplicate search could not run (status {status}): bug creation blocked")
-        return [w.get("id") for w in data.get("workItems", []) if isinstance(w, dict)]
+        return [w.get("id") for w in rows]
 
     def _bug_patch(self, clean: dict, parent: dict) -> list:
         f = parent["fields"]
@@ -953,7 +1089,7 @@ class Guard:
         if comment is not None:
             if not isinstance(comment, str) or not comment.strip() or len(comment) > MAX_COMMENT:
                 raise Blocked(f"creation_comment must be a text of 1..{MAX_COMMENT} characters")
-            if EMAIL.search(comment) or CREDENTIAL.search(comment):
+            if has_email(comment) or has_credential(comment):
                 raise Blocked("creation_comment has an e-mail address or a credential: never in a comment")
             out["creation_comment"] = {"text": comment, "text_sha256": sha256_text(comment), "length": len(comment)}
         return out
@@ -1100,8 +1236,8 @@ class Guard:
             raise Blocked("patch_sha256 does not match the request that would be sent (the parent's area or iteration, or "
                           "a field, changed since the preview): preview again and ask for approval; not created")
         url = f"{self.base}/{urllib.parse.quote(self.project)}/_apis/wit/workitems/${BUG_TYPE}?api-version={API}"
-        status, data = self.http.request("POST", url, json.dumps(self._bug_patch(clean, parent)).encode(),
-                                         "application/json-patch+json")
+        status, data = self._send("POST", url, json.dumps(self._bug_patch(clean, parent)).encode(),
+                                  "application/json-patch+json")
         bug_id = data.get("id") if isinstance(data, dict) else None
         if status in (200, 201) and isinstance(bug_id, int):
             ledger_error = self._record_created(bug_id, clean["parent_id"], self.payload_hash(clean))
@@ -1119,8 +1255,7 @@ class Guard:
                 out["ledger_error"] = ledger_error
             return out
         if 400 <= status < 500:                                   # a definite refusal: nothing was created
-            msg = str(data.get("message", ""))[:200] if isinstance(data, dict) else ""
-            raise Blocked(f"the bug was not created (HTTP {status}{': ' + msg if msg else ''}); nothing was repeated")
+            raise Blocked(f"the bug was not created ({_refusal(status, data)}); nothing was repeated")
         # no HTTP response, a 5xx or an answer without an id: the outcome is UNCERTAIN. Look for the bug; never resend.
         found = self._locate_after_uncertain(clean)
         if found:
@@ -1157,8 +1292,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"parent_id": {"type": "integer", "minimum": 1}, "title": {"type": "string", "maxLength": 255}, "repro_steps": {"type": "string"}, "system_info": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "extra_fields": {"type": "object", "additionalProperties": {"type": "string"}}, "attachments": {"type": "array", "items": {"type": "string"}}, "creation_comment": {"type": "string"}}, "required": ["parent_id", "title", "repro_steps", "system_info"], "additionalProperties": False}},
     {"name": "ado_guard_create_bug", "description": "Create ONE bug under a parent assigned to the verified identity, born UNASSIGNED, with the Parent link in the same request. DISABLED unless the launcher enables it. Needs the user's explicit approval of the exact content; payload_sha256 comes from the preview. Never repeats a request and reads the result back.",
      "inputSchema": {"type": "object", "properties": {"parent_id": {"type": "integer", "minimum": 1}, "title": {"type": "string", "maxLength": 255}, "repro_steps": {"type": "string"}, "system_info": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "extra_fields": {"type": "object", "additionalProperties": {"type": "string"}}, "payload_sha256": {"type": "string"}, "patch_sha256": {"type": "string"}}, "required": ["parent_id", "title", "repro_steps", "system_info", "payload_sha256"], "additionalProperties": False}},
-    {"name": "ado_guard_attach_file", "description": "Upload ONE file from the allowed evidence folder and link it to ONE work item assigned to the verified identity (or to an unassigned bug this guard created), in a single operation. A video (.mp4/.mov/.webm, up to 60 MB) needs <file>.review.json next to it (reviewed for personal data and credentials). Needs the user's explicit approval of that file.",
-     "inputSchema": {"type": "object", "properties": {"work_item_id": {"type": "integer", "minimum": 1}, "file_path": {"type": "string"}, "comment": {"type": "string", "maxLength": 200}}, "required": ["work_item_id", "file_path"], "additionalProperties": False}},
+    {"name": "ado_guard_attach_file", "description": "Upload ONE file from the allowed evidence folder and link it to ONE work item assigned to the verified identity (or to an unassigned bug this guard created), in a single operation. file_sha256 is the SHA-256 (hex) of the file approved: when given, a file that differs is not sent; without it the answer returns the hash of what was sent and says that it was not compared. A video (.mp4/.mov/.webm, up to 60 MB) needs <file>.review.json next to it (reviewed for personal data and credentials). Needs the user's explicit approval of that file.",
+     "inputSchema": {"type": "object", "properties": {"work_item_id": {"type": "integer", "minimum": 1}, "file_path": {"type": "string"}, "comment": {"type": "string", "maxLength": 200}, "file_sha256": {"type": "string"}}, "required": ["work_item_id", "file_path"], "additionalProperties": False}},
 ]
 KNOWN = {t["name"]: set(t["inputSchema"]["properties"]) for t in TOOLS}
 
@@ -1172,6 +1307,7 @@ def redact(text: str, secrets) -> str:
 
 def call_tool(guard: Guard, name: str, args: dict, log) -> dict:
     """Returns an MCP tool result; every refusal is an isError result with the reason, never an exception."""
+    sent_before = guard.writes_sent
     try:
         if name not in KNOWN:
             raise Blocked(f"unknown tool {name!r}: this server only exposes {sorted(KNOWN)}")
@@ -1200,7 +1336,7 @@ def call_tool(guard: Guard, name: str, args: dict, log) -> dict:
         elif name == "ado_guard_add_comment":
             out = guard.add_comment(args.get("work_item_id"), args.get("text"), args.get("text_sha256"))
         else:
-            out = guard.attach_file(args.get("work_item_id"), args.get("file_path"), args.get("comment", ""))
+            out = guard.attach_file(args.get("work_item_id"), args.get("file_path"), args.get("comment", ""), args.get("file_sha256"))
         log({"tool": name, "work_item_id": args.get("work_item_id", args.get("parent_id")), "decision": "allowed"})
         return {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}
     except Blocked as e:
@@ -1208,6 +1344,12 @@ def call_tool(guard: Guard, name: str, args: dict, log) -> dict:
              "decision": "blocked", "reason": str(e)})
         return {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: {e}"}]}
     except Exception as e:  # noqa: BLE001 - unexpected: fail closed
+        if guard.writes_sent > sent_before:
+            log({"tool": name, "work_item_id": args.get("work_item_id", args.get("parent_id")), "decision": "uncertain",
+                 "reason": f"internal error {type(e).__name__} after a write request was sent"})
+            return {"isError": True, "content": [{"type": "text", "text":
+                    f"UNCERTAIN: internal error ({type(e).__name__}) AFTER a write request was sent: the change may exist. "
+                    "Nothing was repeated; look at the work item before any new attempt"}]}
         log({"tool": name, "decision": "blocked", "reason": f"internal error {type(e).__name__}"})
         return {"isError": True, "content": [{"type": "text", "text": f"BLOCKED: internal error ({type(e).__name__}); nothing was written"}]}
 
@@ -1291,9 +1433,12 @@ def main(argv=None) -> int:
         if state.startswith("rejected"):
             log({"startup": f"{who} credential {state}; it was not used"})
     expiries = {"write": os.environ.get("ADO_GUARD_WRITE_PAT_EXPIRES"), "read": os.environ.get("ADO_GUARD_READ_PAT_EXPIRES")}
-    guard = Guard(a.org, a.project, a.identity_id, a.allowed_dir, Http(pat, read_pat), log, write_enabled=bool(pat),
-                  allow_bug_create=allow_bug, credentials={"write": write_state, "read": read_state}, expiries=expiries,
-                  report_dir=a.report_dir, created_bugs_file=a.created_bugs_file, bug_config=bug_config)
+    try:
+        guard = Guard(a.org, a.project, a.identity_id, a.allowed_dir, Http(pat, read_pat), log, write_enabled=bool(pat),
+                      allow_bug_create=allow_bug, credentials={"write": write_state, "read": read_state}, expiries=expiries,
+                      report_dir=a.report_dir, created_bugs_file=a.created_bugs_file, bug_config=bug_config)
+    except ValueError as e:                                      # a bad organisation or identity id
+        ap.error(f"{e} (nothing was started, nothing was read or written)")
     if a.probe_on_start:
         guard.startup_probe = startup_probe(guard)
         log({"event": "startup_probe", **guard.startup_probe})

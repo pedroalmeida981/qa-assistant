@@ -21,7 +21,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
+
+from .package import Changed, digest, put_in_place, refusal, restore_links
 
 MECHANISMS = ("libreoffice", "excel-com")
 
@@ -119,6 +120,7 @@ def _recalc_libreoffice(path: str, timeout: int) -> None:
         out_path = os.path.join(outdir, os.path.splitext(os.path.basename(path))[0] + ".xlsx")
         if rc != 0 or not os.path.exists(out_path):
             raise RuntimeError(f"LibreOffice failed (rc={rc}): {stdout.strip()!r} / {stderr.strip()!r}")
+        restore_links(path, out_path)
         shutil.copy(out_path, path)
 
 
@@ -136,40 +138,39 @@ def recalc_safe(path: str, mechanism: str = "libreoffice", timeout: int = 60) ->
     """Recalculates the formulas of `path` in a local temporary copy and, if
     all goes well, replaces the original with the result. Returns
     {"ok": True, "mechanism": ...} or {"ok": False, "mechanism": ..., "error": ...};
-    on error the original is left untouched."""
+    on error the original is left untouched. The original is replaced only if
+    nobody changed or opened it meanwhile (a recalculation takes up to a minute)."""
     if mechanism not in MECHANISMS:
         return {"ok": False, "mechanism": mechanism, "error": f"unknown mechanism (valid: {MECHANISMS})"}
+    if refusal(path):       # the conversion writes a plain .xlsx: the macros would go
+        return {"ok": False, "mechanism": mechanism, "error": refusal(path)}
     fn = _recalc_libreoffice if mechanism == "libreoffice" else _recalc_excel_com
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = os.path.join(tmp, os.path.basename(path))
+        seen = digest(path)
         shutil.copy(path, tmp_path)
         try:
             fn(tmp_path, timeout)
         except Exception as e:  # noqa: BLE001 -- any failure becomes ok=False; the original is untouched
             return {"ok": False, "mechanism": mechanism, "error": str(e)}
         try:
-            _put_in_place(tmp_path, path)
+            _put_in_place(tmp_path, path, seen)
+        except Changed as e:
+            return {"ok": False, "mechanism": mechanism, "error": str(e)}
         except OSError as e:    # a copy that stops in the middle never leaves a broken workbook: the original stays
             return {"ok": False, "mechanism": mechanism, "error": f"the recalculated file could not be put in place: {e}"}
     return {"ok": True, "mechanism": mechanism}
 
 
-def _put_in_place(source: str, path: str) -> None:
+def _put_in_place(source: str, path: str, seen: str | None = None) -> None:
     """The recalculated copy replaces the workbook in one step: it is copied next to it first and then renamed over it
-    (`os.replace`), so a stop in the middle leaves the original as it was (and no half copy behind)."""
-    folder = os.path.dirname(os.path.abspath(path))
+    (`os.replace`), so a stop in the middle leaves the original as it was (and no half copy behind). A link is followed."""
+    folder = os.path.dirname(os.path.realpath(path))
     fd, staged = tempfile.mkstemp(prefix=".~qa-recalc-", suffix=os.path.splitext(path)[1] or ".xlsx", dir=folder)
     os.close(fd)
     try:
         shutil.copy(source, staged)
-        for n in range(20):         # Windows: a reader holding the file for a moment
-            try:
-                os.replace(staged, path)
-                return
-            except PermissionError:
-                if n == 19:
-                    raise
-                time.sleep(0.05)
+        put_in_place(staged, path, seen)
     finally:
         if os.path.exists(staged):
             os.unlink(staged)

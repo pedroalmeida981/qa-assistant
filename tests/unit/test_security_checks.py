@@ -130,5 +130,39 @@ class Tls(unittest.TestCase):
         self.assertEqual(checks.tls_findings({}, 14), [])
 
 
+class FramingAndDuplicates(unittest.TestCase):
+    def test_frame_ancestors_open_to_everyone_is_no_protection(self):
+        for value in ("*", "https:", "'self' *", "http: https:"):
+            for extra in ({}, {"x-frame-options": "DENY"}):      # browsers ignore it when frame-ancestors is there
+                with self.subTest(value=value, extra=extra):
+                    r = checks.clickjacking({"content-security-policy": f"frame-ancestors {value}", **extra}, [])
+                    self.assertIn("frame-ancestors", r["observed"])
+        for value in ("'none'", "", "'self' https://partner.example", "https://*.shop.example"):
+            with self.subTest(value=value):
+                self.assertIsNone(checks.clickjacking({"content-security-policy": f"frame-ancestors {value}"}, []))
+        # several policies are all applied: one restrictive one is enough
+        self.assertIsNone(checks.clickjacking({"content-security-policy": "frame-ancestors *, frame-ancestors 'self'"},
+                                              []))
+
+    def test_a_header_sent_twice_still_counts(self):
+        self.assertIsNone(checks.clickjacking({"x-frame-options": "SAMEORIGIN, SAMEORIGIN"}, []))
+        self.assertIsNone(checks.clickjacking({"x-frame-options": "DENY, SAMEORIGIN"}, []))
+        self.assertIsNotNone(checks.clickjacking({"x-frame-options": "SAMEORIGIN, ALLOWALL"}, []))
+        self.assertIsNone(checks.nosniff_missing({"x-content-type-options": "nosniff, nosniff"}))
+        self.assertIsNotNone(checks.nosniff_missing({"x-content-type-options": "other, nosniff"}))
+
+
+class ExpiredCertificate(unittest.TestCase):
+    def test_an_expired_certificate_is_not_called_expiring(self):
+        now = 1_790_000_000
+        (check, data), = checks.tls_findings({"validTo": now - 3 * 86400, "subjectName": "shop.example"}, 14, now=now)
+        self.assertEqual(check, "tls-cert-expiring")
+        self.assertIn("expired 3.0 days ago", data["observed"])
+        self.assertIn("expired", data["title"])
+        (_, soon), = checks.tls_findings({"validTo": now + 3 * 86400, "subjectName": "shop.example"}, 14, now=now)
+        self.assertIn("expires in 3.0 days", soon["observed"])
+        self.assertNotIn("title", soon)
+
+
 if __name__ == "__main__":
     unittest.main()

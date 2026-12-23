@@ -21,8 +21,10 @@ What it changes:
   in `.claude/settings.json` and the framework names in `CLAUDE.md` and `context.md` (documents, commands,
   scripts).
 
-Refuses a workspace with uncommitted changes (git), so every change can be reviewed and undone. Running it
-again on a converted workspace changes nothing.
+The comments of `projeto.yaml` are not carried over (the dry run says so when there are any).
+
+Refuses a workspace with uncommitted changes (git), so every change can be reviewed and undone, and one that git
+cannot read. Running it again on a converted workspace changes nothing.
 
 Exit codes: 0 converted or nothing to do, 1 dry run with changes to make, 2 refused (usage, uncommitted changes,
 invalid file).
@@ -35,10 +37,15 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 
 import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
+
+import workspace_git
+from common import yaml_problem
 
 # ---------------------------------------------------------------------------
 # Keys and values (the only place with the old vocabulary, plus the adapter's legacy control headers)
@@ -249,7 +256,11 @@ def convert_golden(g: dict) -> dict:
 
 def convert_text(text: str) -> str:
     for old, new in TEXT_NAMES:
-        text = re.sub(re.escape(old) + r"(?![\w-])", new, text)
+        if old.startswith("/"):     # a skill; `/painel` inside a URL or a path is a page of the project
+            pattern = r"(?<![\w./:#?=&%~}>-])" + re.escape(old) + r"(?![\w-]|[/?#=&.]\w)"
+        else:
+            pattern = re.escape(old) + r"(?![\w-])"
+        text = re.sub(pattern, new, text)
     return text
 
 
@@ -284,11 +295,34 @@ def _dump_yaml(data: dict) -> str:
     return yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
 
 
+def _read(path: str) -> str:
+    """The text of a file as it is, line endings included."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"{path} cannot be read ({e})") from None
+
+
+def _yaml(path: str) -> dict:
+    try:
+        data = yaml.safe_load(_read(path).removeprefix("\ufeff"))
+    except yaml.YAMLError as e:
+        raise Refused(f"{path} is not valid YAML: {yaml_problem(e)}") from None
+    if not isinstance(data or {}, dict):
+        raise Refused(f"{path} is not a map of keys (it holds a {type(data).__name__})")
+    return data or {}
+
+
 def _git_dirty(ws: str) -> str:
-    if not os.path.isdir(os.path.join(ws, ".git")):
+    if not os.path.lexists(os.path.join(ws, ".git")):       # a file in a worktree
         return ""
-    r = subprocess.run(["git", "-C", ws, "status", "--porcelain"], capture_output=True, text=True,
-                       encoding="utf-8", check=False)
+    try:
+        r = workspace_git.git(ws, "status", "--porcelain")
+    except workspace_git.UsageError as e:
+        raise Refused(f"the uncommitted changes cannot be checked: {e}") from None
+    if r.returncode != 0:
+        raise Refused(f"the uncommitted changes cannot be checked: git status: {(r.stderr or r.stdout).strip()}")
     return r.stdout.strip()
 
 
@@ -298,17 +332,23 @@ def plan(ws: str) -> list[tuple[str, str, object]]:
     old_proj, new_proj = os.path.join(ws, "projeto.yaml"), os.path.join(ws, "project.yaml")
     proj = None
     if os.path.isfile(old_proj):
-        with open(old_proj, encoding="utf-8-sig") as f:
-            proj = convert_project(yaml.safe_load(f) or {})
-        steps.append(("write", "project.yaml", _dump_yaml(proj)))
+        try:
+            proj = convert_project(_yaml(old_proj))
+        except (AttributeError, TypeError) as e:
+            raise Refused(f"{old_proj}: a section does not have the shape expected ({e})") from None
+        text = _dump_yaml(proj)
+        if not os.path.lexists(new_proj):
+            steps.append(("write", "project.yaml", text))
+        elif not os.path.isfile(new_proj) or _read(new_proj) != text:     # the same text: a migration that was interrupted
+            raise Refused(f"both projeto.yaml and project.yaml exist in {ws}, and project.yaml is not what this conversion "
+                          "writes: merge them by hand first")
         steps.append(("remove", "projeto.yaml", None))
     elif os.path.isfile(new_proj):
-        with open(new_proj, encoding="utf-8-sig") as f:
-            proj = yaml.safe_load(f) or {}
+        proj = _yaml(new_proj)
     else:
         raise Refused(f"{ws}: neither projeto.yaml nor project.yaml -- not a workspace")
 
-    run_log = (proj.get("run_log") or "runs/").strip("/\\") or "runs"
+    run_log = str(proj.get("run_log") or "runs/").strip("/\\") or "runs"
     runs = os.path.join(ws, run_log)
     if os.path.isdir(runs):
         for d, _, files in os.walk(runs):
@@ -330,9 +370,8 @@ def plan(ws: str) -> list[tuple[str, str, object]]:
         for d, _, files in os.walk(golden):
             rel = os.path.relpath(d, ws)
             if "golden.yaml" in files:
-                with open(os.path.join(d, "golden.yaml"), encoding="utf-8-sig") as fh:
-                    text = fh.read()
-                g = yaml.safe_load(text) or {}
+                g = _yaml(os.path.join(d, "golden.yaml"))
+                text = _read(os.path.join(d, "golden.yaml")).removeprefix("\ufeff")
                 if set(g) & set(GOLDEN_KEYS):
                     new = text
                     for old, key in GOLDEN_KEYS.items():
@@ -350,17 +389,15 @@ def plan(ws: str) -> list[tuple[str, str, object]]:
 
     gi = os.path.join(ws, ".gitignore")
     if os.path.isfile(gi):
-        with open(gi, encoding="utf-8") as fh:
-            text = fh.read()
+        text = _read(gi)
         new = text
         for old, name in RENAMES:
-            new = re.sub(rf"(?m)^(/?){re.escape(old)}(/?)[ 	]*$", rf"\g<1>{name}\g<2>", new)
+            new = re.sub(rf"(?m)^(/?){re.escape(old)}(/?)[ 	]*(?=\r?$)", rf"\g<1>{name}\g<2>", new)
         if new != text:
             steps.append(("write", ".gitignore", new))
     st = os.path.join(ws, ".claude", "settings.json")
     if os.path.isfile(st):
-        with open(st, encoding="utf-8") as fh:
-            text = fh.read()
+        text = _read(st)
         new = text.replace("/historico/", "/history/")
         if new != text:
             steps.append(("write", os.path.join(".claude", "settings.json"), new))
@@ -369,16 +406,14 @@ def plan(ws: str) -> list[tuple[str, str, object]]:
                                     ("context.md", "context.md", convert_context)):
         p = os.path.join(ws, name)
         if os.path.isfile(p):
-            with open(p, encoding="utf-8") as fh:
-                text = fh.read()
+            text = _read(p)
             new = convert(text)
             if new != text:
                 steps.append(("write", new_name, new))
     for name in (".api-sessao.env", ".api-session.env"):
         p = os.path.join(ws, name)
         if os.path.isfile(p):
-            with open(p, encoding="utf-8") as fh:
-                text = fh.read()
+            text = _read(p)
             new = re.sub(r"(?m)^#segredo ", "#secret ", text).replace("scripts/api_pedido.py", "scripts/api_request.py")
             if new != text:     # values are never printed: the plan lists only the path
                 steps.append(("write", ".api-session.env", new))
@@ -417,6 +452,9 @@ def main(argv=None) -> int:
             return 0
         for kind, rel, payload in steps:
             print(f"  {kind:<6} {rel}" + (f" -> {payload}" if kind == "rename" else ""))
+        if ("remove", "projeto.yaml", None) in steps and re.search(r"(?m)(^|\s)#", _read(os.path.join(ws, "projeto.yaml"))):
+            print("NOTE: projeto.yaml has comments, and project.yaml is written without them: copy by hand the ones to "
+                  "keep.")
         if not a.apply:
             print(f"{len(steps)} change(s) to make. Run again with --apply to write them.")
             return 1

@@ -55,14 +55,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from apk_manifest import ManifestError, read_manifest
+from common import ProjectError, read_project, sh_quote, sha256_file
 from common import monotonic as now
-from common import read_project, sh_quote, sha256_file
 
 DEFAULT_IMAGE = "system-images;android-35;google_apis;x86_64"
 DEVICE_PROFILE = "pixel_7"
 BOOT_TIMEOUT_S, POLL_S = 300, 5
 PROD = re.compile(r"prod|release-store", re.IGNORECASE)
-SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 LIB_NAME = re.compile(r"[A-Za-z0-9._+-]+\.so")
 TMP_LIBS = "/data/local/tmp/qa-native-libs"
 CHROME = "com.android.chrome"
@@ -193,7 +192,11 @@ def image_installed(sdk: str | None, image: str) -> bool:
 def native_libs(apk: str) -> dict[str, list[zipfile.ZipInfo]]:
     """The APK's native libraries by ABI: {"arm64-v8a": [ZipInfo, ...], ...} (only lib/<abi>/<name>.so)."""
     out: dict[str, list[zipfile.ZipInfo]] = {}
-    with zipfile.ZipFile(apk) as z:
+    try:
+        z = zipfile.ZipFile(apk)
+    except zipfile.BadZipFile as e:
+        raise ConfigError(f"{apk} is not a readable APK ({e}): download it again") from None
+    with z:
         for info in z.infolist():
             parts = info.filename.split("/")
             if len(parts) == 3 and parts[0] == "lib" and parts[2].endswith(".so"):
@@ -575,7 +578,7 @@ class Setup:
                     raise TargetError(f"adb push {name} failed: {out.strip()[-200:]}")
         q = sh_quote(folder)
         self.shell(f"mkdir -p {q} && cp {TMP_LIBS}/*.so {q}/ && chown -R system:system {q} && chmod 755 {q} "
-                   f"{q}/*.so && restorecon -R {q}; rm -rf {TMP_LIBS}")
+                   f"{q}/*.so && restorecon -R {q}; s=$?; rm -rf {TMP_LIBS}; exit $s")
         have = set(self.adb("shell", "ls", sh_quote(folder))[1].split())
         missing = [n for n in names if n not in have]
         if missing:
@@ -685,7 +688,7 @@ def main(argv=None) -> int:
     try:
         try:
             proj = read_project(a.workspace)
-        except FileNotFoundError as e:
+        except (FileNotFoundError, ProjectError) as e:
             raise ConfigError(str(e)) from None
         mobile = proj.get("mobile") or {}
         if not isinstance(mobile, dict):

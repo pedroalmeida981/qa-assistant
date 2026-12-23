@@ -213,7 +213,7 @@ as plain separate ones (see section 4 for what its absence means).
   shown as out of scope, and with several workbooks and no platform from the map or the batches it says «coverage not assessed: platform undetermined»; the standalone `report` with several workbooks gives one report per platform or needs `--platform`); `report` shows which criteria are uncovered, not run, passed, partly passed or open, and says when the
   source of the criteria is not available or inferred. It shows the workbook status, the latest run-log result and a note
   «under review» apart, and never reports complete coverage while a mapped result is under review or differs from its run
-  log. A criterion with no case is a gap to say, never to hide.
+  log, or while a run log cannot be read. When two ticket sources use the number, `init` names both files: run it with one. A criterion with no case is a gap to say, never to hide.
 - **Check what is shown for approval.** Before presenting a plan, a comment or a review for approval, run
   `check_approval_files.py` on it: it catches a cut file, a wrong declared count, a command with an ellipsis and a wrong hash.
   The dry runs give the same token for the same inputs; any change gives another.
@@ -287,8 +287,8 @@ The skill that writes a spec or a flow also classifies its failures and fixes it
 before a result of a new or changed spec or flow is recorded:
 
 - **The guard.** `python <qa>/scripts/spec_guard.py <workspace> check [--base <ref>]` compares every spec of `e2e/`
-  and every flow of `mobile.flows` with the workspace's git base (default `HEAD`; a new file is compared with nothing)
-  and lists, per file, what can hide a difference: an assertion removed or changed, a test with no assertion (a flow
+  and every flow of `mobile.flows` with the workspace's git base (default `HEAD`; a new file is compared with nothing; a base that does not exist is an error)
+  and lists, per file, what can hide a difference: a spec or flow deleted or renamed, an assertion removed or changed, a test with no assertion (a flow
   whose last step is not an assertion), a skip, fixme, `only` or `optional: true` added, a timeout or a retry count
   raised, a fixed wait (`waitForTimeout`) or a soft assertion added. Exit 0: nothing found; 1: findings to review;
   2: wrong usage. A finding is not a verdict: it is what the review below must justify.

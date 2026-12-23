@@ -14,8 +14,10 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
+from unittest import mock
 
 import yaml
 
@@ -177,6 +179,20 @@ class ExecutionTime(Base):
                          (2, {"Fail": 1, "Pass": 1}, 0))
         self.assertTrue(platform["reconciled"])
 
+    def test_a_window_across_the_hour_that_repeats_is_compared_as_instants(self):
+        with mock.patch.dict(os.environ, {"TZ": "Europe/Lisbon"}):
+            if hasattr(time, "tzset"):
+                time.tzset()
+            try:        # 01:50+01:00 is 00:50 UTC, and 01:10+00:00 is 20 minutes later
+                self.assertEqual(rl.check_ended("2026-10-25T01:10:00+00:00", "2026-10-25T01:50:00+01:00", NOW),
+                                 "2026-10-25T01:10:00+00:00")
+                with self.assertRaises(rl.UsageError):
+                    rl.check_ended("2026-10-25T01:50:00+01:00", "2026-10-25T01:10:00+00:00", NOW)
+            finally:
+                os.environ.pop("TZ", None)
+                if hasattr(time, "tzset"):
+                    time.tzset()
+
     def test_the_cli_takes_the_new_options(self):
         code, out = self.run_("add", "20261105_03", "TC-SHOP-001", "Pass", "ok", "--environment", "test", "--build",
                               "1.4.0 (140)", "--executed-at", "2026-11-05T16:21", "--executed-source", "notes")
@@ -293,6 +309,18 @@ class ResolveQuestion(Base):
         self.assertEqual(got["revision_of"], {"batch": name, "tc": "TC-SHOP-001"})
         self.assertEqual(got["recorded_at"], "2026-11-08T19:43:00")
         self.assertEqual(got["resolution"]["original"]["status"], "Question")
+
+    def test_a_resolution_in_a_new_batch_keeps_the_proof_the_window_and_the_marks_of_the_evidence(self):
+        name = self.applied_batch_with_a_question()
+        doc = self.log(name)
+        kept = {"ended_at": "2026-11-05T16:25:00", "proof": {"observed": ["cart: 2 items"]},
+                "evidence_invalid": [{"path": "evidence/b/TC-SHOP-001_a.txt", "reason": "blank", "at": "2026-11-05T17:00:00"}]}
+        doc["results"][0].update(kept)
+        with open(os.path.join(self.ws, "runs", name + ".json"), "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        self.resolve(into="20261108_01")
+        got = self.log("batch_20261108_01")["results"][0]
+        self.assertEqual({k: got.get(k) for k in kept}, kept)
 
     def test_the_new_batch_is_read_by_the_audit_and_totals_without_duplicating(self):
         name = self.applied_batch_with_a_question()

@@ -16,6 +16,7 @@ ADO_PATH = re.compile(r"/(?:_workitems/edit|_apis/wit/workitems)/(\d+)", re.IGNO
 JIRA_PATH = re.compile(r"/browse/([A-Za-z][A-Za-z0-9_]*-[1-9][0-9]*)")
 LINEAR_PATH = re.compile(r"/issue/([A-Za-z][A-Za-z0-9_]*-[1-9][0-9]*)(?:/|$)")
 KEY_SERVICES = ("jira", "linear")      # services whose tickets are keys like ABC-123
+BUDGET_REASONS = ("max-items", "not-provided")     # what should have been read and was not: the check is partial
 JIRA_PARAM = re.compile(r"[?&](?:selectedIssue|issueKey)=([A-Za-z][A-Za-z0-9_]*-[1-9][0-9]*)")
 
 
@@ -37,12 +38,18 @@ def _resolve_url(config, text: str) -> tuple[str, str]:
         if match:
             matches.append((source, match.group(1)))
     # two sources can share an organisation: the project in the link decides
-    exact = [m for m in matches if f"/{urllib.parse.quote(str(m[0].cfg.get('project')))}/".lower() in u.path.lower()]
+    exact = [m for m in matches if f"/{urllib.parse.quote(str(m[0].cfg.get('project')))}/".lower() in u.path.lower()
+             or m[1].upper().rsplit("-", 1)[0] in m[0].key_prefixes()]
     if exact or matches:
         source, tid = (exact or matches)[0]
-        return source.id, tid.upper() if source.service == "linear" else tid
+        return source.id, _same_id(source, tid)
     raise InvalidInput(f"{text}: not a ticket link of a configured source (tickets.sources); a link to another "
                        "host is never opened with a credential")
+
+
+def _same_id(source, tid: str) -> str:
+    """One spelling per ticket: a key in lower case would start a second memory of the same ticket."""
+    return tid.strip().upper() if source.service in KEY_SERVICES else tid
 
 
 def _key_candidates(config, prefix: str) -> list[str]:
@@ -65,7 +72,7 @@ def resolve_ref(config, text: str) -> tuple[str, str]:
         return _resolve_url(config, text)
     prefixed = SOURCE_PREFIX.fullmatch(text)
     if prefixed and prefixed.group(1) in config.sources:
-        return prefixed.group(1), prefixed.group(2)
+        return prefixed.group(1), _same_id(config.sources[prefixed.group(1)], prefixed.group(2))
     if text.isdigit():
         candidates = [s.id for s in config.sources.values() if s.service == "azure-devops"]
     elif JIRA_KEY.fullmatch(text):
@@ -88,7 +95,9 @@ def expand(source, roots: list[str], limits: dict, follow: bool = True) -> tuple
     omitted: dict[str, dict] = {}
 
     def omit(target, origin, reason):
-        omitted.setdefault(str(target), {"id": str(target), "from": origin, "reason": reason})
+        # the budget wins over any other reason: a member over the limit must never pass as a relation not expanded
+        if reason in BUDGET_REASONS or str(target) not in omitted:
+            omitted[str(target)] = {"id": str(target), "from": origin, "reason": reason}
 
     while queue:
         tid, depth, role, via = queue.popleft()

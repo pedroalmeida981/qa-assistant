@@ -25,8 +25,10 @@ in the workbook that marks the result UNDER REVIEW. One verdict per criterion: `
 `partly passed`, `open` (a Question, Blocked or Failed case). Each association has a short `why`; a criterion has its own
 `source` (ticket or `inferred: <task>`); `related` lists verifications of the same PBI that are not the criterion's text. A report NEVER shows complete coverage while a mapped result is
 under review or divergent: its summary says `complete: false` and why. `--no-run-logs` reads only the workbook, and the
-report then says that it does not see a Question or a correction that exists only in a run log. Exit 0 when every criterion
-is covered, its source is known and nothing is under review; 1 otherwise. It never writes to the workbook.
+report then says that it does not see a Question or a correction that exists only in a run log. A run log that cannot be
+read may hold a newer result: it is named and coverage is not complete. Exit 0 when every criterion is covered, its source
+is known and nothing is under review; 1 otherwise (`init`: the map already exists); 2 when the map, the ticket memory, the
+project or the workbook cannot be used. It never writes to the workbook.
 """
 from __future__ import annotations
 
@@ -39,6 +41,19 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
+
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    atomic_write,
+    read_project,
+    workspace_path,
+)
+
+
+class UsageError(ValueError):
+    """A map or a ticket memory that cannot be used: the message says which file and what to do."""
+
 
 GIVEN = re.compile(r"^\s*(?:Dado|Given)\b", re.IGNORECASE)
 INLINE_MAX = 200        # characters: a longer criterion, or one with several lines, is shown by reference (rules.md 17)
@@ -75,11 +90,6 @@ def split_blocks(text: str) -> list[dict]:
             cur.pop()
         blocks.append({"text": "\n".join(cur), "first": start, "last": start + len(cur) - 1})
     return blocks
-
-
-def split_criteria(text: str) -> list[str]:
-    """The text of each criterion, word for word (split_blocks)."""
-    return [b["text"] for b in split_blocks(text)]
 
 
 def _line_map(origin: str | None, field_text: str) -> list[int | None] | None:
@@ -120,13 +130,45 @@ def _criteria(field_text: str, ticket: str | None, url: str | None, origin: str 
     return out
 
 
+def _json_object(path: str, workspace: str, what: str) -> dict:
+    """The JSON object of a file, or UsageError naming it."""
+    name = os.path.relpath(path, workspace)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError) as e:
+        raise UsageError(f"{name}: the {what} cannot be read ({getattr(e, 'strerror', None) or e})") from None
+    if not isinstance(data, dict):
+        raise UsageError(f"{name}: the {what} is not a JSON object")
+    return data
+
+
+def read_map(path: str, workspace: str) -> dict:
+    """An acceptance criteria map, or UsageError when it is not one."""
+    amap = _json_object(path, workspace, "map")
+    criteria = amap.get("criteria") or []
+    if not isinstance(criteria, list) or not all(isinstance(c, dict) for c in criteria):
+        raise UsageError(f"{os.path.relpath(path, workspace)}: `criteria` must be a list of objects "
+                         "(`ac_coverage.py init` writes one)")
+    return amap
+
+
 def ticket_memory(workspace: str, pbi: int | str) -> str | None:
     """The memory file of the PBI: its name ends with the id as the tickets technique writes it (lower case, ticket_slug),
-    so a key such as DS-12 is found on a case-sensitive disk too."""
+    so a key such as DS-12 is found on a case-sensitive disk too. Two sources may use the same number: UsageError names the
+    files, and `pbi` may then be the whole name of one, without `.json`."""
     from adapters.tickets.model import slug
     names = dict.fromkeys((str(pbi), slug(str(pbi))))
+    folder = os.path.join(workspace, "memory", "tickets")
+    whole = os.path.join(folder, f"{pbi}.json")
+    if "__" in str(pbi) and os.path.basename(whole) == f"{pbi}.json" and os.path.isfile(whole):
+        return whole
     found = sorted({p for name in names
-                    for p in glob.glob(os.path.join(workspace, "memory", "tickets", f"*__{glob.escape(name)}.json"))})
+                    for p in glob.glob(os.path.join(glob.escape(folder), f"*__{glob.escape(name)}.json"))})
+    if len(found) > 1:
+        raise UsageError(f"{pbi} is a ticket of {len(found)} sources: "
+                         + ", ".join(os.path.splitext(os.path.basename(p))[0] for p in found)
+                         + ". Run init again with one of these names instead of the number")
     return found[0] if found else None
 
 
@@ -134,8 +176,9 @@ def init(workspace: str, pbi: int | str) -> dict:
     ref = ticket_memory(workspace, pbi)
     criteria, title, note, extra, field_text = [], "", "", {}, ""
     if ref:
-        with open(ref, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _json_object(ref, workspace, "ticket memory")
+        if "__" in str(pbi):        # chosen by its file: the PBI is the ticket's own id
+            pbi = (data.get("ref") or {}).get("id") or str(pbi).rsplit("__", 1)[1]
         fields = ((data.get("components") or {}).get("fields") or {}).get("data") or {}
         title = str(fields.get("title") or "")
         field_text = str(fields.get("acceptance_criteria") or "")
@@ -162,8 +205,6 @@ def _workbook_of(workspace: str, platform: str | None) -> str | None:
     """The file of the `excel.workbooks` entry of `platform` (its `platform`, else its key), or None (= the default one)."""
     if not platform:
         return None
-    from common import read_project
-
     from adapters.excel.base import workbook_patterns
     excel = (read_project(workspace).get("excel") or {})
     for key, file, _pats in workbook_patterns(excel):
@@ -174,8 +215,6 @@ def _workbook_of(workspace: str, platform: str | None) -> str | None:
 
 def known_platforms(workspace: str) -> list[str]:
     """The platforms the project names: `report.platforms` and the `platform` (else the key) of each `excel.workbooks` entry."""
-    from common import read_project
-
     from adapters.excel.base import workbook_patterns
     proj = read_project(workspace)
     excel = proj.get("excel") if isinstance(proj.get("excel"), dict) else {}
@@ -187,8 +226,6 @@ def known_platforms(workspace: str) -> list[str]:
 
 
 def several_workbooks(workspace: str) -> bool:
-    from common import read_project
-
     from adapters.excel.base import workbook_patterns
     excel = read_project(workspace).get("excel")
     return bool(workbook_patterns(excel if isinstance(excel, dict) else {}))
@@ -204,11 +241,7 @@ def _library(workspace: str, platform: str | None = None):
         for r in rows:
             out[str(r.get(cols["id"]))] = {"status": r.get(cols["status"]),
                                            "notes": str(r.get(cols.get("notes")) or "") if cols.get("notes") else ""}
-    return out, ad.cfg["cases"].get("new_status"), ad.cfg["cases"]["statuses"]
-
-
-def _pass_words(statuses: list[str]) -> set[str]:
-    return {s for s in statuses if s in ("Pass", "Passou")} or {"Pass", "Passou"}
+    return out, ad.cfg["cases"].get("new_status")
 
 
 def verdict(statuses: list[str], not_run_word: str | None, pass_words: set[str], unconfirmed: bool = False) -> str:
@@ -231,7 +264,6 @@ def _latest_run_logs(workspace: str, cases: set[str], platform: str | None = Non
     (by time of execution) of the same `platform` (all when None), read only. {} when the workspace has no run logs or no project."""
     try:
         import qa_report as qr
-        from common import read_project
         proj = read_project(workspace)
         batches = qr.load_batches(workspace, proj)
     except Exception:      # noqa: BLE001 - no project/run logs: the report then says it read the workbook only
@@ -260,8 +292,10 @@ def report(workspace: str, amap: dict, run_logs: bool = True, platform: str | No
     """Per criterion: `cases` (they COVER it: the verdict comes from them) and `related` (verifications of the same PBI that
     are not the criterion's own text; a related one marked `required` blocks a plain `passed` while it is not a pass). Each
     association carries a short `why`. See the module docstring for the verdict words and for complete coverage."""
-    library, not_run, statuses = _library(workspace, platform)
-    passes = _pass_words(statuses)
+    import qa_report as qr
+    library, not_run = _library(workspace, platform)
+    passes = qr._pass_words(read_project(workspace))
+    unreadable = qr.unreadable_logs(workspace) if run_logs else []
     wanted = {_entry(x)["case"] for c in amap.get("criteria") or [] for k in ("cases", "related") for x in c.get(k) or []}
     logs = _latest_run_logs(workspace, wanted, platform) if run_logs else {}
     src = amap.get("criteria_source") or {}
@@ -317,10 +351,13 @@ def report(workspace: str, amap: dict, run_logs: bool = True, platform: str | No
     if unconfirmed:
         problems.append("results under review or whose latest run-log result differs from the workbook: "
                         + ", ".join(sorted(set(unconfirmed))) + ": coverage is NOT complete")
+    if unreadable:
+        problems.append("run logs that cannot be read: " + ", ".join(f"{p} ({why})" for p, why in unreadable)
+                        + ": they may hold a newer result, so coverage is NOT complete")
     limitations = [] if run_logs and logs else [
         "statuses come from the workbook only: a Question or a correction that exists only in a run log is not shown"]
     fail = (kind == "none" or any(not r["cases"] for r in rows) or bool(missing_cases) or bool(unconfirmed)
-            or bool(required_open))
+            or bool(required_open) or bool(unreadable))
     complete = not fail and kind == "ticket-memory"
     return {"pbi": amap.get("pbi"), "platform": platform, "title": amap.get("title"), "source": src, "criteria": rows, "problems": problems,
             "limitations": limitations, "complete": complete, "exit": 1 if fail else 0}
@@ -334,15 +371,14 @@ def audit_maps(workspace: str, platforms: list[str]) -> dict:
     does not report iOS as uncovered). Three situations are kept apart: `maps: []` = no map exists, so coverage was NOT assessed (never read as «no criterion
     is covered»); a map whose criteria source is `none` = the source of the criteria is not available; a criterion with no
     case = uncovered. Nothing here changes the batches' `to_fix`."""
-    paths = sorted(glob.glob(os.path.join(workspace, "analysis", "ac_map_*.json")))
+    paths = sorted(glob.glob(os.path.join(glob.escape(workspace), "analysis", "ac_map_*.json")))
     plats = [p for p in dict.fromkeys(platforms) if p] or [None]
     out: dict = {"maps": [], "unreadable": []}
     for path in paths:
         try:
-            with open(path, encoding="utf-8-sig") as f:
-                amap = json.load(f)
-        except (OSError, ValueError) as e:
-            out["unreadable"].append(f"{os.path.relpath(path, workspace)}: {e}")
+            amap = read_map(path, workspace)
+        except UsageError as e:
+            out["unreadable"].append(str(e))
             continue
         entry = {"map": os.path.relpath(path, workspace), "pbi": amap.get("pbi"), "reports": [], "platform_differences": [],
                  "error": None}
@@ -444,7 +480,7 @@ def main(argv=None) -> int:
     ap.add_argument("workspace")
     sub = ap.add_subparsers(dest="command", required=True)
     p = sub.add_parser("init", help="write a map from the PBI's ticket memory (no cases mapped yet)")
-    p.add_argument("pbi")
+    p.add_argument("pbi", help="the ticket's number or key; with two sources that use it, the name of its file in memory/tickets")
     p.add_argument("--out", help="where to write the map (default analysis/ac_map_<pbi>.json); never overwrites")
     p = sub.add_parser("report", help="show the coverage of a map (read only)")
     p.add_argument("map")
@@ -453,23 +489,27 @@ def main(argv=None) -> int:
     p.add_argument("--platform", help="use the workbook and the run logs of this platform. A project with several workbooks without it gets one report "
                         "per platform (the map's scope); an unknown platform is an error. One workbook: optional")
     a = ap.parse_args(argv)
+    from adapters.excel.base import ConfigError
+    try:
+        return _run(a)
+    except (UsageError, ProjectError, OutsideWorkspace, ConfigError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+def _run(a: argparse.Namespace) -> int:
     if a.command == "init":
         amap = init(a.workspace, a.pbi)
-        out = a.out or os.path.join(a.workspace, "analysis", f"ac_map_{a.pbi}.json")
-        out = out if os.path.isabs(out) else os.path.join(a.workspace, out)
+        out = workspace_path(a.workspace, a.out or os.path.join("analysis", f"ac_map_{a.pbi}.json"))
         if os.path.exists(out):
             print(f"REFUSED: {out} already exists (a map is never overwritten)", file=sys.stderr)
             return 1
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        with open(out, "w", encoding="utf-8") as f:
-            json.dump(amap, f, ensure_ascii=False, indent=1)
-            f.write("\n")
+        atomic_write(out, json.dumps(amap, ensure_ascii=False, indent=1) + "\n")
         print(f"map written: {out} ({len(amap['criteria'])} criteria; source {amap['criteria_source']['kind']}). "
               "Map the cases by hand: a case covers a criterion because of what it checks.")
         return 0
     path = a.map if os.path.isabs(a.map) else os.path.join(a.workspace, a.map)
-    with open(path, encoding="utf-8-sig") as f:
-        amap = json.load(f)
+    amap = read_map(path, a.workspace)
     wanted = [a.platform.strip().lower()] if a.platform else []
     if several_workbooks(a.workspace):
         known = known_platforms(a.workspace)

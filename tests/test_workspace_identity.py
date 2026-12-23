@@ -97,6 +97,19 @@ class Identity(Base):
         self.assertIn("session workspace", r.stderr)
         self.assertEqual(tree(self.tmp), before)
 
+    def test_the_same_folder_written_in_another_case_is_the_same_workspace(self):
+        other = os.path.join(self.root, "ACME", "Shop")
+        if not os.path.exists(other):
+            self.skipTest("this file system tells upper and lower case apart")
+        self.assertIsNone(wi.session_conflict(other, self.real))
+        self.assertTrue(ws._same_path(other, self.real))
+        self.assertIsNotNone(wi.session_conflict(self.sim, self.real))
+
+    def test_a_folder_that_does_not_exist_is_compared_by_its_path(self):
+        gone = os.path.join(self.root, "gone")
+        self.assertIsNotNone(wi.session_conflict(gone, self.real))
+        self.assertTrue(ws._same_path(gone, os.path.join(self.root, ".", "gone")))
+
     def test_a_copy_that_kept_the_real_identity_is_still_another_folder(self):
         clone = make_project(self.root, "shop-copy", **REAL)
         code, report = self.preflight("plan-tests", workspace=self.real, cwd=clone)

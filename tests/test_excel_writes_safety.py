@@ -13,14 +13,20 @@ import hashlib
 import io
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 import unittest
+import warnings
+import zipfile
 from datetime import datetime
 from unittest import mock
 
 import openpyxl
 import yaml
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests"), os.path.join(ROOT, "tests", "golden")]
@@ -28,9 +34,12 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests")
 import workspace_kit as kit
 from build_fixture import build
 
-from adapters.excel import ExcelAdapter, InvalidBatch, recalc
+from adapters.excel import ExcelAdapter, InvalidBatch, package, recalc
 from adapters.excel import add_cases as ac
+from adapters.excel import add_columns as co
+from adapters.excel import annotate as an
 from adapters.excel import apply as ap
+from adapters.excel.base import ConfigError
 
 with open(os.path.join(ROOT, "adapters", "excel", "example.yaml"), encoding="utf-8") as _f:
     CFG = yaml.safe_load(_f)
@@ -330,6 +339,188 @@ class KeepPrevious(Workspace):
         with self.assertRaises(InvalidBatch) as ctx:
             ad.apply_batch([self.result("Pass", "x")], keep_previous=True)
         self.assertIn("--keep-previous", str(ctx.exception))
+
+
+X14 = (b'<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" '
+       b'uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"><x14:dataValidations '
+       b'xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main" count="1"><x14:dataValidation type="list">'
+       b'<x14:formula1><xm:f>Summary!$A$2:$A$4</xm:f></x14:formula1><xm:sqref>C2:C20</xm:sqref></x14:dataValidation>'
+       b'</x14:dataValidations></ext></extLst>')
+DRAWING = (b'<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+           b'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:absoluteAnchor><xdr:pos x="0" y="0"/>'
+           b'<xdr:ext cx="1" cy="1"/><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="Box"/><xdr:cNvSpPr/>'
+           b'</xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>')
+RELS = b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">%s</Relationships>'
+OFFICE = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def patch_package(path, change):
+    """Rewrites the parts of an .xlsx: `change` gets {name: bytes}."""
+    with zipfile.ZipFile(path) as z:
+        parts = {n: z.read(n) for n in z.namelist()}
+    change(parts)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+
+
+def with_objects(parts):
+    """What openpyxl drops in the sheet Shop: a list validation of the newer format and a text box."""
+    parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"].replace(
+        b"</worksheet>", b'<drawing xmlns:r="' + OFFICE + b'" r:id="rId1"/>' + X14 + b"</worksheet>")
+    parts["xl/worksheets/_rels/sheet1.xml.rels"] = RELS % (
+        b'<Relationship Id="rId1" Type="' + OFFICE + b'/drawing" Target="../drawings/drawing1.xml"/>')
+    parts["xl/drawings/drawing1.xml"] = DRAWING
+    parts["[Content_Types].xml"] = parts["[Content_Types].xml"].replace(
+        b"</Types>", b'<Override PartName="/xl/drawings/drawing1.xml" '
+                     b'ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>')
+
+
+class TheFileItself(Workspace):
+    """The workbook as a file: macros, what a save loses, open in Excel, a link, permissions (audit of 23.12.2026)."""
+
+    def batch(self, name="batch_a_01"):
+        os.makedirs(os.path.join(self.ws, "runs"), exist_ok=True)
+        with open(os.path.join(self.ws, "runs", name + ".json"), "w", encoding="utf-8") as f:
+            json.dump({"run": {"environment": "test", "build": "1.4.0 (140)"}, "results": [
+                {"tc": "TC-SHOP-001", "status": "Fail", "actual_result": "observed", "ts": "2026-11-08T19:20:00"}]}, f)
+        return f"runs/{name}.json"
+
+    def writers(self):
+        """(module, arguments) of the write commands, each valid for the fixture."""
+        with open(os.path.join(self.ws, "notes.json"), "w", encoding="utf-8") as f:
+            json.dump({"annotations": [{"case": "TC-SHOP-001", "note": "under review"}]}, f)
+        with open(os.path.join(self.ws, "columns.json"), "w", encoding="utf-8") as f:
+            json.dump({"columns": [{"header": "PBI", "field": "pbi_id"}]}, f)
+        return [(ap, self.batch()), (ac, "cases/cases_01.json"), (an, "notes.json"), (co, "columns.json")]
+
+    def dry(self, module, path, *extra):
+        code, out = self.run_cli(module, path, "--dry-run", "--no-recalc", *extra)
+        return code, out, (re.findall(r"\bv[12]-[0-9a-f]{16}\b", out) or [None])[-1]
+
+    def test_a_macro_workbook_is_never_written_and_says_how_to_go_on(self):
+        name = "plan.xlsm"
+        os.rename(self.xlsx, os.path.join(self.ws, name))
+        self.proj["excel"]["file"] = name
+        self.save_project()
+        before = self.sha(os.path.join(self.ws, name))
+        for module, path in self.writers():
+            for args in (("--dry-run",), ("--expect", "v1-0123456789abcdef")):
+                with self.subTest(module=module.__name__, args=args):
+                    code, out = self.run_cli(module, path, "--no-recalc", *args)
+                    self.assertEqual(code, 4, out)
+                    if args == ("--dry-run",) or module is an:
+                        self.assertIn("Save a copy as .xlsx", out)
+        self.assertFalse(recalc.recalc_safe(os.path.join(self.ws, name))["ok"])
+        self.assertEqual(self.sha(os.path.join(self.ws, name)), before)
+        ExcelAdapter.from_project(self.ws).load()                       # reading still works
+
+    def test_what_the_save_does_not_keep_is_in_every_preview_and_write(self):
+        patch_package(self.xlsx, with_objects)
+        for module, path in self.writers():
+            with self.subTest(module=module.__name__):
+                before = self.sha(self.xlsx)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")                     # openpyxl's own notice of the extension
+                    code, out, token = self.dry(module, path)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("in 'Shop': 1 list or data validation(s) in the newer format", out)
+                    self.assertIn("in 'Shop': 1 shape(s) or text box(es)", out)
+                    self.assertEqual(self.sha(self.xlsx), before)
+                    code, out = self.run_cli(module, path, "--no-recalc", "--expect", token)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("in 'Shop': 1 shape(s) or text box(es)", out)
+                    self.assertNotIn("Warning", self.dry(ap, self.batch("batch_b_01"))[1])       # gone: said only once
+                    build(self.xlsx)
+                    patch_package(self.xlsx, with_objects)
+        review = os.path.join(self.ws, "runs", "batch_a_01.dryrun.md")
+        with open(review, encoding="utf-8") as f:
+            self.assertIn("## Warnings to read before approving", f.read())
+
+    def test_a_text_with_a_part_formatted_is_named(self):
+        wb = openpyxl.load_workbook(self.xlsx)
+        wb["Shop"]["B3"] = CellRichText("plain ", TextBlock(InlineFont(b=True), "bold"))
+        wb.save(self.xlsx)
+        self.assertEqual(package.not_kept(self.xlsx), [
+            "'Shop': the format of a part of the text in 1 cell(s) (B3); the text stays"])
+
+    def test_a_plain_workbook_has_nothing_to_say_and_a_broken_one_never_raises(self):
+        self.assertEqual(package.write_warnings(self.xlsx), [])
+        with open(self.xlsx, "wb") as f:
+            f.write(b"x")
+        self.assertIn("could not check", package.not_kept(self.xlsx)[0])
+
+    def test_a_workbook_open_in_excel_or_libreoffice_is_not_written(self):
+        tokens = {}
+        for module, path in self.writers():
+            tokens[path] = self.dry(module, path)[2]
+        before = self.sha(self.xlsx)
+        for name in ("~$" + CFG["file"], ".~lock." + CFG["file"] + "#"):
+            lock = os.path.join(self.ws, name)
+            with open(lock, "w", encoding="utf-8"):
+                pass
+            for module, path in self.writers():
+                with self.subTest(module=module.__name__, lock=name):
+                    code, out, _ = self.dry(module, path)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("the write is refused until it is closed", out)
+                    code, out = self.run_cli(module, path, "--no-recalc", "--expect", tokens[path])
+                    self.assertEqual(code, 4, out)
+                    self.assertIn("close the workbook", out)
+                    self.assertIn("can be deleted", out)
+            os.remove(lock)
+        self.assertEqual(self.sha(self.xlsx), before)
+
+    def test_a_workbook_saved_by_someone_else_meanwhile_is_kept(self):
+        ad = ExcelAdapter.from_project(self.ws)
+        ad.load()
+        ad.wb["Shop"]["B2"] = "ours"
+        with open(self.xlsx, "ab") as f:
+            f.write(b"theirs")
+        with self.assertRaises(ConfigError) as cm:
+            ad.save()
+        self.assertIn("changed while it was being written", str(cm.exception))
+        with open(self.xlsx, "rb") as f:
+            self.assertTrue(f.read().endswith(b"theirs"))
+        self.assertEqual([n for n in os.listdir(self.ws) if n.endswith(".xlsx")], [CFG["file"]])
+
+    def test_a_change_during_the_recalculation_is_kept(self):
+        def slow(p, timeout):
+            with open(self.xlsx, "wb") as f:
+                f.write(b"theirs")
+        with mock.patch.object(recalc, "_recalc_libreoffice", slow):
+            r = recalc.recalc_safe(self.xlsx)
+        self.assertFalse(r["ok"])
+        with open(self.xlsx, "rb") as f:
+            self.assertEqual(f.read(), b"theirs")
+
+    def test_the_same_adapter_can_save_twice(self):
+        ad = ExcelAdapter.from_project(self.ws)
+        ad.load()
+        ad.save()
+        with mock.patch.object(recalc, "_recalc_libreoffice", lambda p, timeout: open(p, "ab").close()):
+            self.assertTrue(ad.recalc()["ok"])
+        ad.save()
+
+    @unittest.skipIf(os.name == "nt", "links and permissions of POSIX")
+    def test_a_link_stays_a_link_and_the_real_file_is_written_with_its_permissions(self):
+        os.makedirs(os.path.join(self.ws, "synced"))
+        real = os.path.join(self.ws, "synced", "real.xlsx")
+        os.rename(self.xlsx, real)
+        os.chmod(real, 0o664)
+        os.symlink(os.path.join("synced", "real.xlsx"), self.xlsx)
+        code, out, token = self.dry(ap, self.batch())
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"is a link: the file written is {os.path.realpath(real)}", out)
+        code, out = self.run_cli(ap, self.batch(), "--no-recalc", "--expect", token)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.islink(self.xlsx))
+        self.assertEqual(openpyxl.load_workbook(real)["Shop"]["C2"].value, "Fail")
+        self.assertEqual(stat.S_IMODE(os.stat(real).st_mode), 0o664)
+        with mock.patch.object(recalc, "_recalc_libreoffice", lambda p, timeout: None):
+            self.assertTrue(recalc.recalc_safe(self.xlsx)["ok"])
+        self.assertTrue(os.path.islink(self.xlsx))
+        self.assertEqual(stat.S_IMODE(os.stat(real).st_mode), 0o664)
 
 
 if __name__ == "__main__":

@@ -294,5 +294,97 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_cli("cases/bad.json")[0], 4)
 
 
+class SheetsAsPeopleKeepThem(Base):
+    cfg_changes: ClassVar[dict] = {"sheets": {"TC-": "Shop", "TC-ACCOUNT-": "Account", "TC-ADMIN-": "Admin"}}
+
+    def change(self, function):
+        wb = openpyxl.load_workbook(self.xlsx)
+        function(wb)
+        wb.save(self.xlsx)
+        self.ad.load()
+
+    def test_the_longest_prefix_chooses_the_sheet(self):
+        self.assertEqual([p["sheet"] for p in self.ad.plan_cases([case("TC-ACCOUNT-099"), case("TC-X-1")])], ["Account", "Shop"])
+
+    def test_a_title_that_begins_with_an_equals_sign_stays_text(self):
+        self.ad.add_cases([case(title="=1+1")])
+        self.assertEqual((self.ad.wb["Shop"]["B6"].value, self.ad.wb["Shop"]["B6"].data_type), ("=1+1", "s"))
+
+    def test_a_result_that_begins_with_an_equals_sign_is_not_copied_to_the_new_case(self):
+        def text(wb):
+            wb["Shop"]["D5"] = "= 3 items instead of 4"
+            wb["Shop"]["D5"].data_type = "s"
+        self.change(text)
+        self.ad.add_cases([case()])
+        self.assertIsNone(self.ad.wb["Shop"]["D6"].value)
+
+    def test_a_target_row_with_content_is_refused_and_named(self):
+        self.change(lambda wb: wb["Shop"].__setitem__("B7", "LEGEND: approved by the client"))
+        self.refused([case(), case("TC-SHOP-006", "Second")], "'Shop' row 7 is not empty (B7: 'LEGEND")
+        self.assertEqual(self.ad.validate_cases([case()]), [])          # row 6 is free
+
+    def test_formatted_prefilled_and_filled_down_rows_are_empty(self):
+        def rows(wb):
+            ws = wb["Shop"]
+            ws["G1"] = "Length"
+            for r in range(2, 9):
+                ws[f"G{r}"] = f"=LEN(B{r})"
+                ws[f"B{r}"].font = Font(bold=True)
+            ws["C6"] = "To Do"
+        self.change(rows)
+        self.assertTrue(self.ad.add_cases([case(), case("TC-SHOP-006", "Second")])["added"])
+        self.assertEqual(self.ad.wb["Shop"]["G7"].value, "=LEN(B7)")
+        self.assertEqual(self.ad.wb["Shop"]["G7"].data_type, "f")
+
+    def test_a_text_that_does_not_fit_or_has_control_characters_is_refused(self):
+        self.refused([case(expected="x" * 40000)], "'expected' has 40000 characters")
+        self.refused([case(title="a\x07b")], "control character (U+0007")
+
+
+class Repeat(unittest.TestCase):
+    def test_the_dry_run_of_cases_already_added_says_so_and_a_changed_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as ws:
+            build(os.path.join(ws, CFG["file"]))
+            with open(os.path.join(ws, "project.yaml"), "w", encoding="utf-8") as f:
+                yaml.safe_dump({"excel": CFG}, f)
+
+            def run(cases, *args):
+                with open(os.path.join(ws, "c.json"), "w", encoding="utf-8") as f:
+                    json.dump({"cases": cases}, f)
+                with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+                    return cli.main([ws, "c.json", "--no-recalc", *args]), out.getvalue()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(kit.run_approved(cli.main, [ws, self.file(ws), "--no-recalc"])[0], 0)
+            code, out = run([case()], "--dry-run")
+            self.assertEqual(code, 0, out)
+            self.assertIn("cases already added", out)
+            code, out = run([case("TC-SHOP-006", "Another")], "--dry-run")
+            self.assertEqual(code, 4, out)
+            self.assertIn("DIFFERENT content", out)
+
+    @staticmethod
+    def file(ws):
+        with open(os.path.join(ws, "c.json"), "w", encoding="utf-8") as f:
+            json.dump({"cases": [case()]}, f)
+        return "c.json"
+
+    def test_bad_input_exits_with_4_and_names_the_file(self):
+        with tempfile.TemporaryDirectory() as ws:
+            build(os.path.join(ws, CFG["file"]))
+            for project, content, words in (("excel: [", b'{"cases": []}', "project.yaml is not valid YAML"),
+                                            (yaml.safe_dump({"excel": CFG}), b"", "c.json is not valid JSON"),
+                                            (yaml.safe_dump({"excel": CFG}), b"\xff\xfe", "c.json is not UTF-8"),
+                                            (yaml.safe_dump({"excel": CFG}), b'{"cases": ["x"]}', "case 1: not an object")):
+                with self.subTest(words=words):
+                    with open(os.path.join(ws, "project.yaml"), "w", encoding="utf-8") as f:
+                        f.write(project)
+                    with open(os.path.join(ws, "c.json"), "wb") as f:
+                        f.write(content)
+                    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+                        code = cli.main([ws, "c.json", "--platform", "android", "--dry-run"])
+                    self.assertEqual(code, 4)
+                    self.assertIn(words, out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

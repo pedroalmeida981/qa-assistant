@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -432,6 +433,34 @@ class NativeLibs(Base):
             self.assertIn(part, script)
         self.assertEqual(sorted(c[-1] for c in fake.of("push")),
                          [f"{se.TMP_LIBS}/libbar.so", f"{se.TMP_LIBS}/libfoo.so"])
+
+    @unittest.skipIf(sys.platform == "win32", "sh")
+    def test_a_step_of_the_copy_that_fails_is_the_result_of_the_command(self):
+        fake = FakeSDK()
+        self.go(fake, "--apk", self.apk)
+        script = next(c[-1] for c in fake.calls if " cp " in f" {c[-1]}")
+        tools = ("mkdir", "cp", "chown", "chmod", "restorecon", "rm")
+        for bad in (None, "cp", "chmod", "restorecon"):
+            fakes = "".join(f"{t}() {{ echo {t}; return {int(t == bad)}; }}; " for t in tools)
+            r = subprocess.run(["sh", "-c", fakes + script], capture_output=True, text=True, check=False, timeout=20)
+            with self.subTest(bad=bad):
+                self.assertEqual(r.returncode, int(bad is not None))
+                self.assertEqual(r.stdout.split()[-1], "rm")            # cleaned up in every case
+
+    def test_a_file_that_is_not_an_apk_is_a_usage_error(self):
+        self.project()
+        path = os.path.join(self.tmp.name, "page.apk")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("<html>sign in to download</html>")
+        rc, _, err = self.go(FakeSDK(), "--apk", path)
+        self.assertEqual(rc, 2)
+        self.assertIn("page.apk", err)
+        self.assertIn("not a readable APK", err)
+
+    def test_a_project_yaml_that_cannot_be_used_is_a_usage_error(self):
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            f.write("mobile: [")
+        self.assertEqual(self.go(FakeSDK())[0], 2)
 
 
 class DryRunAndBoot(Base):

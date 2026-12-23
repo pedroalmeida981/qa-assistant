@@ -21,6 +21,7 @@ import re
 
 from adapters.tracker.errors import (
     AuthFailed,
+    Conflict,
     HttpError,
     InvalidInput,
     RateLimited,
@@ -106,9 +107,11 @@ for _name, _doc in ALLOWED.items():         # checked once at import: a write ca
 
 
 class GraphQLFailure(TrackerError):
-    """Linear answered with `errors` that are not about access or existence (exit 3: the read failed)."""
+    """Linear answered with `errors` that are not about access or existence (exit 3: the read failed). `refused`: with
+    HTTP 400, so the request itself was wrong."""
 
     code = 3
+    refused = False
 
 
 def _classify(errors: list, what: str) -> TrackerError:
@@ -153,7 +156,9 @@ class LinearApi:
             except ValueError:
                 errors = None
             if errors:
-                raise _classify(errors, name) from None
+                problem = _classify(errors, name)
+                problem.refused = e.status == 400
+                raise problem from None
             raise
         doc = resp.json()
         if not isinstance(doc, dict):
@@ -188,6 +193,7 @@ def _priority(value) -> str:
 
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _BOLD_LINE = re.compile(r"^\s*(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$")
 
 
@@ -200,6 +206,26 @@ def _heading(line: str) -> tuple[int, str] | None:
     return (7, m.group(1)) if m else None
 
 
+def _headings(lines: list[str]) -> list[tuple[int, str] | None]:
+    """The heading of each line, or None. A line inside a block of code (``` or ~~~) is never one: `# a comment` of a
+    script ends no section. A block that is never closed is ordinary text."""
+    out = [_heading(line) for line in lines]
+    i = 0
+    while i < len(lines):
+        m = _FENCE.match(lines[i])
+        end = next((j for j in range(i + 1, len(lines)) if _closes(lines[j], m.group(1))), None) if m else None
+        if end is not None:
+            out[i:end + 1] = [None] * (end + 1 - i)
+            i = end
+        i += 1
+    return out
+
+
+def _closes(line: str, fence: str) -> bool:
+    line = line.strip()
+    return len(line) >= len(fence) and set(line) == {fence[0]}
+
+
 def _norm(text: str) -> str:
     return " ".join(re.sub(r"[*_`:]+", " ", str(text)).split()).casefold()
 
@@ -209,14 +235,15 @@ def sections(description: str, headings: list[str]) -> list[dict]:
     1-based lines of the section's body. A section ends at the next heading of the same or a higher level."""
     wanted = {_norm(h) for h in headings}
     lines = str(description or "").split("\n")
+    found = _headings(lines)
     out = []
     i = 0
     while i < len(lines):
-        h = _heading(lines[i])
+        h = found[i]
         if h and _norm(h[1]) in wanted:
             level, j = h[0], i + 1
             while j < len(lines):
-                nxt = _heading(lines[j])
+                nxt = found[j]
                 if nxt and (nxt[0] <= level or level == 7):
                     break
                 j += 1
@@ -499,7 +526,12 @@ class LinearSource:
         issue_filter = parse_filter(text)
 
         def fetch(cursor):
-            data = self.api.run("Issues", {"filter": issue_filter, "first": PAGE, "after": cursor})
+            try:
+                data = self.api.run("Issues", {"filter": issue_filter, "first": PAGE, "after": cursor})
+            except GraphQLFailure as e:       # the document is fixed: what a 400 refuses is the filter
+                if e.refused:
+                    raise Conflict(f"Linear refused the filter ({e})") from None
+                raise
             conn = data.get("issues") or {}
             info = conn.get("pageInfo") or {}
             return conn.get("nodes") or [], (info.get("endCursor") if info.get("hasNextPage") else None)

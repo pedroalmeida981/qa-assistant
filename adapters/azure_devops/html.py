@@ -31,6 +31,13 @@ def to_html(text) -> str:
     return "".join(out)
 
 
+# HTML, and not a text with a "<" of its own ("if a<b then", "List<String>"): a closing tag, or a known tag written whole
+_KNOWN = ("a|abbr|b|blockquote|br|center|code|col|dd|del|div|dl|dt|em|font|h[1-6]|hr|i|img|input|ins|label|li|mark|ol|p|"
+          "pre|s|section|small|span|strike|strong|style|sub|sup|table|tbody|td|tfoot|th|thead|tr|tt|u|ul|video")
+_ATTRIBUTE = r"""\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'<>]+))"""
+IS_HTML = re.compile(rf"</[a-z][\w:-]*\s*>|<!--|<(?:{_KNOWN})(?:{_ATTRIBUTE})*\s*/?>", re.IGNORECASE)
+
+
 class _Reader(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -81,6 +88,8 @@ def from_html(value) -> tuple[str, bool]:
     text = str(value)
     if "<" not in text and "&" not in text:
         return text, False
+    if not IS_HTML.search(text):
+        return html.unescape(text), False
     r = _Reader()
     r.feed(text)
     r.close()

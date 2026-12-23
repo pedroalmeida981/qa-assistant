@@ -3,11 +3,18 @@ Playwright (the CI unit job does not install it): connecting is tested in tests/
 
 import contextlib
 import io
+import json
+import os
+import tempfile
 import types
 import unittest
+from unittest import mock
 
 from qa_audit import cli
 from qa_audit.core import check
+from qa_audit.core.findings import Finding
+
+from .helpers import fake_playwright
 
 
 class Validation(unittest.TestCase):
@@ -52,6 +59,59 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("loopback", err)
 
+
+class Outcome(unittest.TestCase):
+    """What a check says when the page breaks it, or when there is nothing to redact; the browser is a fake."""
+
+    def check(self, on_page, *argv, env=None):
+        page = types.SimpleNamespace(url="https://shop.example/pay?u=someone%40example.com", frames=[1])
+        browser = types.SimpleNamespace(contexts=[types.SimpleNamespace(pages=[page])])
+        pw = types.SimpleNamespace(chromium=types.SimpleNamespace(connect_over_cdp=lambda url, timeout: browser),
+                                   stop=lambda: None)
+        out, err = io.StringIO(), io.StringIO()
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env or {}),
+              fake_playwright(lambda: types.SimpleNamespace(start=lambda: pw)),
+              mock.patch("qa_audit.modules.accessibility.module.MODULE.on_page", on_page),
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+            code = cli.main(["check", "--cdp", "http://127.0.0.1:9222", "--page-url", "/pay", "--label", "pay",
+                             "--output", tmp, *argv])
+            folder = os.path.join(tmp, next(d for d in os.listdir(tmp) if d.startswith("check_")))
+            files = {}
+            for name in ("check.json", "check.md", os.path.join("logs", "run.log")):
+                if os.path.isfile(os.path.join(folder, name)):
+                    with open(os.path.join(folder, name), encoding="utf-8") as f:
+                        files[os.path.basename(name)] = f.read()
+        return code, files, err.getvalue()
+
+    def test_an_exception_on_the_page_is_exit_4_never_1(self):
+        def broken(page, info, ctx):
+            raise TypeError("planted for someone@example.com")
+        code, files, err = self.check(broken, "--redact-env", "SHOP_USER", env={"SHOP_USER": "someone@example.com"})
+        self.assertEqual(code, 4)
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertIn("could not be completed: TypeError: planted for «SHOP_USER»", err)
+        self.assertIn("run.log", err)
+        self.assertIn("Traceback", files["run.log"])
+        self.assertNotIn("someone@example.com", files["run.log"])
+
+    def test_rules_that_did_not_run_fail_a_gate_only(self):
+        def not_run(page, info, ctx):
+            ctx.add_finding(Finding(module="accessibility", check="axe-not-run", title="t", status="needs-human",
+                                    severity="info", url=info.url))
+        self.assertEqual(self.check(not_run)[0], 0)
+        code, _, err = self.check(not_run, "--fail-on", "high")
+        self.assertEqual(code, 4)
+        self.assertIn("did not run", err)
+
+    def test_redact_env_covers_the_address_and_names_a_variable_that_is_not_set(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SHOP_TYPO", None)
+            code, files, err = self.check(lambda *a: None, "--redact-env", "SHOP_USER", "--redact-env", "SHOP_TYPO",
+                                          env={"SHOP_USER": "someone@example.com"})
+        self.assertEqual(code, 0)
+        self.assertIn("SHOP_TYPO", err)
+        self.assertIn("SHOP_TYPO", " ".join(json.loads(files["check.json"])["notes"]))
+        self.assertIn("u=«SHOP_USER»", files["check.json"])
 
 
 if __name__ == "__main__":

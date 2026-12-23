@@ -1,7 +1,7 @@
 # API technique
 
 > **Layer 2 — Technique for testing APIs (HTTP/REST)**
-> Version 1.1 · 2026-09-26 · Plan, task 3.1; in English since plan 8.11.
+> Version 1.2 · 2026-12-23 · Plan, task 3.1; in English since plan 8.11.
 >
 > Describes **how** the assistant tests an HTTP API. It is project agnostic: it contains no URLs, accounts, tokens nor rules of any client. The examples use the fictional project **Demo Shop**.
 >
@@ -29,6 +29,15 @@ Always use **the lowest level that allows the expected result to be checked**.
 | **N2 · Deterministic** | Playwright specs (`request`) in the workspace | Regression and smoke in CI | New or unstable endpoints |
 
 `api_request.py` exists so that **no secret reaches the evidence**: it replaces `{{VARIABLE}}` with the value from `.env` only at the moment of the request and redacts the output (§9). Postman collections the project already has are used as a source of cases and data; they are not rewritten.
+
+**A redirect is the response.** `api_request.py` does not follow a 3xx: following it would send `Authorization`, `Cookie` and the
+API key to whatever host `Location` names. The status is the 3xx itself (so `--expected 302` is how a redirect is tested), and
+`redirect` in the output says where it points (scheme, host and path; never the query, which may carry a code) and whether that is
+another host. When the target belongs to the declared test environment and the case needs it, make it as a request of its own. A
+`base_url` that answers 301 to every request is usually `http` where the environment wants `https`, or a missing final path.
+
+**Once the request was sent, its evidence is always written**, also when the code is not the expected one, the answer is
+truncated (exit 3) or a field of `--save` does not exist (`not_saved` says why; exit 1). Exit 2 means that nothing was sent.
 
 ---
 
@@ -136,7 +145,13 @@ A **Fail** records enough request and response to reproduce:
 
 - headers `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and the like → `«redacted»`;
 - JSON keys whose name indicates a credential (token, password, secret, API key; the exact list is `SECRET_KEY` in `scripts/common.py`) are redacted;
-- any literal occurrence of the value of a `.env` variable → `«VARIABLE_NAME»`, except a flag such as `HEADLESS=1`; a sensitive value is hidden whatever its length, with the limits of `technique-workspaces.md` §7. The same rule applies to the output of an unattended run.
+- any literal occurrence of the value of a `.env` variable → `«VARIABLE_NAME»`, except a flag such as `HEADLESS=1`; a sensitive value is hidden whatever its length, with the limits of `technique-workspaces.md` §7. The same rule applies to the output of an unattended run;
+- a value from the **environment** is redacted as one of `.env` when the request uses it (`{{NAME}}`), `project.yaml` names it or
+  its name says that it is a secret;
+- a value kept with `--save-secret` is redacted in the evidence of the very request that returned it. When it cannot be read (a cut body, not
+  JSON, another field name) the body is not shown at all: it may hold the secret.
+
+The saved values live in `.api-session.env`, readable only by the user who runs the script (mode 600).
 
 Never copy into the evidence the value of a token "just to show it existed": record that it exists and its length.
 

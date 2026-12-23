@@ -15,7 +15,8 @@ engine through environment variables, never through arguments nor files.
 Exit codes:
   0  audit done (violations are results, not errors)
   2  invalid configuration or engine not installed (nothing run)
-  3  the browser did not start, the login failed or some page was not audited (Blocked by environment)
+  3  the audit could not be completed (e.g. the browser did not start), the login failed or some page was not
+     audited (Blocked by environment)
 """
 
 from __future__ import annotations
@@ -36,7 +37,13 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
-from common import OutsideWorkspace, read_project, read_workspace_env, workspace_path
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    read_project,
+    read_workspace_env,
+    workspace_path,
+)
 
 STANDARDS = {
     "WCAG 2.0 AA": ["wcag2a", "wcag2aa"],
@@ -62,6 +69,22 @@ class ConfigError(Exception):
 
 def _no_slash(url: str) -> str:
     return (url or "").split("#")[0].rstrip("/")
+
+
+def hash_routes(pages: list[dict]) -> set[str]:
+    """The URLs of the pages whose view is chosen after the `#` (`/#/cart`, `/#!orders`, or two declared pages that only
+    differ there). The engine opens a URL without its fragment, so it would audit the same view for all of them."""
+    routes: set[str] = set()
+    anchors: dict[str, set[str]] = {}
+    for p in pages:
+        fragment = urlsplit(p["url"]).fragment
+        if fragment in ("", "/", "!", "!/"):
+            continue
+        if "/" in fragment or fragment.startswith("!"):
+            routes.add(p["url"])
+        else:
+            anchors.setdefault(_no_slash(p["url"]), set()).add(p["url"])
+    return routes.union(*(urls for urls in anchors.values() if len(urls) > 1))
 
 
 def _origin(url: str) -> str:
@@ -91,6 +114,13 @@ def level(refs: list[str], standard: str) -> str | None:
     return min((re.search(r"a+$", t).group(0).upper() for t in tags), key=LEVELS.index)
 
 
+def _is_http(url) -> bool:
+    try:
+        return isinstance(url, str) and urlsplit(url).scheme in ("http", "https")
+    except ValueError:
+        return False
+
+
 # --- configuration -------------------------------------------------------------------------------------------
 
 def _default_success(login_url: str) -> str:
@@ -104,16 +134,20 @@ def configuration(workspace: str) -> tuple[dict, dict]:
     configuration; env has the credentials (only when there are pages with login) and never goes into conf."""
     try:
         a = read_project(workspace).get("accessibility") or {}
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise ConfigError(str(e)) from None
+    if not isinstance(a, dict):
+        raise ConfigError("accessibility in project.yaml is not a map of keys")
     pages = a.get("pages") or []
     if not pages:
         raise ConfigError("accessibility.pages is empty in project.yaml")
+    if not isinstance(pages, list):
+        raise ConfigError("accessibility.pages in project.yaml is not a list")
     for p in pages:
-        if not p.get("name") or not p.get("url") or urlsplit(p["url"]).scheme not in ("http", "https"):
+        if not isinstance(p, dict) or not p.get("name") or not _is_http(p.get("url")):
             raise ConfigError(f"accessibility.pages: each page needs a name and an http(s) url ({p!r})")
     standard = a.get("standard") or "WCAG 2.1 AA"
-    if standard not in STANDARDS:
+    if not isinstance(standard, str) or standard not in STANDARDS:
         raise ConfigError(f"accessibility.standard {standard!r} not supported (valid: {list(STANDARDS)})")
     warnings = []
     browser = a.get("browser") or "chromium"
@@ -123,18 +157,26 @@ def configuration(workspace: str) -> tuple[dict, dict]:
                         "Playwright browsers); update project.yaml")
     if browser not in BROWSERS:
         raise ConfigError(f"accessibility.browser {browser!r} not supported (valid: {list(BROWSERS)})")
-    timeout_ms = int(a.get("timeout_ms") or 30000)
+    try:
+        timeout_ms = int(a.get("timeout_ms") or 30000)
+    except (TypeError, ValueError):
+        raise ConfigError(f"accessibility.timeout_ms {a['timeout_ms']!r} is not a number of milliseconds") from None
 
     login = a.get("login") or None
     env, auth = {}, None
     if any(p.get("login") for p in pages):
         if not login:
             raise ConfigError("there are pages with login: true but accessibility.login is missing")
+        if not isinstance(login, dict):
+            raise ConfigError("accessibility.login in project.yaml is not a map of keys")
         missing = [k for k in ("url", "user_field", "pass_field", "button", "user_var", "pass_var")
                    if not login.get(k)]
         if missing:
             raise ConfigError(f"accessibility.login incomplete: missing {missing}")
-        vars_ = {**os.environ, **read_workspace_env(workspace)}
+        try:
+            vars_ = {**os.environ, **read_workspace_env(workspace)}
+        except UnicodeDecodeError:
+            raise ConfigError("the workspace's .env is not UTF-8 text") from None
         for k in ("user_var", "pass_var"):
             if not vars_.get(login[k]):
                 raise ConfigError(f"variable {login[k]} ({k}) has no value in the workspace's .env")
@@ -157,9 +199,11 @@ def configuration(workspace: str) -> tuple[dict, dict]:
             {"name": p["name"], "url": p["url"], "login": bool(p.get("login"))})
     out = []
     for (with_login, _), pgs in groups.items():
+        routes = hash_routes(pgs)
+        visited = [p["url"] for p in pgs if p["url"] not in routes]
         engine = {
             "browser": {"engine": browser, "timeout_ms": timeout_ms},
-            "crawl": {"pages": [p["url"] for p in pgs[1:]], "follow_links": False, "max_pages": len(pgs),
+            "crawl": {"pages": visited[1:], "follow_links": False, "max_pages": max(len(visited), 1),
                       "max_depth": 0, "audit_error_pages": bool(a.get("audit_error_pages"))},
             "evidence": {"screenshots": "off", "video": False, "trace": "off"},
             "output": {"formats": ["json"], "cleanup": False},
@@ -168,7 +212,7 @@ def configuration(workspace: str) -> tuple[dict, dict]:
         }
         if with_login:
             engine["auth"] = auth
-        out.append({"login": with_login, "target": pgs[0]["url"], "pages": pgs, "engine": engine})
+        out.append({"login": with_login, "target": (visited or [None])[0], "pages": pgs, "engine": engine})
     return {"standard": standard, "browser": browser, "warnings": warnings, "groups": out}, env
 
 
@@ -232,15 +276,28 @@ def classify(runs: list[dict], standard: str) -> dict:
                                                       res.get("browser", {}).get("version")) if x)
             notes += [n for n in res.get("notes", []) if n not in notes]
         skipped = {_no_slash(s.get("url")): s.get("reason") for s in (res or {}).get("crawl", {}).get("skipped", [])}
+        routes = hash_routes(run["group"]["pages"])
+        failed = {}         # the module stopped on that page: no finding there is not a page without violations
+        for e in (res or {}).get("errors") or []:
+            if e.get("module") != "accessibility":
+                continue
+            if e.get("url"):
+                failed[_no_slash(e["url"])] = e.get("message")
+            else:
+                notes.append(f"accessibility: {e.get('message')}")
         for page in run["group"]["pages"]:
             out = {"name": page["name"], "url": page["url"], "final_url": None, "title": None, "error": None,
                    "login": page["login"], "wcag_violations": [], "best_practices": [], "incomplete": [],
                    "other_checks": []}
             pages.append(out)
+            if page["url"] in routes:
+                out["error"] = ("a route after the #: the engine opens the URL without it, which is another view. Audit it by "
+                                "hand or with a spec that navigates to it (technique-accessibility.md section 2)")
+                continue
             info = _engine_page(page, res)
             if res is None or (run["code"] in (2, 3, 4) and info is None):
                 reason = {2: "configuration refused by the engine", 3: "target unreachable or login failed",
-                          4: "the browser did not start"}.get(run["code"], "the engine did not run")
+                          4: "the audit could not be completed"}.get(run["code"], "the engine did not run")
                 out["error"] = f"{reason}: {run.get('error')}"
                 continue
             if info is None:
@@ -259,6 +316,10 @@ def classify(runs: list[dict], standard: str) -> dict:
                 out["error"] = "the engine visited the page but did not audit it"
                 continue
             urls = {_no_slash(info.get("url")), _no_slash(info.get("final_url"))}
+            stopped = next((failed[u] for u in urls if u in failed), None)
+            if stopped is not None:
+                out["error"] = f"the accessibility module failed on this page: {stopped}"
+                continue
             for f in res.get("findings", []):
                 if f.get("module") != "accessibility" or _no_slash(f.get("url")) not in urls:
                     continue
@@ -316,6 +377,9 @@ def main(argv=None) -> int:
     # the engine's configuration and report are temporary: only the workspace's report is kept
     with tempfile.TemporaryDirectory(prefix="qa-a11y-") as tmp:
         for i, group in enumerate(conf["groups"]):
+            if group["target"] is None:         # only routes after the #: nothing the engine can open
+                runs.append({"group": group, "code": 0, "result": None, "error": ""})
+                continue
             folder = os.path.join(tmp, str(i))
             os.makedirs(folder)
             try:

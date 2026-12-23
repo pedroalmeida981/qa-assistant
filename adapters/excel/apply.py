@@ -45,6 +45,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 import openpyxl
+from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from .base import (
@@ -59,9 +60,19 @@ from .base import (
     workbook_config,
     workbook_files,
 )
+from .package import refusal, write_warnings
+from .writing import EXIT_CROSS_CHECK, fence, recalculate, shell_word
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
-from common import WorkspaceBusy, atomic_write, workspace_lock, workspace_path
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    WorkspaceBusy,
+    atomic_write,
+    read_project,
+    workspace_lock,
+    workspace_path,
+)
 
 
 def _resolve(workspace: str, path: str, what: str = "batch") -> str:
@@ -75,10 +86,8 @@ def _resolve(workspace: str, path: str, what: str = "batch") -> str:
 
 def _project(workspace: str) -> dict:
     try:
-        import yaml
-        with open(os.path.join(workspace, "project.yaml"), encoding="utf-8-sig") as f:
-            return yaml.safe_load(f) or {}
-    except (OSError, ValueError) as e:
+        return read_project(workspace)
+    except (OSError, ProjectError) as e:
         raise ConfigError(f"project.yaml could not be read ({e}). Nothing was written.") from None
 
 
@@ -188,7 +197,10 @@ def apply(workspace: str, batch_path: str, label: str | None = None,
                                       "project.yaml, a workbook, the destination or an option (--label, --reported-by, "
                                       "--now, --no-recalc) changed since the dry run. Run --dry-run again and review it. "
                                       "Nothing was written.")
-            elsewhere = _applied_elsewhere(workspace, proj, batch_id, route.file)
+            skipped: list[str] = []
+            elsewhere = _applied_elsewhere(workspace, proj, batch_id, route.file, skipped)
+            for line in skipped:
+                print(f"Warning: {line}")
             if elsewhere:
                 raise ConfigError(f"{batch_id} was already applied to {elsewhere}, not to {route.file} where it "
                                   "belongs now: review it before applying again. Nothing was written.")
@@ -198,9 +210,10 @@ def apply(workspace: str, batch_path: str, label: str | None = None,
         raise ConfigError(str(e)) from None
 
 
-def _applied_elsewhere(workspace: str, proj: dict, batch_id: str, own: str) -> str | None:
+def _applied_elsewhere(workspace: str, proj: dict, batch_id: str, own: str, skipped: list | None = None) -> str | None:
     """The other declared workbook whose control sheet already lists this batch, or None. A workbook that cannot be
-    read is skipped here (its own apply reports it); the batch's own workbook is checked by apply_batch."""
+    read does not stop this apply (its own apply reports it) but is named in `skipped`, for the output: whether the batch
+    is there is not known. The batch's own workbook is checked by apply_batch."""
     excel = proj.get("excel") if isinstance(proj.get("excel"), dict) else {}
 
     def full(x):
@@ -213,7 +226,10 @@ def _applied_elsewhere(workspace: str, proj: dict, batch_id: str, own: str) -> s
             other.wb = openpyxl.load_workbook(other.path, read_only=False, data_only=True)
             if any(b.get("batch_id") == batch_id for b in other.applied_batches()):
                 return file
-        except Exception:      # noqa: BLE001, S112 - unreadable: not this check's verdict
+        except Exception as e:      # noqa: BLE001 - unreadable: not this check's verdict, but said
+            if skipped is not None:
+                skipped.append(f"{file} could not be read ({type(e).__name__}): whether {batch_id} was already applied "
+                               "there was not checked")
             continue
     return None
 
@@ -234,6 +250,10 @@ def _apply(workspace: str, batch_path: str, batch_id: str, label: str | None, re
     except (KeyError, ValueError, OSError, zipfile.BadZipFile, InvalidFileException) as e:
         raise ConfigError(f"the workbook {route.file} ({route.source}) could not be read ({type(e).__name__}: "
                           f"{e}). Nothing was written.") from None
+    if not target:
+        ad.check_writable()
+        for w in ad.write_warnings():
+            log(f"Warning: {w}")
     if target:          # the dry run: the same adapter and configuration, on the copy
         ad.cfg["file"] = target
         ad.load()
@@ -252,6 +272,11 @@ def _apply(workspace: str, batch_path: str, batch_id: str, label: str | None, re
                        keep_previous=keep_previous)
     if not r["applied"]:
         report["already_applied"] = r["reason"]
+        if recalc and ad.needs_recalc():        # the first apply was saved and its recalculation did not finish
+            report["recalc_pending"] = True
+            log(f"Nothing applied: {r['reason']}. The formulas have no calculated value (the recalculation did not "
+                "finish): recalculating.")
+            return recalculate(ad, report, log)
         log(f"Nothing applied: {r['reason']}. The workbook was not changed.")
         return 0
     report["new_defects"] = r["new_defects"]
@@ -271,27 +296,10 @@ def _apply(workspace: str, batch_path: str, batch_id: str, label: str | None, re
             log(f"Result saved separately in: {out['file']}")
         for p in out["problems"]:
             log(" -", p)
-        return 2
+        return EXIT_CROSS_CHECK
     log("Cross-check: 0 problems." + ("" if target else " Saved."))
 
-    rc_code = 0
-    if recalc:
-        rc = ad.recalc()
-        report["recalc"] = "OK" if rc["ok"] else f"FAILED -- {rc['error']}"
-        log(f"Recalculation ({rc['mechanism']}):", report["recalc"])
-        rc_code = 0 if rc["ok"] else 3
-        if rc["ok"]:
-            vr = ad.check_summary()
-            if vr["checked"] and vr["problems"]:
-                report["summary_problems"] = vr["problems"]
-                log(f"\nSummary vs direct count: {len(vr['problems'])} difference(s) -- fix the summary's FORMULAS:")
-                for p in vr["problems"]:
-                    log(" -", p)
-                rc_code = 5
-            elif vr["checked"]:
-                log("Summary vs direct count: it matches.")
-            elif ad.cfg.get("summary"):
-                log(f"Summary not checked: {vr['reason']}.")
+    rc_code = recalculate(ad, report, log) if recalc else 0
 
     after = ad.progress_summary()
     report["counts_after"] = after
@@ -308,14 +316,16 @@ def _apply(workspace: str, batch_path: str, batch_id: str, label: str | None, re
 def _values(path: str) -> dict:
     wb = openpyxl.load_workbook(path, data_only=False)
     try:
-        return {(ws.title, c.coordinate): c.value for ws in wb for row in ws.iter_rows() for c in row}
+        return {(ws.title, c.coordinate): c.value for ws in wb.worksheets for c in ws._cells.values()}
     finally:
         wb.close()
 
 
-def _formula_form(v) -> str | None:
-    """A formula without the quotes and spaces a recalculation may add or drop around sheet names, or None."""
-    if isinstance(v, str) and v.startswith("="):
+def _formula_form(cell) -> str | None:
+    """A formula without the quotes and spaces a recalculation may add or drop around sheet names, or None. A text that
+    only begins with `=` (an observed result) is not a formula."""
+    v = cell.value if cell is not None and cell.data_type == "f" else None
+    if isinstance(v, str):
         return v.replace("'", "").replace(" ", "").upper()
     return None
 
@@ -329,24 +339,23 @@ def _cell_diff(original: str, simulated: str, row_case: dict, timed_cells: set) 
     b = openpyxl.load_workbook(simulated, data_only=False)
     out, rewritten = [], 0
     try:
-        for name in b.sheetnames:
-            ws_new = b[name]
-            ws_old = a[name] if name in a.sheetnames else None
-            rows = max(ws_new.max_row, ws_old.max_row if ws_old is not None else 0)
-            cols = max(ws_new.max_column, ws_old.max_column if ws_old is not None else 0)
-            for r in range(1, rows + 1):
-                for c in range(1, cols + 1):
-                    new = ws_new.cell(r, c).value
-                    old = ws_old.cell(r, c).value if ws_old is not None else None
-                    if new == old:
-                        continue
-                    if _formula_form(new) is not None and _formula_form(new) == _formula_form(old):
-                        rewritten += 1
-                        continue
-                    timed = (name, ws_new.cell(r, c).coordinate) in timed_cells
-                    out.append({"sheet": name, "cell": ws_new.cell(r, c).coordinate,
-                                "case": row_case.get((name, r)), "before": old, "after": new,
-                                "at_apply_time": timed})
+        old_sheets = {ws.title: ws for ws in a.worksheets}
+        for ws_new in b.worksheets:
+            name, ws_old = ws_new.title, old_sheets.get(ws_new.title)
+            cells_new, cells_old = ws_new._cells, ws_old._cells if ws_old is not None else {}
+            for r, c in sorted(set(cells_new) | set(cells_old)):    # only the cells that exist, not a whole rectangle
+                cell_new, cell_old = cells_new.get((r, c)), cells_old.get((r, c))
+                new = cell_new.value if cell_new is not None else None
+                old = cell_old.value if cell_old is not None else None
+                form = _formula_form(cell_new)
+                if new == old and (form is None) == (_formula_form(cell_old) is None):
+                    continue
+                if form is not None and form == _formula_form(cell_old):
+                    rewritten += 1
+                    continue
+                where = f"{get_column_letter(c)}{r}"
+                out.append({"sheet": name, "cell": where, "case": row_case.get((name, r)), "before": old, "after": new,
+                            "at_apply_time": (name, where) in timed_cells})
         for name in a.sheetnames:
             if name not in b.sheetnames:
                 out.append({"sheet": name, "cell": None, "case": None, "before": "(sheet)", "after": None,
@@ -393,7 +402,8 @@ def dry_run(workspace: str, batch_path: str, label: str | None = None, reported_
                                   "reported_by": effective_reported_by(proj, reported_by), "recalc": bool(recalc),
                                   "now": fixed_now.isoformat() if fixed_now else "<clock of the apply>",
                                   "keep_previous": bool(keep_previous)}
-                elsewhere = _applied_elsewhere(workspace, proj, batch_id, route.file)
+                res["warnings"] = []
+                elsewhere = _applied_elsewhere(workspace, proj, batch_id, route.file, res["warnings"])
                 if elsewhere:
                     res["problems"].append(f"{batch_id} was already applied to {elsewhere}, not to {route.file} "
                                            "where it belongs now")
@@ -402,6 +412,10 @@ def dry_run(workspace: str, batch_path: str, label: str | None = None, reported_
                 if not os.path.isfile(original):
                     res["problems"].append(f"the workbook {route.file} ({route.source}) does not exist")
                     return res
+                if refusal(original):
+                    res["problems"].append(refusal(original))
+                    return res
+                res["warnings"] += write_warnings(original)
                 work = os.path.join(tmp, os.path.basename(route.file))
                 shutil.copy2(original, work)
                 snapshot = os.path.join(tmp, "before" + os.path.splitext(route.file)[1])
@@ -459,6 +473,7 @@ def _short(v, n: int = 70) -> str:
 
 def print_dry_run(res: dict) -> None:
     print(f"DRY RUN of {res['batch']} -- nothing is written.")
+    pending = already_text(res)
     if res.get("workbook"):
         print(f"Target: {res['workbook']} (platform: {res.get('platform') or 'not declared'}; from {res.get('source')})")
         if res.get("workbook_path"):
@@ -472,8 +487,12 @@ def print_dry_run(res: dict) -> None:
         print("\nProblems that stop the apply:")
         for p in res["problems"]:
             print(" -", p)
-    if res.get("already_applied"):
-        print(f"\nAlready applied: {res['already_applied']}. Applying would change nothing.")
+    if res.get("warnings"):
+        print("\nWarnings to read before approving:")
+        for w in res["warnings"]:
+            print(" -", w)
+    if pending:
+        print(f"\n{pending}")
     if res.get("cells"):
         print(f"\nCells that would change ({len(res['cells'])}):")
         for c in res["cells"]:
@@ -510,9 +529,13 @@ def print_dry_run(res: dict) -> None:
         print(f"Preview token: {res['token']}  (apply with --expect {res['token']}: refused if anything changed since)")
 
 
-def _fence(text) -> str:
-    body = "" if text is None else str(text)
-    return "~~~\n" + body + "\n~~~"
+def already_text(res: dict) -> str | None:
+    """What a dry run says of a batch already applied (None when it is not)."""
+    if not res.get("already_applied"):
+        return None
+    return f"Already applied: {res['already_applied']}. " + (
+        "Its formulas have no calculated value (the recalculation did not finish): applying again only recalculates them."
+        if res.get("recalc_pending") else "Applying would change nothing.")
 
 
 def review_text(workspace: str, batch_path: str, res: dict, proj: dict, command: str) -> str:
@@ -535,8 +558,10 @@ def review_text(workspace: str, batch_path: str, res: dict, proj: dict, command:
     out += [f"- SHA-256 of `{f}`: `{_sha(os.path.join(workspace, f))}`" for f in sorted(set(workbook_files(proj)))]
     if res.get("problems"):
         out += ["", "## Problems that stop the apply", ""] + [f"- {p}" for p in res["problems"]]
+    if res.get("warnings"):
+        out += ["", "## Warnings to read before approving", ""] + [f"- {w}" for w in res["warnings"]]
     if res.get("already_applied"):
-        out += ["", f"## Already applied: {res['already_applied']}. Applying would change nothing."]
+        out += ["", f"## {already_text(res)}"]
     if res.get("replaced_results"):
         out += ["", "## Warning: earlier results replaced", "",
                 (f"The batch replaces the result text of {len(res['replaced_results'])} case(s): "
@@ -556,7 +581,7 @@ def review_text(workspace: str, batch_path: str, res: dict, proj: dict, command:
         for c in items:
             where = f"{c['sheet']}!{c['cell']}" + (f" ({c['case']})" if c.get("case") else "")
             out += [f"- `{where}`" + ("  *(takes the instant of the apply: not part of the token)*" if c["at_apply_time"] else ""),
-                    "", "  before:", "", _fence(c["before"]), "", "  after:", "", _fence(c["after"]), ""]
+                    "", "  before:", "", fence(c["before"]), "", "  after:", "", fence(c["after"]), ""]
     if res.get("counts_after"):
         out += ["## Counts per sheet, before → after", ""]
         for sheet, after in res["counts_after"].items():
@@ -564,7 +589,7 @@ def review_text(workspace: str, batch_path: str, res: dict, proj: dict, command:
             out.append(f"- {sheet}: {before} → {after}" + ("" if before == after else "  (changes)"))
     if res.get("new_defects"):
         out += ["", "## New defects", "", ", ".join(res["new_defects"])]
-    out += ["", "## Command (only after the user approves THIS review)", "", _fence(command), ""]
+    out += ["", "## Command (only after the user approves THIS review)", "", fence(command), ""]
     return "\n".join(out)
 
 
@@ -578,13 +603,13 @@ def write_review(workspace: str, batch_path: str, res: dict, proj: dict, command
 
 def apply_command(workspace: str, a, token: str | None) -> str:
     """The exact command of the real apply, with the options the dry run had."""
-    parts = ["python -m adapters.excel.apply", workspace, a.batch]
+    parts = ["python -m adapters.excel.apply", shell_word(workspace), shell_word(a.batch)]
     if getattr(a, "workbook", None):
-        parts += ["--workbook", a.workbook]
+        parts += ["--workbook", shell_word(a.workbook)]
     if a.label:
-        parts += ["--label", json.dumps(a.label)]
+        parts += ["--label", shell_word(a.label)]
     if a.reported_by:
-        parts += ["--reported-by", json.dumps(a.reported_by)]
+        parts += ["--reported-by", shell_word(a.reported_by)]
     if a.no_recalc:
         parts.append("--no-recalc")
     if a.now:
@@ -601,8 +626,9 @@ def print_dry_run_brief(res: dict, cfg: dict, review: str, command: str) -> None
     import output
     lines: list[tuple[str, bool]] = [(f"DRY RUN {res['batch']}: nothing is written to the workbook", False)]
     lines += [(f"PROBLEM: {p}", True) for p in res.get("problems") or []]
+    lines += [(f"Warning: {w}", True) for w in res.get("warnings") or []]
     if res.get("already_applied"):
-        lines.append((f"Already applied: {res['already_applied']}. Applying would change nothing.", True))
+        lines.append((already_text(res), True))
     if res.get("workbook"):
         # the destination in full and the token are never cut (technique-excel.md section 1.2)
         lines.append((f"Target: {res.get('workbook_path') or res['workbook']} ({res.get('platform') or 'platform not declared'})"
@@ -626,7 +652,7 @@ def print_dry_run_brief(res: dict, cfg: dict, review: str, command: str) -> None
     lines += [(f"Cross-check: {p}", True) for p in res.get("cross_check") or []]
     lines += [(f"Summary vs direct count: {p}", True) for p in res.get("summary_problems") or []]
     lines.append((f"Review (every value before → after, options, hashes, token): {review}", True))
-    if not res.get("problems") and not res.get("already_applied"):
+    if not res.get("problems") and (not res.get("already_applied") or res.get("recalc_pending")):
         lines.append((f"Apply, after approving THAT review: {command}", True))
     for text in output.fit(lines, cfg["max_lines"], "--detail", cfg["max_cols"]):
         print(text)
@@ -677,7 +703,7 @@ def main(argv=None) -> int:
             return 4 if res["problems"] else res["code"]
         return apply(a.workspace, a.batch, a.label, a.reported_by, not a.no_recalc, a.now, a.expect, a.keep_previous,
                      workbook=a.workbook, require_token=True)
-    except (InvalidBatch, ConfigError, FileNotFoundError) as e:
+    except (InvalidBatch, ConfigError, ProjectError, OutsideWorkspace, FileNotFoundError) as e:
         print(f"\nNOTHING APPLIED -- {e}", file=sys.stderr)
         return 4
 

@@ -12,6 +12,7 @@ import functools
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -121,7 +122,8 @@ class Parsing(unittest.TestCase):
             xml = dv.dump_xml("emulator-5554")
         self.assertTrue(xml.startswith("<?xml"))
         self.assertEqual(len(fake.of("shell", "uiautomator", "dump")), 3)
-        self.assertEqual(len(fake.of("shell", "rm")), 1)   # the dump does not stay on the device
+        order = [a[1] for a in fake.calls if a[:2] in (("shell", "rm"), ("shell", "uiautomator"))]
+        self.assertEqual(order, ["rm", "uiautomator"] * 3 + ["rm"])   # no old file is read; the dump does not stay
 
     def test_three_empty_dumps_are_no_target(self):
         with mock.patch.object(dv, "adb", FakeDevice(dumps=[""])), mock.patch.object(dv.time, "sleep"), \
@@ -744,9 +746,11 @@ class DriverInput(unittest.TestCase):
         fake = FakeDevice()
         rc, out, _ = self.run_it(fake, "clear", "--field", "Cart")
         self.assertEqual(rc, 0)
-        self.assertIn("4 deletions", out)                                    # as many as "Cart" shows
-        self.assertEqual(fake.of("shell", "input", "keyevent"), [("shell", "input", "keyevent", "123"),
-                                                                 ("shell", "input", "keyevent", "67", "67", "67", "67")])
+        # "Cart" may be only the field's label: what it holds can be longer, so never fewer than without --field
+        self.assertIn(f"{dv.CLEAR_KEYS} deletions", out)
+        self.assertEqual(fake.of("shell", "input", "keyevent"),
+                         [("shell", "input", "keyevent", "123"),
+                          ("shell", "input", "keyevent", *["67"] * dv.CLEAR_KEYS)])
         fake = FakeDevice()
         self.assertEqual(self.run_it(fake, "clear")[0], 0)
         self.assertEqual(len(fake.of("shell", "input", "keyevent")[1]) - 3, dv.CLEAR_KEYS)
@@ -932,6 +936,197 @@ class OneCheck(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("driver: not used (input: adb)", out)
         self.assertEqual(fake.driver_calls(), [])
+
+
+class Hardening(unittest.TestCase):
+    """Production audit, December 2026: a doubt about a message stays a doubt, and nothing ends in a traceback."""
+
+    setUp = Commands.setUp
+    tearDown = Commands.tearDown
+    run_it = Commands.run_it
+
+    @staticmethod
+    def chat(*nodes, field=None, bounds="[0,2200][900,2300]"):
+        """A chat screen; `field` is the text of its real input (an EditText with the focus), None = no field shown."""
+        xml = screen(*nodes, ("", "Send", "[950,2200][1080,2300]"))
+        if field is None:
+            return xml
+        return xml.replace("</node></hierarchy>", f'<node text="{field}" content-desc="" class="android.widget.EditText" '
+                           f'focused="true" bounds="{bounds}" /></node></hierarchy>')
+
+    def sent(self, dumps, text="Yes", *extra):
+        with mock.patch.object(dv, "SENT_WAIT_S", 0.0), mock.patch.object(dv.time, "sleep"):
+            return self.run_it(FakeDevice(dumps), "send", text, *extra)
+
+    # --- was the message sent?
+
+    def test_an_earlier_bubble_with_the_same_text_is_not_the_field(self):
+        old, new = ("Yes", "", "[200,400][1080,500]"), ("Yes", "", "[200,900][1080,1000]")
+        # the field emptied, the old bubble at its place: sent (before: typed, not sent)
+        rc, out, err = self.sent([self.chat(old, field="Yes"), self.chat(old, new, field="Type a message")])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("outcome: sent (the field no longer holds the message)", out)
+        # the text still in the field, moved because the keyboard closed: not sent (before: sent)
+        rc, _, err = self.sent([self.chat(old, field="Yes"),
+                                self.chat(("Yes", "", "[200,900][1080,1000]"), field="Yes", bounds="[0,2300][900,2400]")])
+        self.assertEqual(rc, 4)
+        self.assertIn("outcome: typed, not sent", err)
+
+    def test_a_field_that_does_not_show_its_text_leaves_a_doubt_unless_the_message_appears(self):
+        old, new = ("Yes", "", "[200,400][1080,500]"), ("Yes", "", "[200,900][1080,1000]")
+        typed = self.chat(old, field="Type a message")
+        rc, out, err = self.sent([typed, self.chat(("Yes", "", "[200,200][1080,300]"), field="Type a message")])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("outcome: uncertain (", out)                       # only the old bubble, scrolled: no proof
+        rc, out, _ = self.sent([typed, self.chat(old, new, field="Type a message")])
+        self.assertIn("outcome: sent (the message is shown on the screen)", out)
+
+    def test_several_nodes_with_the_text_and_no_field_known_is_a_doubt(self):
+        two = [("Yes", "", "[200,400][1080,500]"), ("Yes", "", "[0,2200][900,2300]")]
+        rc, out, err = self.sent([self.chat(*two), self.chat(("Yes", "", "[200,300][1080,400]"), two[1])])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("outcome: uncertain (", out)
+
+    def test_a_message_of_several_lines_is_recognised_in_the_field_and_on_the_screen(self):
+        text = "Hello there\nWhere is my order?"
+        shown = "Hello there&#10;Where is my order?"
+        path = os.path.join(self.ws, "m.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        done = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(dv.shutil, "which", return_value="maestro"), \
+                mock.patch.object(dv, "run_maestro", return_value=done), \
+                mock.patch.object(dv, "SENT_WAIT_S", 0.0), mock.patch.object(dv.time, "sleep"):
+            rc, _, err = self.run_it(FakeDevice([self.chat(field=shown)]), "send", "--file", path)
+            self.assertEqual(rc, 4)
+            self.assertIn("typed, not sent", err)
+            rc, out, _ = self.run_it(FakeDevice([self.chat(field=shown), self.chat(
+                (shown, "", "[200,400][1080,500]"), ("On its way.", "", "[0,600][800,700]"), field="")]), "send", "--file", path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.splitlines()[:2], ["outcome: sent (the field no longer holds the message)",
+                                                "[0,600][800,700] On its way."])
+
+    def test_an_answer_that_quotes_the_message_is_still_the_answer(self):
+        lines = ["[0,0][1,1] Yes", "[0,1][1,2] You said yes: the order is cancelled.", "[0,2][1,3] Anything else?"]
+        self.assertEqual(dv.after_message(lines, "yes", set()), (lines[1:], True))
+        # no line is the message alone (the app adds the time to it): the last one that contains it, as before
+        lines[0] = "[0,0][1,1] Where is it? 10:31"
+        self.assertEqual(dv.after_message(lines, "Where is it?", set()), (lines[1:], True))
+
+    # --- reading the screen
+
+    def test_a_dump_cut_in_the_middle_is_read_again_and_a_bad_one_is_no_target(self):
+        fake = FakeDevice(dumps=[HOME[:len(HOME) // 2], HOME])
+        with mock.patch.object(dv, "adb", fake), mock.patch.object(dv.time, "sleep"):
+            self.assertTrue(dv.dump_xml("emulator-5554").endswith("</hierarchy>"))
+        with self.assertRaises(dv.NoTarget):
+            dv.parse_nodes(HOME.replace('text="Cart"', 'text="Cart'))
+        rc, _, err = self.run_it(FakeDevice([HOME.replace('text="Cart"', 'text="Cart')]), "dump")
+        self.assertEqual(rc, 3)
+        self.assertIn("NO TARGET", err)
+
+    def test_references_xml_forbids_do_not_lose_the_screen(self):
+        xml = screen(("ok &#55357;&#56898; a&#55357;b c&#x110000;d e&#xFFFF;f", "", "[0,0][100,50]"))
+        self.assertEqual([n.text for n in dv.parse_nodes(xml)], ["ok 🙂 ab cd ef"])
+
+    def test_exec_out_that_fails_half_way_is_an_error_and_a_shell_error_is_still_read(self):
+        def result(code, out):
+            return mock.patch.object(dv.subprocess, "run", return_value=mock.Mock(returncode=code, stdout=out, stderr=b"gone"))
+        with mock.patch.object(dv, "find_adb", return_value="adb"):
+            with result(1, PNG), self.assertRaises(dv.NoTarget):
+                dv.adb("s", "exec-out", "screencap", "-p", binary=True)
+            with result(1, b"Error: Activity not started"):
+                self.assertIn("Error", dv.adb("s", "shell", "am", "start"))
+
+    # --- typing
+
+    def test_a_literal_percent_s_is_not_turned_into_a_space(self):
+        fake = FakeDevice()
+        self.assertEqual(self.run_it(fake, "type", "use %s or 5% now")[0], 0)
+        self.assertEqual([a[3] for a in fake.of("shell", "input", "text")], ["use%s%", "s%sor%s5%%snow"])
+
+    def test_a_wrong_capture_name_or_caption_stops_before_anything_is_typed(self):
+        for extra in (("--capture", "a/b"), ("--capture", "t1", "--caption", "mail qa@example.invalid"),
+                      ("--capture", "t1", "--batch", "../../x")):
+            for command in (("send", "hello"), ("dump",)):
+                with self.subTest(command=command[0], extra=extra):
+                    fake = FakeDevice([CHAT_TYPED])
+                    self.assertEqual(self.run_it(fake, *command, *extra)[0], 2)
+                    self.assertEqual(fake.of("shell", "input") + fake.of("exec-out"), [])
+
+    def test_a_failure_while_typing_says_what_reached_the_field(self):
+        class Fails(FakeDevice):
+            def __init__(self, at, error):
+                super().__init__()
+                self.at, self.error = at, error
+
+            def __call__(self, serial, *args, **kw):
+                out = super().__call__(serial, *args, **kw)
+                if args[:3] == ("shell", "input", "text") and len(self.of("shell", "input", "text")) == self.at:
+                    raise self.error
+                return out
+        gone, silent = dv.NoTarget("adb failed: device offline"), dv.NoAnswer("adb did not answer in 60 s")
+        for at, error, outcome in ((2, gone, "partly typed"), (2, silent, "partly typed"), (1, silent, "uncertain")):
+            with self.subTest(at=at, outcome=outcome):
+                rc, _, err = self.run_it(Fails(at, error), "type", "x" * 700)
+                self.assertEqual(rc, 3)
+                self.assertIn(f"outcome: {outcome} (not repeated automatically)", err)
+        rc, _, err = self.run_it(Fails(1, gone), "type", "x" * 700)             # refused at once: nothing typed
+        self.assertEqual(rc, 3)
+        self.assertIn("NO TARGET: adb failed: device offline", err)
+
+    def test_maestro_that_never_ends_is_uncertain_not_a_traceback(self):
+        with mock.patch.object(dv.shutil, "which", return_value="maestro"), \
+                mock.patch.object(dv.subprocess, "run", side_effect=subprocess.TimeoutExpired("maestro", 600)):
+            rc, _, err = self.run_it(FakeDevice(), "type", "café")
+        self.assertEqual(rc, 3)
+        self.assertIn("outcome: uncertain", err)
+
+    # --- usage
+
+    def test_a_negative_index_or_a_malformed_url_is_a_usage_error(self):
+        for command in (("tap", "Cart", "--index", "-1"), ("hold", "Cart", "--index", "-1")):
+            fake = FakeDevice()
+            self.assertEqual(self.run_it(fake, *command)[0], 2)
+            self.assertEqual(fake.of("shell", "input"), [])
+        rc, out, err = self.run_it(FakeDevice(), "link", "https://[auth.demoshop.example/callback?code=one-time-42")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("one-time-42", out + err)
+
+    def test_a_project_yaml_that_cannot_be_used_is_a_usage_error(self):
+        for text in ("mobile: [", "- a list\n", "mobile: text\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            with self.subTest(text=text):
+                rc, _, err = self.run_it(FakeDevice(), "dump")
+                self.assertEqual(rc, 2)
+                self.assertIn("project.yaml", err)
+
+    # --- the evidence of a send that did not end well
+
+    def test_the_burst_and_the_samples_are_kept_when_the_send_stops(self):
+        folder = os.path.join(self.ws, "evidence", "batch_20260928_01")
+        with mock.patch.object(dv.Burst, "threaded", False):
+            rc, out, err = self.sent([CHAT_TYPED], "Where is my order QA-1?", "--capture", "t1", "--burst", "3")
+        self.assertEqual(rc, 4)
+        self.assertIn("typed, not sent", err)
+        self.assertIn("manifest: ", out)
+        with open(os.path.join(folder, "t1_burst.json"), encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual((len(doc["files"]), doc["stopped_by"]), (1, "interrupted"))
+
+        class Leaves(FakeDevice):
+            """Another app comes to the front once the message was sent."""
+            def __call__(self, serial, *args, **kw):
+                if args[:2] == ("exec-out", "cat") and len(self.dumps) == 1:
+                    self.focus = OTHER
+                return super().__call__(serial, *args, **kw)
+        with mock.patch.object(dv.Burst, "threaded", False), mock.patch.object(dv.time, "sleep"):
+            rc, out, err = self.run_it(Leaves([CHAT_TYPED, CHAT_SENT]), "send", "Where is my order QA-1?", "--capture",
+                                       "t2", "--burst", "3")
+        self.assertEqual(rc, 3)
+        self.assertIn("STOPPED: the answer could not be read", err)
+        self.assertTrue(os.path.isfile(os.path.join(folder, "t2_burst.json")))
 
 
 class StreamingSamples(unittest.TestCase):

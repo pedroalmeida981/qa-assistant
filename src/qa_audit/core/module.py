@@ -21,6 +21,8 @@ class AuditModule:
     in_full = True             # False: runs only when asked for by name (docs/qa-audit.md §2, §19)
     manual_checks: ClassVar[list[dict]] = []   # [{"id", "title", "how", "references"}], listed in the report, never "done"
     disclaimer = ""            # shown with the module's results
+    # the check that says "my automated rules could not run on this page"; on every page, --fail-on cannot pass (§2)
+    not_run_check = ""
 
     @property
     def package_dir(self) -> str:

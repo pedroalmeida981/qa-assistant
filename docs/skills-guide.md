@@ -79,7 +79,7 @@ python scripts/workspace_select.py where # what runs: checkout, branch, commit, 
 ```
 
 `--apply` copies only `SKILL.md`, keeps skills of other origins, removes a retired name only when its own record says
-it installed it, never writes through nor removes a link, refuses a skill whose scripts, modules or documents are
+it installed it and the file is unchanged (only its `SKILL.md`), never writes through nor removes a link, refuses a skill whose scripts, modules or documents are
 missing, and records the checkout, branch, commit and, per skill, whether its file had changes not committed. `where`
 prints "PLUS N file(s) not committed" when that is so: the commit alone is never presented as what is installed. On Windows use the
 same commands with `python` from the virtual environment.

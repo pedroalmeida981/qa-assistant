@@ -76,6 +76,20 @@ class Proposed(base.Base):
         self.assertEqual(code, 0)
         quiet(ap.apply, self.ws, rel, recalc=False, now=NOW)          # the same batch now applies
 
+    def test_a_plan_may_name_a_proposed_case_and_the_output_says_it_waits(self):
+        os.makedirs(os.path.join(self.ws, "batches"), exist_ok=True)
+        for name, cases in (("ok", f"[TC-SHOP-001, {NEW}]"), ("bad", f"[{NEW}, TC-SHOP-777]")):
+            with open(os.path.join(self.ws, "batches", f"batch_android_{name}.yaml"), "w", encoding="utf-8") as f:
+                f.write(f"cases: {cases}\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(rl.main([self.ws, "plan", "batch_android_ok", "batches/batch_android_ok.yaml"]), 0, out.getvalue())
+            self.assertEqual(rl.main([self.ws, "plan", "batch_android_bad", "batches/batch_android_bad.yaml"]), 2)
+        self.assertIn(f"{NEW} is only proposed", out.getvalue())
+        self.assertIn("--proposed", out.getvalue())
+        self.assertIn("TC-SHOP-777 not in the project's library", out.getvalue())
+        self.assertNotIn(f"{NEW}, TC-SHOP-777", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

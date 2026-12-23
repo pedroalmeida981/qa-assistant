@@ -5,11 +5,17 @@ python -m unittest discover -s tests   (from the root of qa-assistant)
 Uses a fictional denylist through QA_DENYLIST; never reads the personal list.
 """
 
+import gzip
+import io
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
+import unicodedata
 import unittest
+import zipfile
 
 import openpyxl
 
@@ -65,6 +71,24 @@ class Denylist(ListCase):
         r = self.run_it(self.file("a.md", f"client {TERM} x"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("BLOCKED", r.stdout)
+
+    def test_text_that_only_looks_like_another_format_is_read(self):
+        path = os.path.join(self.tmp.name, "a.bin")
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as z:
+            z.writestr("a.txt", "clean")
+            z.comment = f"for {TERM}".encode()
+        for data in (f"%PDF notes about {TERM}".encode(), f"BZh {TERM}".encode(), b"\xff\xfe" + f"about {TERM}".encode(), packed.getvalue()):
+            with self.subTest(data=data[:6]):
+                with open(path, "wb") as f:
+                    f.write(data)
+                self.assertEqual(self.run_it(path).returncode, 1)
+
+    def test_a_long_run_without_an_end_of_tag_is_fast(self):
+        start = time.monotonic()
+        for text in ("<" + "a" * 200_000, "<x>if a <" + "Ab9" * 60_000, "<a:" + "b" * 200_000, "<" * 200_000):
+            self.assertEqual(self.run_it(self.file("a.xml", text)).returncode, 0)
+        self.assertLess(time.monotonic() - start, 15)
 
     def test_term_in_the_file_name_blocks(self):
         self.assertEqual(self.run_it(self.file(f"plan-{TERM}.md", "clean")).returncode, 1)
@@ -265,6 +289,122 @@ class WholeWord(ListCase):
         r = self.run_it("--require", self.file("ok.txt", f"{WORD}s and big{WORD}"))
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("2 term(s) checked in 1 file(s): clean", r.stdout)
+
+
+ACCENT = "ação fictícia"            # a fictional name with accents
+
+
+class Containers(ListCase):
+    """Whatever holds the text -- an Office file, an archive, another encoding -- it is read, or it is said that it was
+    not (audit of 23.12.2026: each of these was reported clean)."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.list, "w", encoding="utf-8") as f:
+            f.write(f"{TERM}\n{ACCENT}\nword:{WORD}\nfictional & sons\n")
+
+    def raw(self, name, data):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def zipped(self, name, members):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+            for member, data in members.items():
+                z.writestr(member, data)
+        return self.raw(name, buffer.getvalue())
+
+    def data(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def assert_blocked(self, path):
+        r = self.run_it(path)
+        self.assertEqual(r.returncode, 1, (os.path.basename(path), r.stdout, r.stderr))
+        self.assertNotIn(TERM, (r.stdout + r.stderr).lower())
+
+    def test_every_zip_based_format_is_opened(self):
+        for suffix in ("docm", "dotm", "pptm", "potm", "ppsx", "xltm", "xlam", "xlsb", "ods", "odt", "odp", "zip", "jar", "unknown"):
+            self.assert_blocked(self.zipped(f"a.{suffix}", {"content.xml": f"<a>{TERM}</a>"}))
+            self.assertEqual(self.run_it(self.zipped(f"b.{suffix}", {"content.xml": "<a>Demo Shop</a>"})).returncode, 0, suffix)
+
+    def test_other_archives_and_files_inside_files(self):
+        self.assert_blocked(self.raw("a.gz", gzip.compress(f"x {TERM}".encode())))
+        inner = self.data(self.xlsx(f"Portal {TERM}"))
+        self.assert_blocked(self.zipped("report.docx", {"word/embeddings/sheet.xlsx": inner}))
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as t:
+            info = tarfile.TarInfo("deep/plan.xlsx")
+            info.size = len(inner)
+            t.addfile(info, io.BytesIO(inner))
+        self.assert_blocked(self.raw("all.tgz", buffer.getvalue()))
+        self.assert_blocked(self.zipped("names.zip", {f"{TERM}/a.txt": "clean"}))
+
+    def test_accents_match_in_either_unicode_form(self):
+        for form in ("NFC", "NFD"):
+            text = unicodedata.normalize(form, ACCENT)
+            self.assert_blocked(self.file("a.md", f"client {text.title()}"))
+            r = self.run_it(self.file(f"plan {text}.md", "clean"))
+            self.assertEqual(r.returncode, 1, form)
+            self.assertNotIn(ACCENT, unicodedata.normalize("NFC", r.stdout))
+        with open(self.list, "w", encoding="utf-8") as f:
+            f.write(unicodedata.normalize("NFD", ACCENT) + "\n")
+        self.assert_blocked(self.file("a.md", ACCENT))
+
+    def test_other_encodings(self):
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be", "utf-8-sig", "cp1252"):
+            self.assert_blocked(self.raw("a.csv", f"id;client\n1;{ACCENT}\n".encode(encoding)))
+            self.assertEqual(self.run_it(self.raw("a.csv", "id;shop\n1;démo\n".encode(encoding))).returncode, 0, encoding)
+        record = b"\x13\x07\x01" + f"x{TERM}".encode("utf-16-le")         # as the strings of an .xlsb: any offset
+        self.assert_blocked(self.zipped("book.xlsb", {"xl/sharedStrings.bin": record}))
+
+    def test_a_term_split_by_office_markup_or_written_with_entities(self):
+        half = len(TERM) // 2
+        first, second = TERM[:half], TERM[half:]
+        word = (f'<?xml version="1.0"?><w:document><w:p><w:r><w:t>{first}</w:t></w:r><w:proofErr w:type="spellStart"/><w:r>'
+                f'<w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>{second}</w:t></w:r></w:p></w:document>')
+        self.assert_blocked(self.zipped("a.docx", {"word/document.xml": word}))
+        self.assert_blocked(self.zipped("a.xlsx", {"xl/sharedStrings.xml": f"<sst><si><r><t>{first}</t></r><r><rPr><b/></rPr>"
+                                                                           f"<t>{second}</t></r></si></sst>"}))
+        self.assert_blocked(self.zipped("a.pptx", {"ppt/slides/slide1.xml": f"<p:sld><a:p><a:r><a:t>{first}</a:t></a:r><a:r>"
+                                                                            f"<a:t>{second}</a:t></a:r></a:p></p:sld>"}))
+        self.assert_blocked(self.zipped("b.docx", {"word/document.xml": "<w:t>Fictional &amp; Sons</w:t>"}))
+        self.assert_blocked(self.zipped("c.docx", {"word/document.xml": "<w:t>a&#231;&#227;o fict&#xED;cia</w:t>"}))
+
+    def test_two_cells_or_paragraphs_are_not_joined_into_a_term(self):
+        half = len(TERM) // 2
+        cells = f"<sst><si><t>{TERM[:half]}</t></si><si><t>{TERM[half:]}</t></si></sst>"
+        self.assertEqual(self.run_it(self.zipped("a.xlsx", {"xl/sharedStrings.xml": cells})).returncode, 0)
+        self.assert_blocked(self.zipped("b.xlsx", {"xl/sharedStrings.xml": f"<sst><si><t>{WORD}</t></si><si><t>es</t></si></sst>"}))
+
+    def test_a_format_it_cannot_read_is_listed_also_inside_an_archive(self):
+        for name, data in (("a.7z", b"7z\xbc\xaf\x27\x1c...."), ("a.xz", b"\xfd7zXZ\x00...."), ("a.rar", b"Rar!\x1a\x07\x00"),
+                           ("old.bin", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 legacy")):
+            for path in (self.raw(name, data), self.zipped("pack.zip", {f"in/{name}": data})):
+                r = self.run_it(path)
+                self.assertEqual(r.returncode, 0, name)
+                self.assertIn("content NOT inspected", r.stderr, name)
+                self.assertIn("1 name-only", r.stdout)
+
+    def test_a_limit_reached_is_not_called_clean(self):
+        bomb = self.zipped("bomb.zip", {"a.txt": b"0" * (120 * 1024 * 1024)})
+        self.assertLess(os.path.getsize(bomb), 1024 * 1024)
+        nested = self.data(self.zipped("n.zip", {"a.txt": "x"}))
+        for _ in range(12):
+            nested = self.data(self.zipped("n.zip", {"n.zip": nested}))
+        for path in (bomb, self.raw("deep.zip", nested)):
+            r = self.run_it(path)
+            self.assertEqual(r.returncode, 4, r.stdout)
+            self.assertIn("NOT INSPECTED", r.stderr)
+            self.assertNotIn(": clean", r.stdout)
+
+    def test_a_broken_archive_is_not_called_clean(self):
+        good = self.data(self.zipped("a.zip", {"a.txt": "x" * 5000}))
+        self.assertEqual(self.run_it(self.raw("cut.zip", good[:60])).returncode, 4)
+        self.assertEqual(self.run_it(self.raw("cut.gz", gzip.compress(b"x" * 5000)[:20])).returncode, 4)
+        self.assertEqual(self.run_it(self.raw("bad.docm", b"not a zip")).returncode, 4)
 
 
 if __name__ == "__main__":

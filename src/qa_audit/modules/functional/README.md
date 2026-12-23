@@ -15,7 +15,7 @@ A browser engine (`qa-audit doctor`).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_link_checks` | `50` | same-origin links the crawl did not visit, checked with `HEAD` (`GET` if refused) |
+| `max_link_checks` | `50` | same-origin links the crawl did not visit, checked with `HEAD` (then `GET` if it answers an error) |
 | `check_external_links` | `false` | `true` also checks external links (sends requests to third parties) |
 | `max_items_listed` | `10` | occurrences listed in a finding |
 | `forms` | `[]` | forms to submit, only with `--allow-submit` (below) |

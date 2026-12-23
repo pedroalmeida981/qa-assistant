@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests")]
@@ -135,8 +136,11 @@ class RunGate(Base):
         with self.assertRaises(approvals.Refused):                      # the plan says ios: never recorded as android
             self.record(batch="batch_ios_01", platform="android")
         self.plan("batch_ios_02", None)                                 # a plan without run: (platform from report:)
-        self.record(batch="batch_ios_02", platform="android")
-        self.refused(batch="batch_ios_02", contains="platform ios ≠ approved android")
+        with self.assertRaises(approvals.Refused) as c:                 # nor against what report.platforms says
+            self.record(batch="batch_ios_02", platform="android")
+        self.assertIn("'ios'", str(c.exception))
+        self.assertIn("'android'", str(c.exception))
+        self.refused(batch="batch_ios_02", contains="missing")
         with open(os.path.join(self.ws, "batches", "batch_and_01.yaml"), "a", encoding="utf-8") as f:
             f.write("# a case added after the approval\n")
         self.refused(contains="plan batches/batch_and_01.yaml")
@@ -223,6 +227,91 @@ class RunGate(Base):
         self.assertIn("build 1.0.0 (40)", workspace_ci.plan_problem(self.ws, "batch_and_01", "android", "1.0.0 (40)",
                                                                    "test"))
         self.assertTrue(proj)
+
+
+class HardGate(Base):
+    """Ways past the run gate, or into a traceback, found in the audit of 23.12.2026."""
+
+    def project(self, **changes):
+        path = os.path.join(self.ws, "project.yaml")
+        with open(path, encoding="utf-8") as f:
+            proj = yaml.safe_load(f)
+        proj.update(changes)
+        with open(path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(proj, f, allow_unicode=True)
+
+    def test_a_quote_with_a_unicode_line_separator_keeps_the_register_readable(self):
+        quote = "Aprovo\u2028a execução\u2029em\x85Android"
+        e = approvals.record_run(self.ws, "42434", "batch_and_01", "android", "test", BUILD,
+                                 "batches/batch_and_01.yaml", "QA (fictional)", "session test-0001", quote=quote)
+        self.assertEqual([x["quote"] for x in approvals.read(self.ws)], [quote])
+        self.add()
+        approvals.revoke(self.ws, e["id"], "QA (fictional)", "session test-0002", "wrong build")
+        self.refused(case="TC-SHOP-002", contains="revoked")
+
+    def test_a_batch_of_one_platform_is_never_authorised_as_another(self):
+        self.plan("batch_and_03", "ios")                    # the plan says ios, the batch's name says android
+        with self.assertRaises(approvals.Refused) as c:
+            self.record(batch="batch_and_03", platform="ios")
+        self.assertIn("'android'", str(c.exception))
+        self.assertIn("'ios'", str(c.exception))
+        with mock.patch.object(rl, "_platform_of", return_value=None):      # a decision recorded before this rule
+            self.record(batch="batch_and_03", platform="ios")
+        self.refused(batch="batch_and_03", contains="platform android ≠ approved ios")
+
+    def test_the_run_blocks_platform_wins_over_the_name(self):
+        path = self.log()
+        rl.write_log(path, {**rl.read_log(path), "run": {"platform": "ios"}})
+        with self.assertRaises(approvals.Refused) as c:
+            self.record(platform="android")
+        self.assertIn("'ios'", str(c.exception))
+
+    def test_a_misspelt_policy_refuses_and_names_the_key_instead_of_turning_the_gate_off(self):
+        for policy, named in (({"approvals": {"run": "per-plataform"}}, "per-plataform"),
+                              ({"approvals": {"runs": "per-platform"}}, "runs"),
+                              ({"aprovals": {"run": "per-platform"}}, "aprovals"),
+                              ({"approvals": "per-platform"}, "policy.approvals")):
+            with self.subTest(policy=policy):
+                self.project(policy=policy)
+                self.refused(contains=named)
+        self.project(policy={"approvals": {"run": "with-request"}})
+        self.add()
+
+    def test_a_plan_that_cannot_be_read_is_said_never_recorded_as_undeclared(self):
+        with open(os.path.join(self.ws, "batches", "batch_and_01.yaml"), "ab") as f:
+            f.write("# execu\xe7\xe3o\n".encode("latin-1"))
+        r = self.cli("approvals.py", self.ws, "record-run", "--pbi", "42434", "--batch", "batch_and_01", "--platform",
+                     "android", "--environment", "test", "--build", BUILD, "--plan", "batches/batch_and_01.yaml",
+                     "--declared-by", "QA", "--message-ref", "session test-0001")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("batches/batch_and_01.yaml", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.ws, "memory", "approvals.jsonl")))
+
+    def test_the_pbi_record_says_a_plan_that_cannot_be_read(self):
+        self.record()
+        with open(os.path.join(self.ws, "batches", "batch_and_01.yaml"), "w", encoding="utf-8") as f:
+            f.write("cases: [TC-SHOP-001\n")
+        states = approvals.run_status_by_platform(self.ws, "42434", ["android"])
+        self.assertEqual(states["android"]["status"], "unreadable")
+
+    def test_usage_errors_are_exit_2_and_never_a_traceback(self):
+        record = ["record-run", "--pbi", "1", "--platform", "android", "--environment", "test", "--build", BUILD,
+                  "--declared-by", "QA", "--message-ref", "m"]
+        for args in (["check", "--batch", "../x"],
+                     [*record, "--batch", "batch_and_01", "--plan", "../../outside.yaml"],
+                     [*record, "--batch", "a/b", "--plan", "batches/batch_and_01.yaml"]):
+            with self.subTest(args=args):
+                r = self.cli("approvals.py", self.ws, *args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+        with open(os.path.join(self.ws, "project.yaml"), "a", encoding="utf-8") as f:
+            f.write("a: b: c\n")
+        for args in (["check-plan", "--batch", "batch_and_01"], ["check", "--batch", "batch_and_01"]):
+            r = self.cli("approvals.py", self.ws, *args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("project.yaml", r.stderr)
 
 
 class Review(Base):

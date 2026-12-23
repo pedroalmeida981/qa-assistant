@@ -130,7 +130,11 @@ jobs:
         id: batch
         env:
           BATCH_INPUT: ${{ inputs.batch }}
-        run: python "$QA/scripts/workspace_ci.py" "$WS" batch --input "$BATCH_INPUT" --mode "$MODE" --run-id "$GITHUB_RUN_ID"
+        run: |
+          # a re-run keeps the run id: its second attempt needs a run log and a branch of its own
+          run_id="$GITHUB_RUN_ID"
+          if [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]; then run_id="$run_id-$GITHUB_RUN_ATTEMPT"; fi
+          python "$QA/scripts/workspace_ci.py" "$WS" batch --input "$BATCH_INPUT" --mode "$MODE" --run-id "$run_id"
 
       - uses: actions/setup-java@v5
         with:
@@ -213,7 +217,7 @@ jobs:
           RUN_LOG: ${{ steps.batch.outputs.run_log }}
         run: >
           python "$QA/scripts/workspace_ci.py" "$WS" blocked --run-log "$RUN_LOG" --cases $CASES
-          --reason "login: no link was pasted in the issue in time (remote_login.py)"
+          --reason "login: not completed (the step «Login through an issue» of this run says why)"
 
       - name: Maestro flows
         if: steps.login.outcome != 'failure' && steps.batch.outputs.flow_cases != ''
@@ -286,17 +290,37 @@ jobs:
           gh pr create --base "$BASE" --head "$BRANCH" --title "QA run: $BATCH_NAME ($GITHUB_RUN_ID)" \
             --body-file "$RUNNER_TEMP/pr-body.md"
 
+      # Maestro writes the variables it was given, passwords included, in ~/.maestro/tests: only a redacted copy leaves
+      # the runner, and none when the redaction fails
+      - name: Maestro's logs without the values of .env
+        if: always() && steps.batch.outcome == 'success'
+        run: python "$QA/scripts/workspace_ci.py" "$WS" redact-diagnostics --from "$HOME/.maestro/tests" --to "$RUNNER_TEMP/maestro-tests" --file "$RUNNER_TEMP/claude.json"
+
       # what the run saw, for a diagnosis without re-running: the emulator's output, Maestro's logs and screenshots,
       # the agent's result and the checks (never .env, which lives in the workspace; 7 days, private repository)
       - name: Diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qa-diagnostics-${{ github.run_id }}
+          name: qa-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/*.json
             ${{ runner.temp }}/*.md
             /tmp/emulator-*.log
-            ~/.maestro/tests
+            ${{ runner.temp }}/maestro-tests
           if-no-files-found: ignore
           retention-days: 7
+
+      # last, so that the checks, the pull request and the diagnostics happen anyway: an agent that failed (no token, a
+      # crash) is not a green job. Its limits are normal ends: the time left (124; 137 when claude had to be killed, -k)
+      # and ci.max_turns (claude's result says error_max_turns)
+      - name: The agent ended normally
+        if: always() && steps.batch.outcome == 'success' && steps.agent.outputs.exit != ''
+        env:
+          CODE: ${{ steps.agent.outputs.exit }}
+        run: |
+          case "$CODE" in 0|124|137) exit 0;; esac
+          subtype=$(python -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("subtype"))' "$RUNNER_TEMP/claude.json" 2>/dev/null || true)
+          if [ "$subtype" = error_max_turns ]; then exit 0; fi
+          echo "::error::the agent failed (claude exit $CODE): its cases may be missing; see claude.json in the diagnostics artifact"
+          exit 1

@@ -17,7 +17,13 @@ from datetime import datetime
 
 from common import Redactor
 
-from adapters.tracker.errors import AuthFailed, HttpError, InvalidInput, TrackerError
+from adapters.tracker.errors import (
+    AuthFailed,
+    Conflict,
+    HttpError,
+    InvalidInput,
+    TrackerError,
+)
 from adapters.tracker.http import Request, Response, Transport
 
 COMPONENTS = ("fields", "comments", "history", "relations", "attachments", "links")
@@ -25,9 +31,8 @@ COMPLETE, PARTIAL, FAILED, DENIED, NOT_FOUND, UNSUPPORTED, NOT_READ, LISTED_ONLY
     "complete", "partial", "failed", "denied", "not_found", "unsupported", "not_read", "listed_only")
 STATUSES = (COMPLETE, PARTIAL, FAILED, DENIED, NOT_FOUND, UNSUPPORTED, NOT_READ, LISTED_ONLY)
 DEVELOPMENT_KINDS = ("pr", "commit", "build", "branch")
-RELATION_KINDS = ("parent", "child", "blocks", "blocked-by", "tested-by", "tests", "related", "duplicate")
-FIELD_NAMES = ("type", "title", "description", "acceptance_criteria", "state", "state_category", "reason", "assignee",
-               "priority", "sprint", "area", "custom")
+# what an item of each list needs, so a later check can compare it
+ITEM_KEYS = {"comments": ("id",), "history": ("id",), "relations": ("kind", "target"), "attachments": (), "links": ("url",)}
 
 
 class WriteRefused(TrackerError):
@@ -83,15 +88,22 @@ def text_hash(text) -> str:
 # --- redaction before anything is stored -------------------------------------------------------------------------
 
 # other-language labels are kept on purpose: this reads what people write in tickets, in any language
-_SECRET_ASSIGN = re.compile(r"(?i)\b(pass(?:word|wd|phrase)?|pwd|senha|palavra-passe|secret|client[_ -]?secret|"
-                            r"api[_ -]?key|access[_ -]?key|auth[_ -]?token|access[_ -]?token|token|otp)"
-                            r"(\s*[:=]\s*)(\S+)")
-_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}")
+# the name may be quoted or bold ("password": "x", **Password:** x), or end a longer one (DB_PASSWORD=x)
+_SECRET_ASSIGN = re.compile(r"(?i)\b((?:[a-z0-9]+_)*(?:pass(?:word|wd|phrase)?|pwd|senha|palavra-passe|secret|client[_ -]?secret|"
+                            r"api[_ -]?key|access[_ -]?key|auth[_ -]?token|access[_ -]?token|token|otp))"
+                            r"([\"'*_`]{0,3}\s*[:=]\s*[*_]{0,3}\s*)"
+                            r"(\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*'|`[^`\n]*`|\S+)")
+_AUTH_HEADER = re.compile(r"(?i)\b(authorization[\"'*_`]{0,3}\s*[:=]\s*[\"'*_`]{0,3}(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+")
+# outside a header it must look like a token (a digit, an "=", a capital inside, or longer than a word), or "Basic
+# functionality" would go
+_BEARER = re.compile(r"\b((?i:bearer|basic))\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9=]|[a-z][A-Z]|[A-Za-z]{24}))[A-Za-z0-9._~+/=-]{12,}")
+_URL_LOGIN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^\s/@:\"'<>]*:[^\s/@\"'<>]+@")
 _KNOWN = re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*|gh[pousr]_[A-Za-z0-9]{20,}|"
-                    r"xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|ATATT[A-Za-z0-9_=-]{20,})\b")
+                    r"xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|lin_(?:api|oauth)_[A-Za-z0-9]{20,}|"
+                    r"github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|ATATT[A-Za-z0-9_=-]{20,})\b")
 _SECRET_PARAM = re.compile(r"(?i)([?&#;](?:[a-z_]*token|code|oobcode|otp|apikey|api_key|key|sig|signature|password|pwd|"
                            r"secret|auth|session|sessionid|magic|ticket)=)[^&#\s\"'<>)]+")
-_LOGIN_LINK = re.compile(r"(?i)https?://[^\s\"'<>)]*(?:magic[-_]?link|/auth/action|signin[-_]?link|/login/callback)"
+_LOGIN_LINK = re.compile(r"(?i)https?://[^\s\"'<>)]{0,2000}(?:magic[-_]?link|/auth/action|signin[-_]?link|/login/callback)"
                          r"[^\s\"'<>)]*")
 REDACTED_TEXT = "«redacted»"
 
@@ -108,6 +120,8 @@ class Sanitizer:
         s = self.redactor.text(s)
         s = _LOGIN_LINK.sub("«login link redacted»", s)
         s = _SECRET_PARAM.sub(lambda m: m.group(1) + REDACTED_TEXT, s)
+        s = _URL_LOGIN.sub(lambda m: f"{m.group(1)}{REDACTED_TEXT}@", s)
+        s = _AUTH_HEADER.sub(lambda m: m.group(1) + REDACTED_TEXT, s)
         s = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED_TEXT}", s)
         s = _KNOWN.sub(REDACTED_TEXT, s)
         return _SECRET_ASSIGN.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED_TEXT}", s)
@@ -136,11 +150,14 @@ def part(items=None, status: str = COMPLETE, detail: str = "") -> dict:
 
 def read_pages(fetch: Callable[[object], tuple[list, object]], limit: int, what: str) -> dict:
     """`fetch(cursor)` -> (items, next cursor or None). A failure in the middle keeps the pages already read
-    (`partial`); the limit is `partial` too, never a silent cut; a repeated cursor stops instead of looping."""
+    (`partial`); the limit is `partial` too, never a silent cut; a repeated cursor stops instead of looping. A Conflict
+    (the tracker refused the query) is not a failed read: it goes up."""
     items, cursor, seen = [], None, set()
     while True:
         try:
             page, cursor = fetch(cursor)
+        except Conflict:
+            raise
         except (TrackerError, ValueError) as e:    # ValueError: an answer that is not JSON (e.g. a sign-in page)
             status = error_status(e)
             return part(items, PARTIAL if items else status, f"{what}: {e}")
@@ -161,6 +178,8 @@ def bundle_part(raw, what: str) -> dict:
     if isinstance(raw, list):
         raise InvalidInput(f"{what}: a part is {{\"items\": [...], \"complete\": true|false}}, not a bare list: "
                            "the bundle must say whether it read to the end")
+    if not isinstance(raw, dict) or not isinstance(raw.get("items") or [], list):
+        raise InvalidInput(f"{what}: a part is {{\"items\": [...], \"complete\": true|false}}")
     if raw.get("error"):
         status = {"denied": DENIED, "not_found": NOT_FOUND, "failed": FAILED, "unsupported": UNSUPPORTED}.get(raw["error"])
         if status is None:
@@ -243,6 +262,12 @@ def validate_snapshot(snap) -> dict:
         if status not in STATUSES:
             raise InvalidInput(f"normalized {snap['ref']['id']}: coverage.{c}.status {status!r} outside {list(STATUSES)}")
         comps.setdefault(c, {} if c == "fields" else [])
+        if not isinstance(comps[c], dict if c == "fields" else list):
+            raise InvalidInput(f"normalized {snap['ref']['id']}: components.{c} must be a {'map' if c == 'fields' else 'list'}")
+    for c, keys in ITEM_KEYS.items():
+        if not all(isinstance(item, dict) and all(item.get(k) for k in keys) for item in comps[c]):
+            raise InvalidInput(f"normalized {snap['ref']['id']}: every item of components.{c} is a map"
+                               + (f" with {' and '.join(keys)}" if keys else ""))
     snap.setdefault("url", "")
     snap.setdefault("source_revision", None)
     snap.setdefault("changed_at", None)

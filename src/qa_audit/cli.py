@@ -1,7 +1,7 @@
 """qa-audit command line (docs/qa-audit.md §2).
 
 Exit codes: 0 ok · 1 problems at or above --fail-on · 2 usage or configuration · 3 target unreachable ·
-4 browser could not start.
+4 the audit could not be completed (browser did not start, internal error, a module that completed on no page).
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import traceback
 
 from . import __version__
 from .core import config as config_mod
@@ -156,10 +157,36 @@ def configure(a: argparse.Namespace):
 
 
 def exit_code(result, fail_on: str) -> int:
-    if fail_on == "none":
-        return 0
-    limit = severity_rank(fail_on)
-    return 1 if any(f.status == "problem" and severity_rank(f.severity) <= limit for f in result.findings) else 0
+    """1 when problems at or above fail_on were found; else 4 when the audit is not complete enough to say there are
+    none (docs/qa-audit.md §2); else 0."""
+    if fail_on != "none":
+        limit = severity_rank(fail_on)
+        if any(f.status == "problem" and severity_rank(f.severity) <= limit for f in result.findings):
+            return 1
+    modules = getattr(result, "modules", None) or []
+    if any(m.get("failed") or (fail_on != "none" and m.get("not_run")) for m in modules):
+        return 4
+    return 0
+
+
+def _incomplete(result) -> str:
+    """The modules that completed on no page, for the engine's row in the comparison."""
+    failed = [m["title"] for m in getattr(result, "modules", None) or [] if m.get("failed")]
+    return f"audited; could not complete: {', '.join(failed)}" if failed else "audited"
+
+
+def _internal_error(e: Exception) -> str:
+    """One line for an unexpected exception; the traceback too with QA_AUDIT_DEBUG=1 (an exception inside the audit
+    already has it, redacted, in run.log)."""
+    from .core.runner import AuditError
+
+    if isinstance(e, AuditError):
+        return f"internal error, the audit could not be completed: {e} (details: {e.log_path})"
+    first = str(e).splitlines()[0] if str(e) else ""
+    line = f"internal error, the command could not be completed: {type(e).__name__}: {first}"
+    if os.environ.get("QA_AUDIT_DEBUG"):
+        return f"{line}\n{traceback.format_exc()}"
+    return f"{line} (QA_AUDIT_DEBUG=1 shows the details)"
 
 
 def audit(argv: list[str], console: Console | None = None) -> int:
@@ -219,7 +246,15 @@ def _audit_one(target, cfg, modules, console, err, run_name: str | None = None):
             prog.step(1, True, f"{d['pages']} pages, {d['skipped']} links skipped")
         elif event == "module_done":
             state["i"] += 1
-            prog.step(state["i"], True, f"{d['findings']} findings")
+            found = f"{d['findings']} findings"
+            if d.get("failed"):
+                prog.step(state["i"], False, f"could not complete on any page ({found})")
+            elif d.get("not_run"):
+                prog.step(state["i"], None, f"{found}; the automated rules ran on no page")
+            elif d.get("errors"):
+                prog.step(state["i"], None, f"{found}; {d['errors']} error(s), see logs/run.log")
+            else:
+                prog.step(state["i"], True, found)
 
     try:
         result = runner.run(target, cfg, modules, progress=progress, run_name=run_name)
@@ -241,7 +276,7 @@ def _audit_one(target, cfg, modules, console, err, run_name: str | None = None):
     paths = write_all(result, cfg["output"]["formats"])
     prog.step(len(steps), True, ", ".join(paths) if paths else "terminal only")
     if run_name:
-        return exit_code(result, cfg["fail_on"]), result, paths, "audited"
+        return exit_code(result, cfg["fail_on"]), result, paths, _incomplete(result)
     cleaned = False
     if cfg["output"]["cleanup"]:
         result.run.cleanup()
@@ -262,7 +297,7 @@ def _audit_many(target, cfg, modules, engines, console, err) -> int:
 
     parent = RunFolder(cfg["output"]["directory"])
     started = dt.datetime.now().isoformat(timespec="seconds")
-    rows, results, codes = [], {}, {}
+    rows, results, codes, crashed = [], {}, {}, set()
     for i, engine in enumerate(engines):
         if i and cfg["crawl"]["delay_ms"]:
             time.sleep(cfg["crawl"]["delay_ms"] / 1000)
@@ -270,7 +305,13 @@ def _audit_many(target, cfg, modules, engines, console, err) -> int:
         run_cfg["browser"]["engine"] = engine
         run_cfg["output"].update({"directory": parent.path, "cleanup": False})
         console.print(f"\n=== {engine} ({i + 1} of {len(engines)}) ===", "bold")
-        code, result, paths, label = _audit_one(target, run_cfg, modules, console, err, run_name=engine)
+        try:
+            code, result, paths, label = _audit_one(target, run_cfg, modules, console, err, run_name=engine)
+        except Exception as e:  # noqa: BLE001 - one engine's failure never stops the others (§21 point 5)
+            message = _internal_error(e)
+            err.print(f"qa-audit: {engine}: {message}", "red")
+            code, result, paths, label = 4, None, {}, message.splitlines()[0]
+            crashed.add(engine)
         codes[engine] = code
         row = {"engine": engine, "folder": engine, "exit_code": code, "result": label, "report": "html" in paths}
         if result is not None:
@@ -287,7 +328,8 @@ def _audit_many(target, cfg, modules, engines, console, err) -> int:
             "; ".join(f"{r['engine']}: {r['result']}" for r in unreachable)))
     notes = [f"the target was audited {len(results)} time(s), once per engine that ran ({', '.join(results)})"]
     if (cfg.get("auth") or {}).get("method") == "form":
-        notes.append(f"auth: the account was logged in {sum(1 for c in codes.values() if c != 4)} time(s), "
+        logins = sum(1 for e, c in codes.items() if c != 4 or e in results or e in crashed)
+        notes.append(f"auth: the account was logged in {logins} time(s), "
                      "once per engine that started")
     comp = {"tool": {"name": "qa-audit", "version": __version__}, "target": target, "started_at": started,
             "engines": rows, "differences": differences, "notes": notes}
@@ -306,7 +348,8 @@ def _audit_many(target, cfg, modules, engines, console, err) -> int:
         return 4
     if not results:
         return 3 if any(c == 3 for c in codes.values()) else 2
-    return max(exit_code(r, cfg["fail_on"]) for r in results.values())
+    worst = {exit_code(r, cfg["fail_on"]) for r in results.values()} | ({4} if crashed else set())
+    return 1 if 1 in worst else max(worst)
 
 
 def baselines(argv: list[str]) -> int:
@@ -355,6 +398,8 @@ def login(argv: list[str], console: Console | None = None) -> int:
     except ConfigError as e:
         err.print(f"qa-audit: error: {e}", "red")
         return 2
+    if not a.browser:
+        cfg["browser"]["engine"] = config_mod.engines(cfg)[0]     # one login: the session works in every engine
     path = auth.state_path(cfg, target)
     # the session is created with the login method itself (form or manual); nothing is recorded or audited
     run_cfg = copy.deepcopy(cfg)
@@ -427,6 +472,16 @@ def check(argv: list[str]) -> int:
     except check_mod.CheckUnreachable as e:
         print(f"qa-audit check: {e}", file=sys.stderr)
         return 3
+    except check_mod.CheckFailed as e:
+        print(f"qa-audit check: {e}", file=sys.stderr)
+        return 4
+    unset = [name for name in a.redact_env if not os.environ.get(name)]
+    if unset:
+        print(f"qa-audit check: --redact-env: {', '.join(unset)} not set, so nothing was redacted for it",
+              file=sys.stderr)
+    if a.fail_on != "none" and check_mod.rules_not_run(result):
+        print(f"qa-audit check: the automated rules did not run on this page: --fail-on {a.fail_on} cannot pass",
+              file=sys.stderr)
     st = result["summary"]["by_status"]
     print(f"{a.label}: {st['problem']} problem(s), {st['warning']} warning(s), {st['needs-human']} needs human"
           f" -- {os.path.join(result['run_folder'], 'check.json')}")
@@ -435,7 +490,14 @@ def check(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     setup_streams()
-    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        return _command(list(sys.argv[1:] if argv is None else argv))
+    except Exception as e:  # noqa: BLE001 - Python's own exit code for a traceback is 1, which here means "problems found"
+        print(f"qa-audit: {_internal_error(e)}", file=sys.stderr)
+        return 4
+
+
+def _command(argv: list[str]) -> int:
     if argv[:1] in (["version"], ["--version"]):
         print(f"qa-audit {__version__}")
         return 0

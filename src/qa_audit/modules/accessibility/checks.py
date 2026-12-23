@@ -6,6 +6,7 @@ Only the Tab key is pressed: it moves focus and never activates anything.
 from __future__ import annotations
 
 import re
+import sys
 import time
 
 DATA_URI = re.compile(r"(data:[^\s\"'()<>,;]*[;,])[^\s\"'()<>]{24,}")
@@ -14,6 +15,7 @@ DATA_URI = re.compile(r"(data:[^\s\"'()<>,;]*[;,])[^\s\"'()<>]{24,}")
 def shorten_data_uris(html: str) -> str:
     """A base64 image in an element's HTML fills the evidence with noise: keep its type, drop the payload."""
     return DATA_URI.sub(lambda m: m.group(1) + "…", html)
+
 
 CSS_PATH_JS = """
 window.__qaCssPath = window.__qaCssPath || function (el) {
@@ -116,6 +118,13 @@ def focus_pixels(page, before: bytes | None, clip: dict | None, settle_ms: int =
     return {"same": False}
 
 
+def tab_key(page) -> str:
+    """The key that moves the focus to EVERY control. WebKit on macOS follows Safari, where Tab alone skips links and
+    buttons and Option+Tab does not."""
+    browser = page.context.browser
+    return "Alt+Tab" if sys.platform == "darwin" and browser and browser.browser_type.name == "webkit" else "Tab"
+
+
 def keyboard_walk(page, max_stops: int, margin: int = 8) -> dict:
     """Tab through the page. Returns {"stops": [...], "trap": stop|None, "not_visible": [...], "undecided": [...],
     "pixel_checks": n, "seconds": s}. A stop whose computed style does not change when focused is decided by pixels:
@@ -125,10 +134,10 @@ def keyboard_walk(page, max_stops: int, margin: int = 8) -> dict:
     page.evaluate(CSS_PATH_JS)
     page.evaluate(SAVE_VIEW_JS)
     stops, not_visible, undecided, trap = [], [], [], None
-    first, repeat, pixel_checks = None, 0, 0
+    first, repeat, pixel_checks, key = None, 0, 0, tab_key(page)
     try:
         for _ in range(max_stops):
-            page.keyboard.press("Tab")
+            page.keyboard.press(key)
             box = page.evaluate(FOCUS_BOX_JS, margin)
             clip = box.get("clip")
             shot = _shot(page, clip) if clip else None      # before FOCUS_STATE_JS blurs and refocuses

@@ -28,6 +28,7 @@ memory/**/*.tmp
 
 # one writer at a time per workspace: the lock a running writer holds, and what a stopped one left half written
 .qa-assistant.lock
+.qa-assistant.lock.*
 context.md.tmp
 runs/*.tmp
 

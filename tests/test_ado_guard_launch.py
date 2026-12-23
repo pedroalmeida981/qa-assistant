@@ -79,6 +79,46 @@ class Launch(unittest.TestCase):
         with self.assertRaises(launch.Refused):
             launch.prepare(self.base, {}, self.keychain)           # not a repo/ folder
 
+    def check(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                unittest.mock.patch.object(launch, "keychain_read", self.keychain):
+            code = launch.main([self.ws, "--check"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_what_the_guard_would_refuse_is_stop_and_exit_2(self):
+        good = {}
+        for folder, name in ((self.ws, "project.yaml"), (self.tools, "ado_guard.conf"), (self.tools, "ado_guard_identity")):
+            with open(os.path.join(folder, name), "rb") as f:
+                good[name] = f.read()
+        cases = (("project.yaml", b"project: [a\n", "project.yaml"), ("project.yaml", b"- a\n", "project.yaml"),
+                 ("project.yaml", b"project: \xff\n", "project.yaml"), ("project.yaml", b"workspace: [a]\n", "workspace"),
+                 ("project.yaml", None, "project.yaml"),
+                 ("ado_guard_identity", b"Ana Example\n", "GUID"), ("ado_guard_identity", b"\xff\xfe0\x00", "GUID"),
+                 ("ado_guard.conf", b"ORG=https://dev.azure.com/x\nPROJECT=p\nREAD_PAT_VAR=X\n", "ORG"),
+                 ("ado_guard.conf", b"ORG=\xff\n", "ado_guard.conf"))
+        for name, body, said in cases:
+            with self.subTest(name=name, body=body):
+                path = os.path.join(self.ws if name == "project.yaml" else self.tools, name)
+                if body is None:
+                    os.remove(path)
+                else:
+                    with open(path, "wb") as f:
+                        f.write(body)
+                code, out, err = self.check()
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("STOP: "), err)
+                self.assertIn(said, err)
+                self.assertNotIn("Ana Example", err)
+                with open(path, "wb") as f:
+                    f.write(good[name])
+        self.assertEqual(self.check()[0], 0)
+
+    def test_an_identity_saved_with_a_bom_is_the_same_identity(self):
+        self.write(os.path.join(self.tools, "ado_guard_identity"), "\ufeff00000000-0000-0000-0000-000000000001\n")
+        argv, _, _ = launch.prepare(self.ws, {}, self.keychain)
+        self.assertEqual(argv[argv.index("--identity-id") + 1], "00000000-0000-0000-0000-000000000001")
+
     def test_check_prints_facts_and_no_secret(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), unittest.mock.patch.object(launch, "keychain_read", lambda s: FAKE_WRITE):

@@ -112,8 +112,8 @@ class Source:
                 m = json.load(f)
             self.revisions = {x["path"]: x.get("file_revision") for x in m.get("files", []) if x.get("path")}
             self.snapshot = (m.get("snapshot") or {}).get("revision")
-        except (OSError, ValueError, TypeError, KeyError):
-            pass  # no manifest: the text is still compared; the revision is just unknown
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass  # no manifest, or another shape: the text is still compared; the revision is just unknown
 
     def revision_of(self, path: str) -> str | None:
         return self.revisions.get(path)
@@ -147,11 +147,14 @@ class Source:
 
 
 def source_from(workspace: str, root_override: str | None = None) -> Source | None:
-    """The source of the workspace's `specs:` (None when it has none and no folder was given)."""
-    from common import read_project
+    """The source of the workspace's `specs:` (None when it has none and no folder was given). SpecError when
+    project.yaml cannot be read and no folder was given: whether there is a specification is not known."""
+    from common import ProjectError, read_project
     try:
-        specs = (read_project(workspace) or {}).get("specs")
-    except Exception:  # noqa: BLE001 - an unreadable project.yaml is the caller's error, not a spec source
+        specs = read_project(workspace).get("specs")
+    except (ProjectError, OSError) as e:
+        if not root_override:
+            raise SpecError(f"{os.path.join(workspace, 'project.yaml')}: cannot be read ({e})") from None
         specs = None
     if not isinstance(specs, dict) and not root_override:
         return None
@@ -167,25 +170,31 @@ def source_from(workspace: str, root_override: str | None = None) -> Source | No
 
 def plan_refs(path: str) -> dict | None:
     """The `spec_refs` document of a plan, normalised to {"source": {...}, "scenarios": {id: {"title", "refs"}}}.
-    None when the plan has no references. SpecError when the plan or the block cannot be read."""
+    None when the plan has no references. SpecError when the plan or the block cannot be read. An entry that is not a
+    reference is kept as an empty one, so its scenario stays pending (judge)."""
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
         raise SpecError(f"the plan {path} cannot be read ({type(e).__name__})") from None
-    raw = None
+    raw, explicit = None, False
     if path.endswith(".json"):
         try:
             raw = json.loads(text)
+            explicit = isinstance(raw, dict) and "scenarios" in raw
         except ValueError as e:
             raise SpecError(f"{path}: not valid JSON ({e})") from None
     else:
-        m = BLOCK.search(text) or LEGACY_BLOCK.search(text)
+        m = BLOCK.search(text)
+        explicit = m is not None
+        m = m or LEGACY_BLOCK.search(text)
         if m:
             try:
                 raw = json.loads(m.group(1))
             except ValueError as e:
                 raise SpecError(f"{path}: the spec_refs block is not valid JSON ({e})") from None
+    if explicit and not (isinstance(raw, dict) and isinstance(raw.get("scenarios"), dict)):
+        raise SpecError(f"{path}: the spec_refs need `scenarios`, a map of scenario id to its references")
     if not isinstance(raw, dict) or not isinstance(raw.get("scenarios"), dict) or not raw["scenarios"]:
         return None
     scenarios = {}
@@ -194,7 +203,7 @@ def plan_refs(path: str) -> dict | None:
         title = val.get("title", "") if isinstance(val, dict) else ""
         if not isinstance(refs, list):
             raise SpecError(f"{path}: scenario {sid} has no list of references")
-        scenarios[str(sid)] = {"title": title, "refs": [r for r in refs if isinstance(r, dict)]}
+        scenarios[str(sid)] = {"title": title, "refs": [r if isinstance(r, dict) else {} for r in refs]}
     source = raw.get("source") if isinstance(raw.get("source"), dict) else {}
     return {"source": source, "scenarios": scenarios, "snapshot_revision": raw.get("snapshot_revision")}
 
@@ -216,16 +225,22 @@ def cite(source: Source, path: str, rule_id: str) -> dict:
     return ref
 
 
+def _old_hash(ref: dict) -> str | None:
+    """The hash of the text the plan used: the recorded one, else the one of its text."""
+    recorded, text = ref.get("text_sha256"), ref.get("text")
+    return recorded or (digest(text) if text and isinstance(text, str) else None)
+
+
 def judge(source: Source, ref: dict) -> dict:
     """The state of one referenced rule now: same | same-text-new-revision | changed | removed | moved | unverified."""
     path, rid = ref.get("path"), ref.get("rule_id")
     out = {"path": path, "rule_id": rid, "old_revision": ref.get("file_revision"), "new_revision": None,
            "old_text": ref.get("text"), "new_text": None}
-    if not path or not rid:
+    if not (path and isinstance(path, str) and rid and isinstance(rid, str)):
         return {**out, "status": "unverified", "reason": "the reference has no path or rule id"}
     if not source.available:
         return {**out, "status": "unverified", "reason": source.reason}
-    old_hash = ref.get("text_sha256") or (digest(ref["text"]) if ref.get("text") else None)
+    old_hash = _old_hash(ref)
     if not old_hash:
         return {**out, "status": "unverified",
                 "reason": "the plan did not record the text or the hash of the version it used"}
@@ -260,7 +275,7 @@ def compare(plan: dict, source: Source) -> dict:
         states = []
         for ref in sc["refs"]:
             j = judge(source, ref)
-            key = (j["path"], j["rule_id"])
+            key = (str(j["path"]), str(j["rule_id"]), str(_old_hash(ref)))     # two plans' texts of one rule: two entries
             entry = rules.setdefault(key, {**j, "scenarios": []})
             entry["scenarios"].append(sid)
             states.append(j["status"])

@@ -36,7 +36,7 @@ with open(os.path.join(ROOT, "adapters", "excel", "example.yaml"), encoding="utf
 NOW = datetime(2026, 11, 10, 9, 0, 0)
 
 
-class Annotate(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = self.tmp.name
@@ -92,6 +92,8 @@ class Annotate(unittest.TestCase):
         head = {c.value: c.column for c in ws[1]}
         return {ws.cell(r, 1).value: ws.cell(r, head["Notes"]).value for r in range(2, ws.max_row + 1)}
 
+
+class Annotate(Fixture):
     # ------------------------------------------------------------------ tests
     def test_the_dry_run_writes_nothing_in_the_workbook_and_puts_its_review_next_to_the_file(self):
         path, before = self.file(), self.sha(self.wb)
@@ -191,6 +193,37 @@ class Annotate(unittest.TestCase):
         rc, out = self.run_cli("analysis/annotations_01.json", "--dry-run", "--no-recalc", "--expect", "v1-0000")
         self.assertEqual(rc, 4, out)
         self.assertIn("--expect goes with the real write", out)
+
+
+class Cells(Fixture):
+    def change(self, where, value):
+        wb = openpyxl.load_workbook(self.wb)
+        wb["Shop"][where].value = value
+        wb.save(self.wb)
+
+    def test_an_id_with_a_space_after_it_is_found_as_the_apply_finds_it(self):
+        self.change("A2", "TC-SHOP-001 ")
+        code, out = self.run_cli(self.file(), "--dry-run", "--no-recalc")
+        self.assertEqual(code, 0, out)
+
+    def test_notes_that_would_not_fit_are_refused_and_name_the_cell(self):
+        self.change("E2", "n" * 32760)
+        code, out = self.run_cli(self.file(), "--dry-run", "--no-recalc")
+        self.assertEqual(code, 4, out)
+        self.assertIn("'Shop'!E2", out)
+
+    def test_the_dry_run_of_notes_already_written_says_so(self):
+        path = self.file()
+        self.assertEqual(self.run_cli(path, "--no-recalc")[0], 0)
+        code, out = self.run_cli(path, "--dry-run", "--no-recalc")
+        self.assertEqual(code, 0, out)
+        self.assertIn("already written", out)
+
+    def test_a_note_with_a_long_fence_stays_inside_its_block(self):
+        path = self.file(items=[{"case": "TC-SHOP-001", "note": "a\n~~~~\n# heading\nb"}])
+        self.run_cli(path, "--dry-run", "--no-recalc")
+        with open(os.path.join(self.ws, "analysis", "annotations_01.dryrun.md"), encoding="utf-8") as f:
+            self.assertIn("~~~~~\na\n~~~~\n# heading\nb\n~~~~~", f.read())
 
 
 if __name__ == "__main__":

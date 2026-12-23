@@ -602,6 +602,102 @@ class Interruption(Base):
         self.assertIn("batch_and_01_r9", r.stderr)
 
 
+class SameCoverageOtherBytes(Base):
+    """approvals.md §5, step 3: the draft's bytes become the plan, also when only what is not coverage changed."""
+    policy = BOTH
+
+    def record_run(self):
+        return self.cli("approvals.py", "record-run", "--pbi", "42434", "--batch", "batch_and_01", "--platform",
+                        "android", "--environment", "test", "--build", BUILD, "--plan", "batches/batch_and_01.yaml",
+                        "--declared-by", "QA (fictional)", "--message-ref", "session test-0005")
+
+    def test_the_draft_is_saved_and_the_run_decision_it_ends_is_said(self):
+        digest = self.approved()
+        self.assertEqual(self.record_run().returncode, 0)
+        draft = self.write("analysis/plan_and_01.yaml", DRAFT.replace("1.0.0 (39)", "1.0.0 (40)"))
+        r = self.approve(digest)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("already recorded: AP-0001", r.stdout)
+        self.assertEqual(sha(os.path.join(self.ws, "batches", "batch_and_01.yaml")), sha(draft))
+        self.assertIn("AP-0002", r.stdout)
+        self.assertIn("record-run", r.stdout)
+        self.assertNotIn("AP-0002", self.approve(digest).stdout)            # nothing replaced: nothing to say
+        self.assertTrue(all("note" not in e for e in self.ledger()))
+
+    def test_with_results_the_file_stays_and_the_output_says_so(self):
+        digest = self.approved()
+        self.record_run()
+        self.plan_cli()
+        self.assertEqual(self.add_cli().returncode, 0)
+        plan = os.path.join(self.ws, "batches", "batch_and_01.yaml")
+        before = sha(plan)
+        self.write("analysis/plan_and_01.yaml", DRAFT.replace("1.0.0 (39)", "1.0.0 (40)"))
+        r = self.approve(digest)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sha(plan), before)
+        self.assertIn("already has results", r.stdout)
+        self.assertEqual(self.add_cli("TC-SHOP-002").returncode, 0)
+
+
+class HardGate(Base):
+    """Audit of 23.12.2026."""
+
+    def test_the_review_is_written_only_as_markdown_in_analysis(self):
+        self.approved()
+        register = approvals.ledger_path(self.ws)
+        before = sha(register)
+        for out in ("memory/approvals.jsonl", "analysis/plan_and_01.yaml", "context.md", "analysis/../context.md"):
+            with self.subTest(out=out):
+                r, _ = self.review("batch_and_01", "analysis/plan_and_01.yaml", "--out", out)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("analysis/", r.stderr)
+        self.assertEqual(sha(register), before)
+
+    def test_a_plan_of_another_platform_than_its_batch_is_not_approvable(self):
+        self.write("analysis/plan_and_01.yaml", DRAFT.replace("platform: android", "platform: ios"))
+        r, digest = self.review()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("'ios'", r.stdout)
+        self.assertIn("'android'", r.stdout)
+        self.assertEqual(self.approve(digest).returncode, 1)
+        self.assertEqual(self.ledger(), [])
+
+    def test_an_approved_plan_whose_platform_is_not_the_batchs_is_stale(self):
+        with mock.patch.object(rl, "_platform_of", return_value=None):      # approved before this rule
+            self.write("analysis/plan_and_01.yaml", DRAFT.replace("platform: android", "platform: ios"))
+            digest = approvals.plan_digest(self.ws, "analysis/plan_and_01.yaml")[1]
+            approvals.approve_plan(self.ws, "42434", "batch_and_01", "analysis/plan_and_01.yaml", digest, "QA", "m")
+        code, res = self.check()
+        self.assertEqual((code, res["status"]), (1, "stale"))
+        self.assertIn("platform android ≠ approved ios", res["reason"])
+
+    def test_a_misspelt_policy_refuses_and_names_the_key(self):
+        with open(os.path.join(self.ws, "project.yaml"), encoding="utf-8") as f:
+            proj = yaml.safe_load(f)
+        proj["policy"] = {"approvals": {"plan": "requierd"}}
+        with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+            yaml.safe_dump(proj, f)
+        self.write("batches/batch_and_01.yaml", DRAFT)
+        for r in (self.plan_cli(), self.add_cli()):
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("requierd", r.stderr)
+
+    def test_a_plan_that_is_not_yaml_is_an_answer_and_never_a_traceback(self):
+        self.write("batches/batch_and_01.yaml", "cases: [TC-SHOP-001\n")
+        r = self.cli("approvals.py", "check-plan", "--batch", "batch_and_01")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("batches/batch_and_01.yaml cannot be read", r.stderr)
+        self.write("analysis/plan_and_01.yaml", "cases: [TC-SHOP-001\n")
+        self.write("analysis/other.yaml", "a: b: c\n")              # another broken draft never stops the search
+        self.write("batches/batch_and_02.yaml", DRAFT)
+        r = self.cli("approvals.py", "check-plan", "--batch", "batch_and_02")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        r, _ = self.review()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+
 class Concurrency(Base):
     def test_a_draft_changed_while_waiting_for_the_lock_is_refused(self):
         self.write("analysis/plan_and_01.yaml", DRAFT)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import struct
 import zipfile
+import zlib
 
 RES_XML_TYPE, RES_STRING_POOL_TYPE, RES_XML_RESOURCE_MAP_TYPE = 0x0003, 0x0001, 0x0180
 RES_XML_START_ELEMENT_TYPE = 0x0102
@@ -122,6 +123,9 @@ def read_manifest(apk: str) -> dict:
             data = z.read("AndroidManifest.xml")
     except (zipfile.BadZipFile, OSError) as e:
         raise ManifestError(f"{apk}: not an APK ({e})") from None
+    except (zlib.error, EOFError, NotImplementedError, RuntimeError) as e:     # damaged, encrypted, unknown method
+        raise ManifestError(f"{apk}: AndroidManifest.xml could not be extracted ({e or type(e).__name__}); "
+                            "download the APK again") from None
     except KeyError:
         raise ManifestError(f"{apk}: no AndroidManifest.xml inside") from None
     try:

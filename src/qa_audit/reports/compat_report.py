@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 
-from . import html_report, md_report
+from . import html_report, md_report, write_text
 
 
 def to_dict(comp: dict) -> dict:
@@ -28,8 +28,7 @@ def write_all(comp: dict, folder: str, formats: list[str]) -> dict[str, str]:
 
 
 def _json(comp: dict, path: str) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(to_dict(comp), f, ensure_ascii=False, indent=2, default=str)
+    write_text(path, json.dumps(to_dict(comp), ensure_ascii=False, indent=2, default=str))
 
 
 def _md(comp: dict, path: str) -> None:
@@ -53,8 +52,7 @@ def _md(comp: dict, path: str) -> None:
         lines += [f"- {esc(f.description)}", ""]
     if comp["notes"]:
         lines += ["## Notes", ""] + [f"- {esc(n)}" for n in comp["notes"]]
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
+    write_text(path, "\n".join(lines) + "\n")
 
 
 def _html(comp: dict, path: str) -> None:
@@ -87,5 +85,4 @@ def _html(comp: dict, path: str) -> None:
     if comp["notes"]:
         out.append("<h2>Notes</h2>" + "".join(f'<p class="card note">{esc(n)}</p>' for n in comp["notes"]))
     out.append("</main></body></html>")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("".join(out))
+    write_text(path, "".join(out))

@@ -6,7 +6,10 @@ site must not run as a formula when the file is opened in a spreadsheet (CSV inj
 from __future__ import annotations
 
 import csv
+import io
 import os
+
+from . import write_text
 
 COLUMNS = ["id", "module", "check", "status", "severity", "confidence", "title", "url", "selector", "snippet",
            "description", "expected", "actual", "recommendation", "evidence", "references"]
@@ -28,17 +31,17 @@ def row(f) -> list[str]:
 METRIC_COLUMNS = ["module", "url", "metric", "value", "unit", "threshold", "result", "source"]
 
 
+def _write(path: str, header: list[str], rows) -> None:
+    out = io.StringIO(newline="")
+    w = csv.writer(out)
+    w.writerow(header)
+    w.writerows(rows)
+    write_text(path, out.getvalue(), encoding="utf-8-sig")      # Excel opens it with the right encoding
+
+
 def write(result, path: str) -> None:
-    # utf-8-sig: Excel opens it with the right encoding
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(COLUMNS)
-        for finding in result.findings:
-            w.writerow(row(finding))
+    _write(path, COLUMNS, (row(finding) for finding in result.findings))
     metrics = getattr(result, "metrics", None)
     if metrics:
-        with open(os.path.join(os.path.dirname(path), "metrics.csv"), "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(METRIC_COLUMNS)
-            for m in metrics:
-                w.writerow([safe_cell("" if m.get(c) is None else m.get(c)) for c in METRIC_COLUMNS])
+        _write(os.path.join(os.path.dirname(path), "metrics.csv"), METRIC_COLUMNS,
+               ([safe_cell("" if m.get(c) is None else m.get(c)) for c in METRIC_COLUMNS] for m in metrics))

@@ -142,6 +142,119 @@ class Cli(unittest.TestCase):
         self.assertIn("DS-4 (N/A): unmapped", self.out)
         self.assertIn("Nothing to send", self.out)
 
+    # -- what is left when a send stops ------------------------------------------------------------------------------
+
+    def record(self, name="batch_20260928_01"):
+        return self.ws.read_json(f"tracker/sent/{name}.json")
+
+    def test_an_error_after_a_confirmed_write_is_exit_3_partial(self):
+        for status in (400, 404, 412):
+            with self.subTest(status=status):
+                name = f"batch_{status}"
+                path = self.ws.batch(name, BATCH)
+                refused = {"request": {"method": "POST", "path": "/fake/results"}, "status": status,
+                           "json": {"errorMessages": ["no"]}}
+                code = self.run_cli("apply", path, "--yes", responses=[resolve_response(), write_response(1), refused])
+                self.assertEqual(code, 3, self.out)
+                self.assertIn("PARTIAL: 1 write(s) confirmed", self.out)
+                self.assertNotIn("NOTHING SENT", self.out)
+                self.assertFalse(self.record(name)["complete"])
+        # nothing confirmed: the documented code, and nothing was sent
+        path = self.ws.batch("batch_first", BATCH)
+        refused = {"request": {"method": "POST", "path": "/fake/results"}, "status": 412, "json": {}}
+        self.assertEqual(self.run_cli("apply", path, "--yes", responses=[resolve_response(), refused]), 2)
+        self.assertIn("NOTHING SENT", self.out)
+
+    def test_a_read_back_that_did_not_finish_is_done_by_the_next_run(self):
+        path = self.ws.batch("batch_20260928_01", BATCH)
+        cut = [resolve_response(), write_response(1), write_response(2), {"status": 500}]
+        self.assertEqual(self.run_cli("apply", path, "--yes", responses=cut), 3)
+        self.assertEqual((self.record()["complete"], self.record()["read_back"]), (True, "pending"))
+        # nothing is sent again: only the reads, and the difference is seen
+        code = self.run_cli("apply", path, "--yes",
+                            responses=[resolve_response(), readback_response(["DS-2: FAILED sent, PASSED read back"])])
+        self.assertEqual((code, self.fake.writes()), (5, []))
+        self.assertEqual(self.record()["read_back"], "differs")
+        self.assertEqual((self.run_cli("apply", path, "--yes"), self.fake.requests), (0, []))
+
+    def test_a_record_from_before_read_back_was_kept_is_already_sent(self):
+        path = self.ws.batch("batch_20260928_01", BATCH)
+        self.run_cli("apply", path, "--yes", responses=self.send_responses(2))
+        rec = self.record()
+        self.assertEqual(rec.pop("read_back"), "ok")
+        self.ws.file("tracker/sent/batch_20260928_01.json", rec)
+        self.assertEqual((self.run_cli("apply", path, "--yes"), self.fake.requests), (0, []))
+        self.assertIn("Already sent", self.out)
+
+    def test_an_open_record_with_nothing_left_to_send_is_closed_after_a_read_back(self):
+        """The last write was confirmed and the run stopped there: --yes still has the record and the read back to do."""
+        path = self.ws.batch("batch_20260928_01", BATCH)
+        self.run_cli("apply", path, "--yes", responses=self.send_responses(2))
+        rec = self.record()
+        rec["complete"] = False
+        self.ws.file("tracker/sent/batch_20260928_01.json", rec)
+        self.assertEqual(self.run_cli("apply", path, responses=[resolve_response()]), 1)
+        self.assertIn("--yes", self.out)
+        code = self.run_cli("apply", path, "--yes", responses=[resolve_response(), readback_response(["DS-1: differs"])])
+        self.assertEqual((code, self.fake.writes()), (5, []))
+        self.assertTrue(self.record()["complete"])
+
+    # -- one writer at a time -------------------------------------------------------------------------------------------
+
+    def test_a_send_waits_for_the_other_writer_and_a_dry_run_does_not(self):
+        import threading
+
+        from common import workspace_lock
+        path = self.ws.batch("batch_20260928_01", BATCH)
+        held, release = threading.Event(), threading.Event()
+
+        def other():
+            with workspace_lock(self.ws.path):
+                held.set()
+                release.wait(20)
+        t = threading.Thread(target=other)
+        t.start()
+        try:
+            self.assertTrue(held.wait(10))
+            with mock.patch.dict(os.environ, {"QA_LOCK_WAIT": "0.1"}):
+                self.assertEqual(self.run_cli("apply", path, "--yes"), 3)
+                self.assertEqual(self.fake.requests, [])
+                self.assertIn("another process is writing this workspace", self.out)
+                self.assertEqual(self.run_cli("apply", path, responses=[resolve_response()]), 1)
+        finally:
+            release.set()
+            t.join()
+        self.assertEqual(self.run_cli("apply", path, "--yes", responses=self.send_responses(2)), 0)
+        self.assertFalse(self.ws.exists(".qa-assistant.lock"))
+
+    # -- files that cannot be read ----------------------------------------------------------------------------------------
+
+    def test_a_broken_file_of_the_workspace_is_exit_4_and_named(self):
+        path = self.ws.batch("batch_20260928_01", BATCH)
+        for rel, content in (("tracker/sent/batch_20260928_01.json", '{"hash": "x'),
+                             ("tracker/sent/batch_20260928_01.json", "[]"),
+                             ("tracker/sent/batch_20260928_01.json", '{"writes": ["x"]}')):
+            with self.subTest(rel=rel, content=content):
+                self.ws.file(rel, content)
+                self.assertEqual(self.run_cli("apply", path, "--yes"), 4)
+                self.assertIn("batch_20260928_01.json", self.out)
+                self.assertEqual(self.fake.requests, [])
+        for content in ("tracker: [", "- a list", "tracker: jira\n\tx: 1\n"):
+            with self.subTest(project=content):
+                self.ws.file("project.yaml", content)
+                self.assertEqual(self.run_cli("check"), 4)
+                self.assertIn("project.yaml", self.out)
+
+    def test_a_value_of_the_wrong_type_is_a_problem_of_the_batch(self):
+        items = results(("DS-1", "Pass"), ("DS-2", "Pass"))
+        items[0]["status"] = ["Pass"]
+        items[1].update(bug="DS-50", bug_status={"a": 1}, new_defect={
+            "title": "t", "expected": "e", "observed": "o", "priority": {"a": 1}})
+        path = self.ws.batch("typed", items, run={"environment": ["test"], "build": "1"})
+        self.assertEqual(self.run_cli("apply", path), 4)
+        for part in ("status ['Pass']", "run.environment ['test']", "bug_status {'a': 1}", "priority of the new_defect"):
+            self.assertIn(part, self.out)
+
     # -- exit 4 before any request ------------------------------------------------------------------------------
 
     def test_question_and_invalid_batches_make_no_request(self):
@@ -270,6 +383,19 @@ class Records(unittest.TestCase):
                     [{"case": "DS-123", "flag": "no steps"}])
         doc = read_cases(self.ws.path)
         self.assertEqual((doc["cases"][0]["id"], doc["flags"][0]["flag"]), ("DS-123", "no steps"))
+
+    def test_a_broken_cache_names_the_file(self):
+        for name, content in (("ids.yaml", "cases: ["), ("ids.yaml", "- a"), ("ids.yaml", "cases: [1]"),
+                              ("ids.yaml", "cases: {TC-1: 5}"), ("cases.json", "{"), ("cases.json", "[]")):
+            with self.subTest(name=name, content=content):
+                self.ws.file(f"tracker/{name}", content)
+                with self.assertRaises(ConfigError) as e:
+                    IdCache(self.ws.path, "jira") if name == "ids.yaml" else read_cases(self.ws.path)
+                self.assertIn(name, str(e.exception))
+                self.assertIn("import-cases", str(e.exception))
+        for content in ("", "cases:\n", "tracker: jira\ncases: {TC-1: }\n"):    # an empty one is only empty
+            self.ws.file("tracker/ids.yaml", content)
+            IdCache(self.ws.path, "jira")
 
     def test_the_record_is_redacted(self):
         from adapters.tracker.http import SecretRedactor

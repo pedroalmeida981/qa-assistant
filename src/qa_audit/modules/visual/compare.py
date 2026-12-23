@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -24,7 +25,7 @@ def default_root() -> str:
 
 
 def root(cfg_dir: str | None) -> str:
-    return os.path.abspath(cfg_dir) if cfg_dir else default_root()
+    return os.path.abspath(os.path.expanduser(cfg_dir)) if cfg_dir else default_root()
 
 
 def ensure_root(path: str) -> None:
@@ -44,7 +45,8 @@ def host_key(url: str) -> str:
     return _safe(f"{p.hostname}_{p.port}" if p.port else (p.hostname or "unknown"))
 
 
-def page_key(url: str) -> str:
+def _old_page_key(url: str) -> str:
+    """The readable name; different pages can share it ("/shop/shoes" and "/shop-shoes")."""
     p = urlsplit(url)
     key = p.path.strip("/") or "index"
     if p.query:
@@ -52,8 +54,55 @@ def page_key(url: str) -> str:
     return _safe(key, 120)
 
 
+def page_key(url: str) -> str:
+    """One name per page: the readable name, plus a short hash of the exact path and query when the name does not
+    say them exactly (a "/" or another character replaced, cut, or a capital: some file systems ignore case)."""
+    p = urlsplit(url)
+    exact = (p.path or "/") + ("?" + p.query if p.query else "")
+    key = _old_page_key(url)
+    if exact == "/" or (exact == "/" + key and key == key.lower() and key != "index"):
+        return key
+    return f"{key}-{hashlib.sha256(exact.encode('utf-8', 'surrogatepass')).hexdigest()[:8]}"
+
+
+def _folder(base_root: str, url: str, engine: str, viewport: str) -> str:
+    return os.path.join(base_root, host_key(url), _safe(engine), _safe(viewport))
+
+
 def baseline_path(base_root: str, url: str, engine: str, viewport: str) -> str:
-    return os.path.join(base_root, host_key(url), _safe(engine), _safe(viewport), page_key(url) + ".png")
+    return os.path.join(_folder(base_root, url, engine, viewport), page_key(url) + ".png")
+
+
+def adopt_old_baseline(base_root: str, url: str, engine: str, viewport: str, known_urls) -> str:
+    """A baseline made before page_key had a hash: "renamed" when it can only be this page's, "ambiguous" when
+    another known page of the site had the same name (left alone), "" when there is none to use."""
+    new = baseline_path(base_root, url, engine, viewport)
+    old = os.path.join(os.path.dirname(new), _old_page_key(url) + ".png")
+    if old == new or os.path.exists(new) or not os.path.isfile(old):
+        return ""
+    key = _old_page_key(url).lower()
+    if any(page_key(u) != page_key(url) and host_key(u) == host_key(url) and _old_page_key(u).lower() == key
+           for u in known_urls):
+        return "ambiguous"
+    os.replace(old, new)
+    return "renamed"
+
+
+def save_baseline(current: str, baseline: str) -> None:
+    """Copy the screenshot in one step: an interrupted run never leaves half a baseline."""
+    os.makedirs(os.path.dirname(baseline), exist_ok=True)
+    tmp = baseline + ".tmp"
+    try:
+        shutil.copyfile(current, tmp)
+        os.replace(tmp, baseline)
+    except OSError:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+class BaselineUnreadable(RuntimeError):
+    """The stored baseline is not an image any more."""
 
 
 def list_baselines(base_root: str) -> list[tuple[str, int, int]]:
@@ -96,8 +145,14 @@ def compare(baseline: str, current: str, tolerance: int, diff_path: str | None =
     """Share of changed pixels over the common area, size change, and an optional diff image."""
     from PIL import Image, ImageChops
 
-    with Image.open(baseline) as b0, Image.open(current) as c0:
-        b, c = b0.convert("RGB"), c0.convert("RGB")
+    try:
+        with Image.open(baseline) as b0:
+            b = b0.convert("RGB")
+    except (OSError, SyntaxError, ValueError) as e:       # Pillow raises any of them for a damaged file
+        raise BaselineUnreadable(f"the baseline {baseline} cannot be read ({e}): delete it, or run again with "
+                                 "--update-baseline") from e
+    with Image.open(current) as c0:
+        c = c0.convert("RGB")
     size_changed = b.size != c.size
     w, h = min(b.width, c.width), min(b.height, c.height)
     bc, cc = b.crop((0, 0, w, h)), c.crop((0, 0, w, h))

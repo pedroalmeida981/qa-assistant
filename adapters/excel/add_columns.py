@@ -4,7 +4,7 @@ its PBI, its QA task, its origin, its platform) next to the case itself (techniq
 10.11.2026):
 
     python -m adapters.excel.add_columns <workspace> <columns.json>
-        [--platform android|ios|both|<a platform of the project>]
+        [--platform android|ios|both|<a platform of the project>] [--workbook <path>]
         [--dry-run] [--label "[2026-11-10, columns_20261110_01]"] [--no-recalc]
         [--now 2026-11-10T10:00:00] [--expect <token of the dry run>]
 
@@ -13,6 +13,9 @@ pbi_id, qa_task, origin, platform, feature...). Each header is appended AFTER th
 style of the header before it, and nothing else in the sheet changes (no case, no formula, no row). A header that already
 exists in a sheet is refused for that workbook (nothing is written). The command prints the `cases.fields` lines to add to
 project.yaml: until they are there the adapter does not fill the new columns (and lists the fields "without a column").
+
+The destination is resolved as in add_cases (technique-excel.md section 1.2): an explicit path (`--workbook`, else
+$QA_WORKBOOK) is validated and never ignored.
 
 The dry run prints a preview token (`v1-<hash>`: the columns file, the workbook path and content, project.yaml, the plan
 and the options); with `--expect <token>` the real write refuses, writing nothing, when any of them changed since. It holds
@@ -37,21 +40,47 @@ from datetime import datetime
 
 from openpyxl.utils import get_column_letter
 
-from .add_cases import combined_token, resolve_platform
+from .add_cases import combined_token, notice_default_workbook, resolve_targets
 from .apply import _resolve, _sha
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts"))
-from common import WorkspaceBusy, atomic_write, workspace_lock, workspace_path
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    WorkspaceBusy,
+    atomic_write,
+    workspace_lock,
+    workspace_path,
+)
 
-from .base import CASE_MODEL_FIELDS, ConfigError, ExcelAdapter, InvalidBatch, batch_hash
+from .base import (
+    CASE_MODEL_FIELDS,
+    ConfigError,
+    ExcelAdapter,
+    InvalidBatch,
+    batch_hash,
+    put_value,
+    read_json,
+    value_problem,
+)
+from .package import refusal
+from .writing import (
+    EXIT_CROSS_CHECK,
+    check_name,
+    fence,
+    repeat,
+    save_and_recalculate,
+    shell_word,
+    warning_lines,
+    worst,
+)
 
 TOKEN_VERSION = "v1"
 MAX_HEADER = 60
 
 
 def read_columns(path: str) -> list:
-    with open(path, encoding="utf-8-sig") as f:
-        data = json.load(f)
+    data = read_json(path)
     cols = data.get("columns") if isinstance(data, dict) else None
     if not isinstance(cols, list) or not cols:
         raise InvalidBatch([f"{path}: expected {{\"columns\": [{{\"header\": ..., \"field\": ...}}]}}"])
@@ -63,6 +92,8 @@ def read_columns(path: str) -> list:
         header, field = str(c["header"]).strip(), c.get("field")
         if len(header) > MAX_HEADER:
             problems.append(f"column {i}: the header is longer than {MAX_HEADER} characters")
+        if value_problem(header):
+            problems.append(f"column {i}: the header {value_problem(header)}")
         if field is not None and field not in CASE_MODEL_FIELDS:
             problems.append(f"column {i} ({header}): field {field!r} is not a field of the case model {list(CASE_MODEL_FIELDS)}")
         if header.casefold() in headers:
@@ -114,7 +145,7 @@ def apply_columns(ad: ExcelAdapter, columns: list, label: str, batch_id: str | N
         prev = ws.cell(p["header_row"], p["first_col"] - 1)
         for c in p["columns"]:
             cell = ws.cell(p["header_row"], c["col"])
-            cell.value = c["header"]
+            put_value(cell, c["header"])
             if prev.has_style:
                 cell.font, cell.fill = copy.copy(prev.font), copy.copy(prev.fill)
                 cell.border, cell.alignment = copy.copy(prev.border), copy.copy(prev.alignment)
@@ -123,10 +154,8 @@ def apply_columns(ad: ExcelAdapter, columns: list, label: str, batch_id: str | N
         if ws.auto_filter and ws.auto_filter.ref:       # the filter keeps covering the header row
             first = ws.auto_filter.ref.split(":")[0]
             ws.auto_filter.ref = f"{first}:{p['columns'][-1]['letter']}{ws.max_row}"
-    ctl = ad._control_ws(create=True)
-    record = {"hash": h_batch, "applied_at": ad._now().isoformat(timespec="seconds"), "label": label,
-              "items": len(columns), "new_defects": "", "batch_id": batch_id, "result_keys": "[]"}
-    ctl.append([record.get(name) for name in ad._control_names(ctl)])
+    ad._record_write(hash=h_batch, applied_at=ad._now().isoformat(timespec="seconds"), label=label,
+                     items=len(columns), new_defects="", batch_id=batch_id, result_keys="[]")
     return {"added": True, "hash": h_batch, "plan": plan}
 
 
@@ -159,10 +188,10 @@ def review_text(workspace: str, prepared: list, path: str, token: str, command: 
         for p in plan:
             out.append(f"- **{p['sheet']}** (header row {p['header_row']}): "
                        + ", ".join(f"`{c['header']}` -> column {c['letter']}" for c in p["columns"]))
-        out.append("")
+        out += [f"- {w}" for w in warning_lines(ad)] + [""]
     hint = yaml_hint(prepared[0][3])
-    out += ["## project.yaml", "", "~~~", hint or "(no field mapped)", "~~~", "",
-            "## Command (only after the user approves THIS review)", "", "~~~", command, "~~~", ""]
+    out += ["## project.yaml", "", fence(hint or "(no field mapped)"), "",
+            "## Command (only after the user approves THIS review)", "", fence(command), ""]
     return "\n".join(out)
 
 
@@ -171,46 +200,72 @@ def _prepare(workspace: str, path: str, file: str | None, label, recalc, now):
     ad.now = now
     ad.load()
     columns = read_columns(path)
+    if refusal(ad.path):
+        raise ConfigError(f"{refusal(ad.path)}. Nothing was written.")
     plan = plan_columns(ad, columns)
     return ad, columns, plan, columns_token(workspace, ad, path, plan, label, recalc, now)
 
 
 def add_columns(workspace: str, path: str, dry_run: bool = False, label: str | None = None, recalc: bool = True,
-                now: datetime | None = None, expect: str | None = None, platform: str | None = None) -> int:
+                now: datetime | None = None, expect: str | None = None, platform: str | None = None,
+                workbook: str | None = None) -> int:
     if dry_run and expect:
         raise ConfigError("--expect goes with the real write, not with --dry-run")
     path = _resolve(workspace, path, "columns file")
-    targets = resolve_platform(workspace, platform)
-    files = [(p, f) for p, f in targets] or [(None, None)]
+    files = resolve_targets(workspace, platform, workbook) or [(None, None)]
     if len({f for _, f in files}) != len(files):
         raise ConfigError("two destinations are the same workbook")
     file_id = os.path.splitext(os.path.basename(path))[0]
-    opts = (f" --label {json.dumps(label)}" if label else "") + (" --no-recalc" if not recalc else "") \
-        + (f" --now {now.isoformat()}" if now else "") + (f" --platform {platform}" if platform else "")
+    opts = (f" --label {shell_word(label)}" if label else "") + (" --no-recalc" if not recalc else "") \
+        + (f" --now {now.isoformat()}" if now else "") + (f" --platform {shell_word(platform)}" if platform else "") \
+        + (f" --workbook {shell_word(files[0][1])}" if workbook else "")
 
-    def run(lock: bool) -> int:
-        if not dry_run:         # a repeat is harmless: it needs no token and changes nothing
-            columns0 = read_columns(path)
-            h0 = batch_hash([{"add_columns": columns0}])
-            seen = []
-            for _p, f in files:
-                ad0 = ExcelAdapter.from_project(workspace, file=f)
-                ad0.load()
-                seen.append(next((x for x in ad0.applied_batches() if x["hash"] == h0), None))
-            if all(seen):
-                print(f"Nothing written: these columns were already added at {seen[0]['applied_at']}. "
-                      "The workbook was not changed.")
-                return 0
-        prepared = [(p, f, *_prepare(workspace, path, f, label, recalc, now)) for p, f in files]
+    def run() -> int:
+        # a destination that already has these columns is not written again (it needs no token): all of them in a repeat,
+        # some of them when a write to several workbooks stopped in the middle
+        h0 = batch_hash([{"add_columns": read_columns(path)}])
+        done, todo = [], []
+        for p, f in files:
+            ad0 = ExcelAdapter.from_project(workspace, file=f)
+            ad0.load()
+            row = next((x for x in ad0.applied_batches() if x["hash"] == h0), None)
+            if row:
+                done.append((p, ad0, row))
+            else:
+                todo.append((p, f))
+        codes = []
+        for p, ad0, row in done:
+            codes.append(repeat(ad0, f"{(p or 'default') + ': ' if len(files) > 1 else ''}Nothing written: these columns were "
+                                     f"already added at {row['applied_at']}", recalc, dry_run))
+        if not todo:
+            return worst(codes)
+        notice_default_workbook(workspace, files[0][1])
+        prepared = [(p, f, *_prepare(workspace, path, f, label, recalc, now)) for p, f in todo]
+        broken = []
+        for p, f, *_rest in prepared if len(prepared) > 1 else []:       # all can be saved, or none is
+            after, columns, *_x = _prepare(workspace, path, f, label, recalc, now)
+            apply_columns(after, columns, "", file_id)
+            broken += [f"[{p}: {f}] {x}" for x in after.cross_check()]
+        if broken:
+            print(f"\nCross-check: {len(broken)} problem(s) -- NO workbook was changed. Fix them in the workbook first:")
+            for x in broken:
+                print(" -", x)
+            return EXIT_CROSS_CHECK
         tokens = [(p or "default", t) for p, _f, _ad, _c, _pl, t in prepared]
         token = tokens[0][1] if len(tokens) == 1 else combined_token(tokens)
         if dry_run:
-            command = f"python -m adapters.excel.add_columns {workspace} {os.path.relpath(path, workspace)}{opts} --expect {token}"
+            for _p, _f, ad, *_rest in prepared:
+                check_name(ad, file_id)
+            command = (f"python -m adapters.excel.add_columns {shell_word(workspace)} "
+                       f"{shell_word(os.path.relpath(path, workspace))}{opts} --expect {token}")
             print(f"DRY RUN add columns to {len(prepared)} workbook(s): nothing is written")
             for p, f, ad, columns, plan, tok in prepared:
                 print(f"  {p or 'default'}: {os.path.relpath(ad.path, workspace)} · token {tok}")
                 for pl in plan:
                     print(f"    {pl['sheet']}: " + ", ".join(f"{c['header']} -> {c['letter']}" for c in pl["columns"]))
+                print(f"    absolute path: {os.path.realpath(ad.path)}")
+                for line in warning_lines(ad):
+                    print(f"    {line}")
             print(("Combined token: " if len(prepared) > 1 else "Preview token: ") + token)
             review = workspace_path(workspace, *os.path.relpath(
                 os.path.join(os.path.dirname(path), f"{file_id}.dryrun.md"), workspace).replace(os.sep, "/").split("/"))
@@ -223,38 +278,22 @@ def add_columns(workspace: str, path: str, dry_run: bool = False, label: str | N
             raise ConfigError(f"the preview {expect} is not the token of a dry run of this command (now {token}): "
                               "run --dry-run and review it. Nothing was written.")
         shown = label or f"[{prepared[0][2]._now().date().isoformat()}, {file_id}]"
-        rc = 0
+        for _p, _f, ad, *_rest in prepared:
+            ad.check_writable()
         for p, f, ad, columns, _plan, _tok in prepared:
             print(f"\n== {p or 'default'}: {ad.path} ==")
-            r = apply_columns(ad, columns, shown, file_id)
-            if not r["added"]:
-                print(f"Nothing written: {r['reason']}. The workbook was not changed.")
-                continue
-            out = ad.save_if_clean()
-            if not out["saved_original"]:
-                print(f"Cross-check: {len(out['problems'])} problem(s) -- ORIGINAL UNTOUCHED. Result in {out['file']}")
-                for pr in out["problems"]:
-                    print(" -", pr)
-                return 2
-            print("Columns added; cross-check: 0 problems. Saved.")
-            if recalc:
-                rcalc = ad.recalc()
-                print(f"Recalculation ({rcalc['mechanism']}):", "OK" if rcalc["ok"] else f"FAILED -- {rcalc['error']}")
-                if not rcalc["ok"]:
-                    return 3
-                vr = ad.check_summary()
-                if vr["checked"] and vr["problems"]:
-                    for pr in vr["problems"]:
-                        print(" -", pr)
-                    return 5
+            for line in warning_lines(ad):
+                print(line)
+            apply_columns(ad, columns, shown, file_id)
+            codes.append(save_and_recalculate(ad, recalc, "Columns added; cross-check: 0 problems. Saved."))
         print(yaml_hint(prepared[0][3]))
-        return rc
+        return worst(codes)
 
     if dry_run:
-        return run(False)
+        return run()
     try:
         with workspace_lock(workspace):
-            return run(True)
+            return run()
     except WorkspaceBusy as e:
         raise ConfigError(f"{e} Nothing was written.") from None
 
@@ -264,6 +303,8 @@ def main(argv=None) -> int:
     ap.add_argument("workspace")
     ap.add_argument("columns")
     ap.add_argument("--platform", metavar="PLATFORM", help="android | ios | both | a platform of the project")
+    ap.add_argument("--workbook", metavar="PATH", help="an explicit destination inside the workspace (instead of "
+                                                       "$QA_WORKBOOK): never ignored (technique-excel.md 1.2)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--label")
     ap.add_argument("--no-recalc", action="store_true")
@@ -271,8 +312,9 @@ def main(argv=None) -> int:
     ap.add_argument("--now", type=datetime.fromisoformat, metavar="YYYY-MM-DDTHH:MM:SS")
     a = ap.parse_args(argv)
     try:
-        return add_columns(a.workspace, a.columns, a.dry_run, a.label, not a.no_recalc, a.now, a.expect, a.platform)
-    except (InvalidBatch, ConfigError, FileNotFoundError, json.JSONDecodeError) as e:
+        return add_columns(a.workspace, a.columns, a.dry_run, a.label, not a.no_recalc, a.now, a.expect, a.platform,
+                           a.workbook)
+    except (InvalidBatch, ConfigError, ProjectError, OutsideWorkspace, FileNotFoundError) as e:
         print(f"\nNOTHING WRITTEN -- {e}", file=sys.stderr)
         return 4
 

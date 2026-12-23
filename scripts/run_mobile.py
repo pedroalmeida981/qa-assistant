@@ -59,6 +59,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from common import (
     OutsideWorkspace,
+    ProjectError,
     Redactor,
     atomic_write,
     find_adb,
@@ -110,16 +111,21 @@ def resolve_flows(names: list[str], workspace: str, folder: str) -> list[str]:
 def configuration(workspace: str) -> dict:
     try:
         m = read_project(workspace).get("mobile") or {}
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
+    if not isinstance(m, dict):
+        raise UsageError("mobile: of project.yaml must be a map (platform, flows, variables)")
     plat = m.get("platform")
     if plat not in PLATFORMS:
         raise UsageError(f"mobile.platform must be one of {PLATFORMS} (it is: {plat!r})")
     folder = os.path.join(workspace, m.get("flows") or "flows")
     if not os.path.isdir(folder):
         raise UsageError(f"flows folder missing: {folder}")
-    return {"platform": plat, "folder": folder, "variables": list(m.get("variables") or []),
-            "timeout": int(m.get("timeout_s") or 900)}
+    try:
+        timeout = int(m.get("timeout_s") or 900)
+    except (TypeError, ValueError):
+        raise UsageError(f"mobile.timeout_s must be a number of seconds (it is: {m.get('timeout_s')!r})") from None
+    return {"platform": plat, "folder": folder, "variables": list(m.get("variables") or []), "timeout": timeout}
 
 
 def maestro_environment(workspace: str, variables: list[str]) -> tuple[dict, dict]:
@@ -135,6 +141,18 @@ def maestro_environment(workspace: str, variables: list[str]) -> tuple[dict, dic
     return extra, secrets
 
 
+ASK_TIMEOUT = 30        # seconds for `adb devices` / `simctl list`: a stuck adb server never answers
+
+
+def ask(cmd: list[str]) -> str | None:
+    """stdout of a short question to a tool; None when it did not answer in ASK_TIMEOUT."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                              timeout=ASK_TIMEOUT).stdout
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def target_available(platform: str, serial: str | None = None) -> tuple[bool, str]:
     """(target ready, what it is). Android: the device `serial` when given, else the only one connected; several
     connected and no serial is a UsageError (Maestro would ask which one and wait until the timeout)."""
@@ -144,7 +162,9 @@ def target_available(platform: str, serial: str | None = None) -> tuple[bool, st
         adb = find_adb()
         if not adb:
             return False, "adb not found (no Android SDK)"
-        out = subprocess.run([adb, "devices"], capture_output=True, text=True, check=False).stdout
+        out = ask([adb, "devices"])
+        if out is None:
+            return False, f"adb devices did not answer in {ASK_TIMEOUT} s (restart the adb server: adb kill-server)"
         devices = [ln.split()[0] for ln in out.splitlines()[1:] if ln.strip().endswith("device")]
         if not devices:
             return False, "no Android device/emulator connected"
@@ -158,8 +178,9 @@ def target_available(platform: str, serial: str | None = None) -> tuple[bool, st
     xcrun = shutil.which("xcrun")
     if not xcrun:
         return False, "xcrun not found (iOS only on macOS with Xcode)"
-    out = subprocess.run([xcrun, "simctl", "list", "devices", "booted"], capture_output=True, text=True,
-                         check=False).stdout
+    out = ask([xcrun, "simctl", "list", "devices", "booted"])
+    if out is None:
+        return False, f"xcrun simctl did not answer in {ASK_TIMEOUT} s"
     return ("Booted" in out, "iOS simulator booted" if "Booted" in out else "no iOS simulator booted")
 
 
@@ -215,6 +236,34 @@ def read_junit(xml_txt: str, red: Redactor) -> list[dict]:
                     "message": (f"tool: {message}" if status == "Blocked" and not ok else message),
                     "time_s": float(tc.get("time") or 0)})
     return res
+
+
+def secret_forms(value: str) -> set[str]:
+    """A value as the text files of a run write it: as it is, inside a JSON string and as the text or an attribute of
+    an XML file (each writer escapes `>` and the quotes or not). Empty for an empty value."""
+    if not value:
+        return set()
+    forms = {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+    base = value.replace("&", "&amp;").replace("<", "&lt;")
+    for gt in (">", "&gt;"):
+        for quote in ('"', "&quot;", "&#34;"):
+            for apostrophe in ("'", "&apos;", "&#39;"):
+                forms.add(base.replace(">", gt).replace('"', quote).replace("'", apostrophe))
+    return forms
+
+
+class FormsRedactor(Redactor):
+    """Redactor of the values given to Maestro in every form of secret_forms: its reports are JSON and XML, where a
+    password with a quote, `&` or `<` is not written as in .env. Every value counts as a secret, whatever its length."""
+
+    MARK = 0xE000       # a private character tells the forms of one variable apart; text() takes it out again
+
+    def __init__(self, secrets_by_value: dict[str, str]):
+        super().__init__({f"{name}{chr(self.MARK + i)}": form for name, value in secrets_by_value.items()
+                          for i, form in enumerate(sorted(secret_forms(value)))}, sensitive=True)
+
+    def text(self, s: str) -> str:
+        return re.sub("[\ue000-\ue0ff]»", "»", super().text(s))
 
 
 TEXT_EVIDENCE = (".json", ".log", ".txt", ".xml", ".yaml", ".yml", ".md")
@@ -284,7 +333,7 @@ def run_helper(workspace: str, flow: str, serial: str | None = None) -> tuple[in
         return 3, f"no target: {target}"
     code, output = run_maestro([maestro, *(["--device", str(serial)] if serial else []), "test",
                                 os.path.abspath(path)], extra, cfg["timeout"])
-    red = Redactor(secrets, sensitive=True)
+    red = FormsRedactor(secrets)
     lines = [ln.strip() for ln in output.strip().splitlines() if ln.strip()]
     # the step that failed first: Maestro's last lines are often only its debug-folder notice (11.8 pilot)
     failed = [ln for ln in lines if re.search(r"FAILED|Element not found|Assertion is false|Timeout", ln)][:3]
@@ -367,7 +416,7 @@ def main(argv=None) -> int:
     except (UsageError, ValueError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
-    red = Redactor(secrets, sensitive=True)
+    red = FormsRedactor(secrets)
     rep = {"platform": cfg["platform"], "target": target, "ts": datetime.now().isoformat(timespec="seconds")}
     if not ok:
         rep["results"] = [{"case": case_of_flow(f), "flow": os.path.basename(f), "suggested_status": "Blocked",
@@ -390,10 +439,16 @@ def main(argv=None) -> int:
                 output = f"timeout of {cfg['timeout']} s"
             if keep:
                 redact_tree(keep, red)          # Maestro's own commands.json and logs hold the variables, even after a timeout
+            text, results, cut = "", None, False
             if os.path.isfile(junit):
-                with open(junit, encoding="utf-8") as f:
+                with open(junit, encoding="utf-8", errors="replace") as f:
                     text = f.read()
-                rep["results"] = read_junit(text, red)
+                try:
+                    results = read_junit(text, red)
+                except ET.ParseError:       # Maestro stopped while writing it: the same as no report
+                    cut = True
+            if results is not None:
+                rep["results"] = results
                 if keep:
                     with open(os.path.join(keep, "junit.xml"), "w", encoding="utf-8") as f:
                         f.write(red.text(text))             # the evidence file never holds a secret
@@ -401,7 +456,8 @@ def main(argv=None) -> int:
                 code = 0
             else:
                 rep["results"] = []
-                rep["error"] = red.text(output.strip()[-500:])
+                # redacted before the cut: half a secret at the cut would not be recognised
+                rep["error"] = ("Maestro's report is empty or cut. " if cut else "") + red.text(output.strip())[-500:]
                 code = 3
         seen = {os.path.basename(x["flow"]) for x in rep["results"]}
         for f in flows:

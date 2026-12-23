@@ -34,7 +34,10 @@ from adapters.tracker.errors import (
 from adapters.tracker.http import (
     HttpClient,
     Recorder,
+    Request,
+    Response,
     SecretRedactor,
+    TransportError,
     TransportTimeout,
     paginate_offset,
     paginate_token,
@@ -79,7 +82,6 @@ class Client(unittest.TestCase):
     def test_retry_after_as_an_http_date(self):
         c = self.make([])
         c.clock = lambda: datetime(2026, 9, 28, 10, 0, 0, tzinfo=UTC)
-        from adapters.tracker.http import Response
         r = Response(429, {"Retry-After": "Mon, 28 Sep 2026 10:00:05 GMT"})
         self.assertEqual(c.retry_delay(r, 1), 5.0)
 
@@ -191,6 +193,52 @@ class Client(unittest.TestCase):
         self.assertEqual(doc["response"]["body"], {"token": "«redacted»", "key": "DS-1"})
         self.assertEqual(doc["response"]["headers"]["set-cookie"], "«redacted»")
 
+    def test_a_sensitive_answer_is_never_recorded(self):
+        """The answer of an authentication IS the token: nobody knows its value yet when the exchange is recorded."""
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self.make([ok("a-token-nobody-knows-yet"), {"status": 400, "json": {"error": "bad client"}}])
+            c.recorder = Recorder(tmp, self.redactor)
+            c.post("/api/v2/authenticate", json_body={"client_id": "id"}, read=True, sensitive=True)
+            with self.assertRaises(HttpError):
+                c.post("/api/v2/authenticate", json_body={"client_id": "id"}, read=True, sensitive=True)
+            docs = []
+            for name in sorted(os.listdir(tmp)):
+                with open(os.path.join(tmp, name), encoding="utf-8") as f:
+                    docs.append(json.load(f))
+        self.assertEqual(docs[0]["response"]["body"], "«redacted»")
+        self.assertEqual(docs[1]["response"]["body"], {"error": "bad client"})    # an error says why, not a token
+
+    def test_a_redirect_is_an_authentication_error(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                c = self.make([{"status": 302, "headers": {"Location": "https://login.example.com/x?secret=1"}}])
+                with self.assertRaises(AuthFailed) as e:
+                    c.request(method, "/x")
+                self.assertEqual(e.exception.code, UNAVAILABLE)
+                self.assertIn("login.example.com", str(e.exception))
+                self.assertNotIn("secret=1", str(e.exception))
+                self.assertEqual(len(self.fake.requests), 1)
+
+    def test_a_sign_in_page_is_never_an_answer(self):
+        page = "<!DOCTYPE html><html><title>Sign in</title></html>"
+        for status, headers in ((203, {"Content-Type": "text/html; charset=utf-8"}), (200, {})):
+            with self.subTest(status=status):
+                c = self.make([{"status": status, "headers": headers, "body": page}])
+                with self.assertRaises(Unavailable) as e:
+                    c.get("/x")
+                self.assertIn("sign-in page", str(e.exception))
+        c = self.make([{"status": 203, "json": {"k": 1}}])      # a proxy's 203 with the data is an answer
+        self.assertEqual(c.get("/x").json(), {"k": 1})
+
+    def test_an_answer_that_is_not_json_is_exit_3(self):
+        c = self.make([{"status": 200, "body": "Bad gateway, try later"}])
+        resp = c.get("/rest/api/3/myself")
+        with self.assertRaises(Unavailable) as e:
+            resp.json()
+        self.assertEqual(e.exception.code, UNAVAILABLE)
+        self.assertIsInstance(e.exception, ValueError)          # the ticket reads catch it as one
+        self.assertIn("GET /rest/api/3/myself", str(e.exception))
+
 
 class Pagination(unittest.TestCase):
     def test_token_pagination_to_the_end(self):
@@ -218,6 +266,24 @@ class Pagination(unittest.TestCase):
         with self.assertRaises(InvalidInput):
             paginate_offset(lambda s, n: ([0] * n, 6000))
 
+    def test_a_short_page_is_not_the_end_while_the_total_says_more(self):
+        data = list(range(120))
+        self.assertEqual(paginate_offset(lambda s, n: (data[s:s + 50], len(data)), limit=100), data)
+        self.assertEqual(paginate_offset(lambda s, n: (data[s:s + 50], None), limit=100), data[:50])
+        self.assertEqual(paginate_offset(lambda s, n: ([], 7), limit=100), [])    # an empty page always ends
+
+    def test_empty_pages_with_a_new_token_each_time_stop(self):
+        calls = []
+
+        def fetch(token):
+            calls.append(token)
+            if len(calls) > 500:
+                raise AssertionError("it loops")
+            return [], f"t{len(calls)}"
+        with self.assertRaises(Unavailable):
+            paginate_token(fetch)
+        self.assertEqual(paginate_token(lambda t: {None: ([], "a"), "a": ([1], None)}[t]), [1])
+
 
 class _Handler(BaseHTTPRequestHandler):
     hits: typing.ClassVar[list] = []
@@ -244,6 +310,45 @@ class _Handler(BaseHTTPRequestHandler):
             pass            # the client gave up (the /slow test): nobody to answer, and no traceback in the output
 
 
+class _Broken(BaseHTTPRequestHandler):
+    """Answers cut in the middle, or that are not HTTP."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/garbage":
+            self.wfile.write(b"not http at all\r\n\r\n")
+        else:
+            status = b"404 Not Found" if self.path == "/cut-error" else b"200 OK"
+            self.wfile.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 500\r\n\r\n{\"a\"")
+        self.close_connection = True
+
+
+class _Other(BaseHTTPRequestHandler):
+    """Another origin: it must never see a request."""
+
+    seen: typing.ClassVar[list] = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        _Other.seen.append((self.command, self.path, self.headers.get("Authorization")))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_POST = do_GET
+
+
+def _server(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
 class RealTransport(unittest.TestCase):
     """urllib_transport against a local server on 127.0.0.1 only."""
 
@@ -268,8 +373,46 @@ class RealTransport(unittest.TestCase):
             self.client().get("/missing")
         self.assertEqual(e.exception.status, 404)
 
+    def test_a_redirect_never_takes_the_credentials_to_another_origin(self):
+        other, other_url = _server(_Other)
+
+        class Redirecting(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", other_url + "/_signin?reply=1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_POST = do_GET
+
+        server, url = _server(Redirecting)
+        try:
+            c = HttpClient(urllib_transport, SecretRedactor({"T": TOKEN}), url, sleep=lambda s: None,
+                           auth=lambda: {"Authorization": f"Basic {TOKEN}"})
+            for call in (lambda: c.get("/x"), lambda: c.post("/x", json_body={"a": 1})):
+                with self.assertRaises(AuthFailed) as e:
+                    call()
+                self.assertIn(other_url.split("//")[1], str(e.exception))
+        finally:
+            for s in (server, other):
+                s.shutdown()
+                s.server_close()
+        self.assertEqual(_Other.seen, [])
+
+    def test_a_broken_answer_is_no_answer(self):
+        server, url = _server(_Broken)
+        try:
+            for path in ("/cut", "/cut-error", "/garbage"):
+                with self.subTest(path=path), self.assertRaises(TransportError):
+                    urllib_transport(Request("GET", url + path, timeout=5))
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_the_timeout(self):
-        from adapters.tracker.http import Request
         with self.assertRaises(TransportTimeout):
             urllib_transport(Request("GET", self.url + "/slow", timeout=0.3))
         with self.assertRaises(Unavailable):

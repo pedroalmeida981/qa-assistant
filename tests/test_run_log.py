@@ -437,6 +437,146 @@ class RunLog(unittest.TestCase):
         self.assertEqual(self.run_("add", "other", "DS-12", "Pass", "ok")[0], 0)
 
 
+class Audit(unittest.TestCase):
+    """Defects found in the audit of 23.12.2026, on the same fixture."""
+    setUp, tearDown, project, log, run_ = RunLog.setUp, RunLog.tearDown, RunLog.project, RunLog.log, RunLog.run_
+
+    def path(self, name="batch_20260929_01"):
+        return os.path.join(self.ws, "runs", name + ".json")
+
+    def raw(self, name="batch_20260929_01"):
+        with open(self.path(name), "rb") as f:
+            return f.read()
+
+    def apply_now(self, name="batch_20260929_01"):
+        ad = ExcelAdapter.from_project(self.ws)
+        ad.load()
+        ad.apply_batch(self.log(name)["results"], batch_id=name)
+        ad.save()
+
+    def applied_in_between(self, batch):
+        """`applied` answers None the first time (the check before the lock), as if the apply ended in between."""
+        calls = []
+
+        def answer(_workspace, _proj, name):
+            calls.append(name)
+            return "applied to the workbook x on 2026-09-29" if name == batch and calls.count(name) > 1 else None
+        return mock.patch.object(rl, "applied", side_effect=answer)
+
+    # --- the plan that carries the QA's decision
+    def plan(self, data: bytes, name="20260929_01"):
+        os.makedirs(os.path.join(self.ws, "batches"), exist_ok=True)
+        with open(os.path.join(self.ws, "batches", name + ".yaml"), "wb") as f:
+            f.write(data)
+
+    def test_a_plan_that_cannot_be_read_keeps_the_gate_closed(self):
+        for data in ("approval: {by: \"Direção\"}\ncases: [TC-SHOP-001]\n".encode("latin-1"),
+                     b"approval: {by: QA}\ncases: [TC-SHOP-001\n"):
+            with self.subTest(data=data):
+                self.plan(data)
+                code, out = self.run_("add", "20260929_01", "TC-SHOP-001", "Pass", "ok")
+                self.assertEqual(code, 1, out)
+                self.assertIn("batches/20260929_01.yaml cannot be read", out)
+                self.assertFalse(os.path.exists(self.path()))
+                code, out = self.run_("plan", "20260929_01", "batches/20260929_01.yaml")
+                self.assertEqual(code, 2, out)
+                self.assertIn("cannot be read", out)
+
+    def test_a_plan_without_decisions_or_with_a_bom_works_as_before(self):
+        self.plan(b"- a list is no plan with decisions\n")
+        self.assertEqual(self.run_("add", "20260929_01", "TC-SHOP-001", "Pass", "ok")[0], 0)
+        self.plan("\ufeffcases: [TC-SHOP-001, TC-SHOP-002]\n".encode())
+        self.assertEqual(self.run_("plan", "20260929_01", "batches/20260929_01.yaml")[0], 0)
+
+    def test_a_broken_project_is_a_usage_error_in_every_command(self):
+        rl.add(self.ws, "20260929_01", "TC-SHOP-001", "Question", "?", now=NOW)
+        before = self.raw()
+        with open(os.path.join(self.ws, "project.yaml"), "a", encoding="utf-8") as f:
+            f.write("a: b: c\n")
+        for args in (("add", "20260929_01", "TC-SHOP-002", "Pass", "ok"),
+                     ("attach", "20260929_01", "TC-SHOP-001", "--bug", "BUG-1"),
+                     ("retime", "20260929_01", "TC-SHOP-001", "--executed-at", "unknown", "--executed-source", "x"),
+                     ("resolve", "20260929_01", "TC-SHOP-001", "Pass", "--reason", "x", "--decided-by", "y"),
+                     ("remove", "20260929_01", "TC-SHOP-001"), ("mode", "b2", "manual: x"), ("defect-rule",),
+                     ("subset", "20260929_01", "b3", "--case", "TC-SHOP-001"), ("progress", "20260929_01"),
+                     ("plan", "20260929_01", "batches/x.yaml")):
+            with self.subTest(args=args):
+                code, out = self.run_(*args)
+                self.assertEqual(code, 2, out)
+                self.assertIn("project.yaml", out)
+        self.assertEqual(self.raw(), before)
+
+    # --- a batch applied while the command waited for the lock
+    def test_a_batch_applied_while_remove_waited_keeps_its_result(self):
+        rl.add(self.ws, "20260929_01", "TC-SHOP-001", "Pass", "ok", now=NOW)
+        before = self.raw()
+        with self.applied_in_between("batch_20260929_01"), self.assertRaises(rl.Refused):
+            rl.remove(self.ws, "20260929_01", "TC-SHOP-001")
+        self.assertEqual(self.raw(), before)
+
+    def test_a_subset_never_writes_over_a_batch_created_while_it_waited(self):
+        rl.add(self.ws, "20260929_01", "TC-SHOP-001", "Pass", "ok", now=NOW)
+        real = rl.workspace_lock
+
+        def late(workspace):
+            rl.write_log(self.path("batch_part"), {"results": [{"tc": "TC-SHOP-002", "status": "Fail"}]})
+            return real(workspace)
+        with mock.patch.object(rl, "workspace_lock", side_effect=late), self.assertRaises(rl.Refused) as c:
+            rl.subset(self.ws, "20260929_01", "part", ["TC-SHOP-001"], now=NOW)
+        self.assertIn("already exists", str(c.exception))
+        self.assertEqual(self.log("batch_part")["results"][0]["tc"], "TC-SHOP-002")
+        with self.applied_in_between("batch_part2"), self.assertRaises(rl.Refused):
+            rl.subset(self.ws, "20260929_01", "part2", ["TC-SHOP-001"], now=NOW)
+        self.assertFalse(os.path.exists(self.path("batch_part2")))
+
+    # --- whether a batch was applied is not known
+    def test_an_unreadable_workbook_never_opens_an_applied_batch(self):
+        rl.add(self.ws, "20260929_01", "TC-SHOP-001", "Pass", "ok", now=NOW)
+        self.apply_now()
+        before = self.raw()
+        book = os.path.join(self.ws, CFG["file"])
+        commands = (("remove", "20260929_01", "TC-SHOP-001"),
+                    ("attach", "20260929_01", "TC-SHOP-001", "--bug", "BUG-1"),
+                    ("retime", "20260929_01", "TC-SHOP-001", "--executed-at", "unknown", "--executed-source", "x"),
+                    ("add", "20260929_01", "TC-SHOP-002", "Pass", "ok"))
+        with open(book, "wb") as f:
+            f.write(b"half a file")
+        for missing in (False, True):
+            if missing:
+                os.remove(book)
+            for args in commands:
+                with self.subTest(args=args, missing=missing):
+                    code, out = self.run_(*args)
+                    self.assertEqual(code, 2, out)
+                    self.assertIn(CFG["file"], out)
+                    self.assertIn("run the same command again", out)
+                    self.assertEqual(self.raw(), before)
+
+    # --- names
+    def test_a_name_that_differs_only_in_case_is_refused_and_the_exact_one_works(self):
+        rl.add(self.ws, "Rg_01", "TC-SHOP-001", "Pass", "ok", now=NOW)
+        code, out = self.run_("add", "rg_01", "TC-SHOP-002", "Pass", "ok")
+        self.assertEqual(code, 2, out)
+        self.assertIn("batch_Rg_01", out)
+        self.assertEqual(os.listdir(os.path.join(self.ws, "runs")), ["batch_Rg_01.json"])
+        self.assertEqual(self.run_("add", "Rg_01", "TC-SHOP-002", "Pass", "ok")[0], 0)
+
+    def test_add_takes_an_existing_bug_or_a_new_one_never_both(self):
+        path = os.path.join(self.ws, "bug.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"title": "x", "proposed": True}, f)
+        code, out = self.run_("add", "20260929_01", "TC-SHOP-001", "Fail", "x", "--bug", "BUG-1", "--new-defect", path)
+        self.assertEqual(code, 2, out)
+        self.assertIn("exclude each other", out)
+        self.assertFalse(os.path.exists(self.path()))
+
+    def test_a_workspace_folder_with_glob_characters_finds_its_revisions(self):
+        ws = os.path.join(self.ws, "shop [demo]")
+        rl.write_log(os.path.join(ws, "runs", "batch_b.json"),
+                     {"results": [{"tc": "TC-1", "revision_of": {"batch": "batch_a", "tc": "TC-1"}}]})
+        self.assertEqual(rl._revisions_of(ws, "batch_a", "TC-1"), ["batch_b"])
+
+
 class ProjectStatus(unittest.TestCase):
     """The 11.8 pilot: a workflow wrote 'Blocked' in a project whose word is 'Bloqueado'."""
     PT = ("Por executar", "Passou", "Falhou", "Bloqueado", "N/A")

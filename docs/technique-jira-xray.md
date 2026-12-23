@@ -139,27 +139,31 @@ The same meaning as `adapters.excel.apply` where one exists, and the dry-run cod
 
 | Code | Meaning | Anything written? |
 |---|---|---|
-| 0 | Sent and read back; or nothing to send (batch already sent with the same content; every item not sent: `skip` or unmapped, §4.1) | yes / no |
-| 1 | Dry run with something to send: **not approved yet**, repeat with `--yes` after the user approves | no |
+| 0 | Sent and read back; or nothing to send (batch already sent with the same content; every item not sent: `skip` or unmapped, §4.1); or only a read back that was missing, now done (§2.5) | yes / no |
+| 1 | Dry run with something to send, or with an open record that only needs closing (everything was sent, the end was not recorded): **not approved yet**, repeat with `--yes` after the user approves | no |
 | 2 | Cross-check / conflict with the tracker: a case, bug, test plan or test point not found; a case mapped to two issues; an ID in `ids.yaml` that now points elsewhere | no |
-| 3 | Network, authentication or rate limit (after the retries of §2.7), or a server error. With `--yes` the send may be **partial**: the record (§2.5) has exactly what was confirmed, and running the same command again continues from there | maybe (partial) |
-| 4 | Invalid batch, input or configuration: nothing resolved nor sent (see the list of problems); includes a `Question`, a status that is not a key of the status map (a typo is never dropped silently) and a batch already sent with **another content**; also a back-end marked as not built | no |
+| 3 | Network, authentication or rate limit (after the retries of §2.7), a server error, a redirect or an answer that is not JSON; also another command writing in the workspace (try again when it ends). With `--yes` the send may be **partial**, whatever stopped it (a refusal after a confirmed write is also 3, with `PARTIAL: n write(s) confirmed`): the record (§2.5) has exactly what was confirmed, and running the same command again continues from there | maybe (partial) |
+| 4 | Invalid batch, input or configuration: nothing resolved nor sent (see the list of problems); includes a `Question`, a status that is not a key of the status map (a typo is never dropped silently) and a batch already sent with **another content**; a file of the workspace that cannot be read (`project.yaml`, `ids.yaml`, `cases.json`, the record: the message names it); also a back-end marked as not built | no |
 | 5 | Sent, but the read back does not match what was sent (e.g. an Xray status changed by an automation rule, a result not recorded): show the differences; never "fix" by sending again blindly | yes |
 
 `import-cases` and `bug-search` use 0, 2, 3 and 4. `check` uses 0, 3 and 4.
 
-**Everything is resolved before the first write** (the tracker version of the Excel adapter's "validate the whole batch before writing"): codes 2 and 4 never leave a half-sent batch.
+**Everything is resolved before the first write** (the tracker version of the Excel adapter's "validate the whole batch before writing"): codes 2 and 4 never leave a half-sent batch. A refusal that comes later, after a confirmed write, is exit 3.
+
+**One writer at a time:** a command with `--yes`, and the files `import-cases` writes, take the workspace's writer lock (`technique-workspaces.md` §7). Busy → exit 3, nothing sent. A dry run never takes it.
 
 ### 2.5 Idempotency: the record of what was sent
 
 A batch **must never be sent twice without being detected** (as `technique-excel.md` §5):
 
 - The record `<workspace>/tracker/sent/<batch_id>.json` (`batch_id` = the run log's file name without the extension, as in Excel) keeps: the SHA-256 of the batch's `results` (the same `batch_hash` as the Excel adapter; the `translated_from` identity when present), the tracker, the instant, and **each write confirmed by the tracker** with what it created (Test Execution key, test run ids, bug keys, test run id and result ids in Azure DevOps). It is written after **each** confirmed write, not at the end.
-- Same `batch_id`, same content, record complete → exit 0, **no request at all**.
+- Same `batch_id`, same content, record complete → exit 0, **no request at all**. The one exception is a record that says its read back is `pending` (the send ended, the read back did not): the same command does only the read back. A record from before this was kept has no such mark and counts as read back.
 - Same `batch_id`, **other content** → exit 4, nothing sent. A correction goes in a new batch, with another name, with only the cases to correct (and `bug` instead of `new_defect` for a bug already created) — the rule of `/checkpoint` for Excel.
-- Record incomplete (an earlier run ended with 3) → the run continues after the last confirmed write.
+- Record incomplete (an earlier run ended with 3) → the run continues after the last confirmed write. With nothing left to send, the dry run says so (exit 1) and `--yes` reads back and closes it.
+- A record that cannot be read, or without the keys above → exit 4, nothing sent: restore it from the workspace's git. It is never treated as absent.
 - **Marker in the tracker**: everything the adapter creates carries the label (Jira) or tag (Azure DevOps) `qa-batch-<batch_id>`, and a bug also `qa-case-<case id>`. Before creating, the adapter searches for the marker: an object already there (a create that timed out after the tracker had done it, or a record lost with a computer) is **reused** and recorded, never created again.
-- A create request (`POST`) is **never retried blindly**: after a timeout, the marker search decides whether it happened.
+- A create request (`POST`) is **never retried blindly**: after a timeout, the marker search decides whether it happened. An answer without the key or id it should bring counts as no answer.
+- A bug listed by several items changes status **once**; two items asking for two different statuses of the same bug → exit 2.
 
 The records are committed with the workspace's checkpoint (methodology §12.1), so a clone on another computer knows what was sent. They contain keys and statuses, never credentials; comments and bug texts are kept redacted (§8).
 
@@ -171,8 +175,9 @@ Before any request, the whole batch is refused (exit 4, a list of problems) if: 
 
 - Python's standard library (`urllib`), as `scripts/api_request.py`: no new dependency (fixed versions, plan 7.5). One function does every request, so the tests replace it (§10).
 - Timeouts per request (default 30 s). Retries only for `429` and `502/503/504`, and only for reads and idempotent writes (`GET`, `PUT`, Xray's import into an existing execution): `Retry-After` honoured (capped at 120 s), otherwise exponential backoff with jitter; at most 5 attempts, then exit 3. A `401` re-authenticates once (the Xray token expires), a second `401` or a `403` is exit 3 with the reason, never with the token.
-- Pagination is always followed to the end (§6), with a guard: more than `max_items` (default 5000) results is a usage error that asks for a narrower query.
-- **Redaction**: the `Redactor` of `scripts/common.py` (the one `api_request.py` uses), given the values of every `*_var` variable of the section and the Xray token obtained at run time. It is applied to everything the adapter prints, to the record and to the recordings. The `Authorization` header is never printed.
+- A **redirect is never followed**: the credentials stay with the configured address, and a redirect (usually to a sign-in page) is an authentication error (exit 3). An answer that is not JSON is exit 3 too, naming the request.
+- Pagination is always followed to the end (§6): the `total` or the next-page token says whether there is more, not the size of a page; 20 empty pages in a row stop it (exit 3). There is also a guard: more than `max_items` (default 5000) results is a usage error that asks for a narrower query.
+- **Redaction**: the `Redactor` of `scripts/common.py` (the one `api_request.py` uses), given the values of every `*_var` variable of the section and the Xray token obtained at run time. It is applied to everything the adapter prints, to the record and to the recordings. The `Authorization` header is never printed, and an answer that brings a session token is recorded without its body.
 
 ### 2.8 Run log fields the tracker adapters use
 
@@ -293,7 +298,9 @@ Flags, never silent fixes (methodology §11): a test without steps, a non-`Manua
 ## 8. Evidence and redaction
 
 - Comments, bug descriptions and the record are redacted (§2.7). A redaction that changed something is reported in the dry run (the user sees what the tracker will get).
-- With `attach_evidence: true`, the files an item lists under `evidence` (only inside the workspace's `evidence/`) go as Xray evidence of the test run (base64 in the import: `data`, `filename`, `contentType`). Attaching them to a bug (`POST /rest/api/3/issue/<key>/attachments`, header `X-Atlassian-Token: no-check`) is not done in version 1: the test run, linked to the bug as a defect, already carries them. Text files are redacted; images and videos cannot be, so they go only with `evidence: "text+screenshot"` in `project.yaml` and are listed one by one in the dry run. A file over the size limit (default 10 MB) is refused (exit 4).
+- With `attach_evidence: true`, the files an item lists under `evidence` (only inside the workspace's `evidence/`) go as Xray evidence of the test run (base64 in the import: `data`, `filename`, `contentType`). Attaching them to a bug (`POST /rest/api/3/issue/<key>/attachments`, header `X-Atlassian-Token: no-check`) is not done in version 1: the test run, linked to the bug as a defect, already carries them. A file over the size limit (default 10 MB) is refused (exit 4), when it would be sent.
+- **What can be uploaded is a closed list** (23.12.2026): with `evidence: "text"`, the text files (`.txt .log .json .jsonl .md .csv .tsv .xml .html .htm .yaml .yml`), redacted; with `evidence: "text+screenshot"`, those plus images and videos, which cannot be redacted. Everything else (`.har`, `.zip`, `.pdf`, an unknown or missing extension) is **never uploaded**: it can hold credentials nobody sees. The dry run lists every file that goes, and every one that does not as `not sent (attach it by hand)`.
+- Two files with the same name in different folders both go: each keeps its path under `evidence/` in its name, with `_`.
 - **Screenshots** (decision of 28.09.2026): uploading them is **off by default** (`attach_evidence: false`); it is on only when the project's evidence policy is `text+screenshot` **and** `attach_evidence: true`. With `evidence: "text"`, an image or video an item lists is not uploaded (listed as not sent in the dry run), and `validate_project.py` warns that `attach_evidence: true` only sends text files.
 
 ---

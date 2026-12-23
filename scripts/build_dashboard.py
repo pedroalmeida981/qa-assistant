@@ -8,12 +8,16 @@ JavaScript, CDNs nor external fonts.
 
 The meaning of each case status comes from the `dashboard:` section of
 project.yaml (pending | ok | fail | blocked | na); without it, the first status of
-excel.cases.statuses counts as pending and the others are neutral.
+excel.cases.statuses counts as pending and the others are neutral. A case with
+no status counts as not run and is shown as "(no status)".
 
 Use (from the root of qa-assistant; /qa-report, procedures/report.md section B; plan 5.2):
     python scripts/build_dashboard.py <workspace> [--output dashboard.html] [--open]
 
-Exits with 0 (built) or 2 (invalid configuration: nothing built). --open opens the
+--output is an .html file inside the workspace, never in history/.
+
+Exits with 0 (built) or 2 (invalid configuration, a workbook that does not open
+or an --output that is not allowed: nothing built). --open opens the
 local file in the browser; the dashboard is never published (it has project data).
 """
 
@@ -26,17 +30,26 @@ import os
 import re
 import sys
 import webbrowser
+import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
+
+from openpyxl.utils.exceptions import InvalidFileException
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 
-from common import read_project
+from common import OutsideWorkspace, atomic_write, read_project, workspace_path
+from qa_report import percent
 
 from adapters.excel import ExcelAdapter
 
 TYPES = ("pending", "ok", "fail", "blocked", "na")
+NO_STATUS = "(no status)"
+# what a workbook that is cut, not downloaded or of another format raises when it is opened
+UNREADABLE = (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile, zlib.error, ParseError, InvalidFileException)
 # sections of context.md (methodology 12.2) shown in the dashboard, by heading prefix
 CONTEXT_SECTIONS = (
     ("execution point", "Execution point"),
@@ -53,7 +66,11 @@ CONTEXT_SECTIONS = (
 
 def status_types(statuses: list[str], dashboard: dict | None) -> dict[str, str]:
     """status -> type. Validates the dashboard.states section against the workbook's statuses."""
-    mapping = (dashboard or {}).get("states") or {}
+    mapping = dashboard.get("states") if isinstance(dashboard, dict) else dashboard
+    mapping = mapping or {}
+    if not isinstance(mapping, dict):
+        raise ValueError(  # noqa: TRY004 - a configuration error, like the ones below
+            f"invalid dashboard section: expected states: {{<status>: {' | '.join(TYPES)}}}")
     if mapping:
         outside = [e for e in mapping if e not in statuses]
         bad = [f"{e}: {t}" for e, t in mapping.items() if t not in TYPES]
@@ -85,7 +102,10 @@ def collect_workbook(ad: ExcelAdapter, types: dict[str, str]) -> dict:
     """The dashboard's numbers from an adapter already loaded."""
     cfg = ad.cfg
     statuses = list(cfg["cases"]["statuses"])
-    by_area = ad.progress_summary()
+    # a blank cell is a case nobody ran: it never adds to the cases run
+    by_area = {area: {NO_STATUS if e is None or not str(e).strip() else e: n for e, n in cnt.items()}
+               for area, cnt in ad.progress_summary().items()}
+    types = {**types, NO_STATUS: "pending"}
     extra = sorted({e for c in by_area.values() for e in c if e not in statuses}, key=str)
     order = statuses + extra  # statuses outside the list come last (the cross-check reports them)
 
@@ -157,7 +177,13 @@ def collect(workspace: str) -> dict:
     if tracker != "excel":
         raise ValueError(f"the dashboard only supports tracker: excel for now (this project: {tracker!r})")
     ad = ExcelAdapter.from_project(workspace)
-    ad.load()  # read only: the dashboard never saves the workbook
+    try:
+        ad.load()  # read only: the dashboard never saves the workbook
+    except FileNotFoundError:       # its message already says what to do
+        raise
+    except UNREADABLE as e:
+        raise ValueError(f"the workbook {ad.cfg.get('file')} cannot be opened ({e or type(e).__name__}): restore it, or "
+                         "download it whole if it is in the cloud") from e
     types = status_types(list(ad.cfg["cases"]["statuses"]), proj.get("dashboard"))
     check_not_run(types, ad.cfg)
     data = collect_workbook(ad, types)
@@ -302,7 +328,7 @@ def minimal_markdown(md: str) -> str:
 def render(data: dict) -> str:
     colours = _colours(data)
     c, d, ctx = data["cases"], data["defects"], data["context"]
-    pct = f"{100 * c['run'] / c['total']:.0f}%" if c["total"] else "–"
+    pct = _e(percent(c["run"], c["total"])) if c["total"] else "–"
 
     kpis = (
         f'<div class="kpi"><b>{c["total"]}</b><span>cases</span></div>'
@@ -409,13 +435,14 @@ def main(argv=None) -> int:
     ap.add_argument("--open", action="store_true", help="open the dashboard built in the browser (local file)")
     a = ap.parse_args(argv)
     try:
+        if not a.output.lower().endswith((".html", ".htm")):
+            raise ValueError(f"--output {a.output}: expected an .html file")    # never over context.md or a run log
+        target = workspace_path(a.workspace, a.output)
         data = collect(a.workspace)
-    except (ValueError, KeyError, FileNotFoundError) as e:
+    except (ValueError, KeyError, FileNotFoundError, OutsideWorkspace) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
-    target = os.path.join(a.workspace, a.output)
-    with open(target, "w", encoding="utf-8", newline="\n") as f:
-        f.write(render(data))
+    atomic_write(target, render(data))
     c, d = data["cases"], data["defects"]
     print(f"dashboard built: {target} ({c['run']}/{c['total']} cases run, {d['open']} open defects)")
     rs = data.get("summary")

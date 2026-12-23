@@ -49,6 +49,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts")]
 
 from common import (
     OutsideWorkspace,
+    ProjectError,
     WorkspaceBusy,
     atomic_write,
     read_project,
@@ -221,14 +222,13 @@ def active(doc: dict) -> list[dict]:
 
 
 def _read_plan(workspace: str, plan: str) -> dict:
-    import yaml
+    import run_log
     try:
-        with open(workspace_path(workspace, *str(plan).replace("\\", "/").split("/")), encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-    except (OSError, ValueError, OutsideWorkspace) as e:
-        raise UsageError(f"{plan}: cannot be read inside the workspace ({e})") from None
-    if not isinstance(data, dict):
-        raise UsageError(f"{plan}: not a batch plan")
+        data = run_log.read_plan(workspace, plan)
+    except run_log.UsageError as e:
+        raise UsageError(str(e)) from None
+    if data is None:
+        raise UsageError(f"{plan}: cannot be read inside the workspace (no such file)")
     return data
 
 
@@ -237,12 +237,19 @@ def _pairs(rows) -> dict[str, str]:
             for r in rows or [] if isinstance(r, dict) and r.get("case")}
 
 
+def _ids(entries: list[dict], bugs: bool = False) -> str:
+    return ", ".join(e["id"] + (f" (bug {e['bug']})" if bugs else "") for e in entries)
+
+
 def scope(workspace: str, platform: str, build: str | None, environment: str | None, plan: str | None = None) -> dict:
     doc = load(workspace)
     entries = [e for e in active(doc) if holds(e, platform, build, environment)]
-    covered = {c: e for e in entries for c in e["cases"]}
+    covered: dict[str, list[dict]] = {}         # a case may be under several quarantines (two bugs)
+    for e in entries:
+        for c in e["cases"]:
+            covered.setdefault(c, []).append(e)
     out = {"context": {"platform": platform, "build": build, "environment": environment},
-           "quarantines": entries, "covered": {c: e["id"] for c, e in covered.items()}, "problems": []}
+           "quarantines": entries, "covered": {c: _ids(es) for c, es in covered.items()}, "problems": []}
     if plan:
         data = _read_plan(workspace, plan)
         cases = [str(c).strip() for c in data.get("cases") or []]
@@ -251,14 +258,14 @@ def scope(workspace: str, platform: str, build: str | None, environment: str | N
             if c in excluded:
                 out["problems"].append(f"{c}: in cases and in excluded: choose one")
             elif c in covered and c not in retest:
-                out["problems"].append(f"{c}: covered by quarantine {covered[c]['id']} (bug {covered[c]['bug']}) in "
+                out["problems"].append(f"{c}: covered by quarantine {_ids(covered[c], bugs=True)} in "
                                        "this context: the QA chooses excluded or a directed retest (retest:)")
         for c, q in list(excluded.items()) + list(retest.items()):
             if c not in covered:
                 out["problems"].append(f"{c}: listed as excluded or retest under {q or '?'}, but no active quarantine "
                                        "covers it in this context: plan it as usual")
-            elif q and q != covered[c]["id"]:
-                out["problems"].append(f"{c}: listed under {q}, but the quarantine of this context is {covered[c]['id']}")
+            elif q and q not in [e["id"] for e in covered[c]]:
+                out["problems"].append(f"{c}: listed under {q}, but the quarantine of this context is {_ids(covered[c])}")
         for c in retest:
             if c not in cases:
                 out["problems"].append(f"{c}: a directed retest must also be in cases")
@@ -282,32 +289,36 @@ def case_gate(workspace: str, proj: dict, name: str, doc: dict, case: str, build
       - an `excluded:` whose quarantine no longer holds here (lifted, another build, platform or environment): the plan
         is out of date and the coverage it approved changed: revalidate it and ask the QA again;
       - an active quarantine of this context covers the case and the plan has no decision for it (`retest:`).
+      - the recorded plan is there and cannot be read: its decisions are not known.
+    With several quarantines on the case, the plan's decision under any one of them is the QA's decision.
     A workspace without a register and a plan without `excluded:` / `retest:` are never stopped here."""
     has_register = os.path.isfile(path_of(workspace))
     plan = doc.get("plan")
     excluded, retest = ({}, {})
     if plan:
+        import run_log
         try:
-            data = _read_plan(workspace, plan)
-            excluded, retest = _pairs(data.get("excluded")), _pairs(data.get("retest"))
-        except UsageError:
-            pass
+            data = run_log.read_plan(workspace, plan) or {}
+        except run_log.UsageError as e:
+            return f"{e}: whether the QA left {case} out is not known"
+        excluded, retest = _pairs(data.get("excluded")), _pairs(data.get("retest"))
     if not has_register and not excluded:
         return None
     entries = active(load(workspace)) if has_register else []
     ctx = batch_context(proj, name, doc, build, environment)
-    covering = next((e for e in entries if case in e["cases"] and holds(e, *ctx)), None)
+    covering = [e for e in entries if case in e["cases"] and holds(e, *ctx)]
     where = f"platform {ctx[0] or '?'}, build {ctx[1] or '?'}, environment {ctx[2] or '?'}"
     if case in excluded:
-        if covering and (not excluded[case] or excluded[case] == covering["id"]):
-            return (f"{case} was left out of this batch by quarantine {covering['id']} (bug {covering['bug']}) in the "
+        named = [e for e in covering if excluded[case] in ("", e["id"])]
+        if named:
+            return (f"{case} was left out of this batch by quarantine {_ids(named, bugs=True)} in the "
                     f"approved plan {plan}: it is not run. To run it, the QA changes the plan to a directed retest "
                     "(retest:)")
         return (f"the plan {plan} leaves {case} out by quarantine {excluded[case] or '?'}, which does not hold for this "
                 f"batch ({where}): the plan is out of date. Revalidate it (quarantine.py scope --plan) and ask the QA "
                 "again before running")
-    if covering and retest.get(case) != covering["id"]:
-        return (f"{case} is covered by quarantine {covering['id']} (bug {covering['bug']}) for {where}, and the plan "
+    if covering and retest.get(case) not in [e["id"] for e in covering]:
+        return (f"{case} is covered by quarantine {_ids(covering, bugs=True)} for {where}, and the plan "
                 f"{plan or '(none recorded)'} has no decision of the QA for it: excluded or a directed retest "
                 "(retest:). Run quarantine.py scope --plan, show it, and ask")
     return None
@@ -333,7 +344,7 @@ def report(workspace: str, batches: list[str] | None = None) -> dict:
     proj = read_project(workspace)
     folder = workspace_path(workspace, str(proj.get("run_log") or "runs/").strip("/"))
     logs = []
-    for path in sorted(glob.glob(os.path.join(folder, "*.json"))):
+    for path in sorted(glob.glob(os.path.join(glob.escape(folder), "*.json"))):
         name = os.path.splitext(os.path.basename(path))[0]
         if batches and not any(fnmatch.fnmatch(name, b) for b in batches):
             continue
@@ -579,10 +590,7 @@ def main(argv=None) -> int:
         r = report(ws, a.batch)
         print(json.dumps(r, ensure_ascii=False, indent=1, default=str) if a.json else render_report(r))
         return 0
-    except UsageError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return 2
-    except OutsideWorkspace as e:
+    except (UsageError, ProjectError, OutsideWorkspace) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except Refused as e:

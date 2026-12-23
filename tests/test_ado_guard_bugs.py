@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests")]
 
 import ado_write_guard as g
-from test_ado_write_guard import ME, OTHER
+from test_ado_write_guard import CREDENTIALS, ME, ORDINARY, OTHER
 
 BASE = "https://dev.azure.com/example-org"
 ALLOWED_PATHS = {"/fields/System.Title", "/fields/Microsoft.VSTS.TCM.ReproSteps", "/fields/Microsoft.VSTS.TCM.SystemInfo",
@@ -196,6 +196,73 @@ class Disabled(Base):
         self.assertEqual((out["creation_enabled"], out["atomicity_proven"]), (False, False))
         self.assertEqual(self.http.posts(), [])
         self.assertTrue(all(c["method"] == "GET" or c["read"] for c in self.http.calls))     # a POST only for the WIQL read
+
+
+class DuplicateReads(Base):
+    """A duplicate search that did not return data blocks; it never reads as "no duplicate"."""
+
+    def answer(self, part, data):
+        real = self.http.request
+
+        def request(method, url, *a, **k):
+            return (200, data) if part in url else real(method, url, *a, **k)
+        self.http.request = request
+
+    def test_an_answer_without_the_list_blocks(self):
+        for part in ("/wiql", "/workitems?ids="):
+            for data in ({"error": "response was not JSON"}, {"value": None, "workItems": None}, {"value": ["x"], "workItems": ["x"]}):
+                with self.subTest(part=part, data=data):
+                    gd = self.guard({100: parent(children=(101,)), 101: parent(101)})
+                    self.answer(part, data)
+                    r, text = self.create(gd)
+                    self.assertTrue(r["isError"])
+                    self.assertIn("duplicate", text)
+                    self.assertEqual(self.http.posts(), [])
+
+    def test_a_lost_answer_and_a_search_without_the_list_is_unknown(self):
+        gd = self.guard(create="lost_not_created")
+        real, seen = self.http.request, []
+
+        def request(method, url, *a, **k):
+            if "/wiql" in url:
+                seen.append(url)
+                if len(seen) > 1:
+                    return 200, {"error": "response was not JSON"}
+            return real(method, url, *a, **k)
+        self.http.request = request
+        self.assertEqual(self.create(gd)[1]["created"], "unknown")
+
+    def test_every_child_of_the_parent_is_compared(self):
+        ids = range(1000, 1450)
+        items = {i: parent(i, kind="Bug", title=f"Other {i}") for i in ids}
+        items[1449]["fields"]["System.Title"] = BUG["title"].replace(" ", "  ").upper()
+        gd = self.guard({100: parent(children=ids), **items})
+        r, text = self.preview(gd)
+        self.assertTrue(r["isError"])
+        self.assertIn("1449 (under the same parent)", text)
+        sizes = [len(c["url"].split("ids=")[1].split("&")[0].split(",")) for c in self.http.calls if "/workitems?ids=" in c["url"]]
+        self.assertEqual(sizes, [200, 200, 50])
+
+    def test_the_project_search_also_asks_for_the_title_with_single_spaces(self):
+        gd = self.guard()
+        self.preview(gd, title="[Chat]  The  app freezes")
+        query = json.loads(next(c["body"] for c in self.http.calls if "/wiql" in c["url"]))["query"]
+        self.assertIn("([System.Title] = '[Chat]  The  app freezes' OR [System.Title] = '[Chat] The app freezes')", query)
+
+    def test_a_title_is_one_line_whatever_the_separator(self):
+        gd = self.guard()
+        for c in ("\u2028", "\u2029", "\x85", "\x7f"):
+            r, _ = self.preview(gd, title=f"[Chat] a{c}b")
+            self.assertTrue(r["isError"], repr(c))
+        self.assertEqual(self.http.calls, [])
+
+    def test_an_error_after_the_request_never_says_nothing_was_written(self):
+        gd = self.guard()
+        with mock.patch.object(gd, "_read_back", side_effect=AttributeError("x")):
+            r, text = self.create(gd)
+        self.assertTrue(r["isError"])
+        self.assertNotIn("nothing was written", text)
+        self.assertIn("UNCERTAIN", text)
 
 
 class Content(Base):
@@ -824,6 +891,18 @@ class FinalPreview(Base):
         default = self.guard()                                                     # every project, not only one with a mapping
         r, _ = self.preview(default, system_info="Android 13 · user@example.org")
         self.assertTrue(r["isError"])
+
+    def test_a_credential_or_address_hidden_by_markup_is_refused_and_an_ordinary_sentence_is_not(self):
+        gd = self.guard()
+        for text in (*CREDENTIALS, "qa&#64;example.com", "qa@<b>example.com</b>"):
+            with self.subTest(text=text):
+                r, said = self.preview(gd, repro_steps=text)
+                self.assertTrue(r["isError"])
+                self.assertRegex(said, "e-mail address|credential")
+        for text in ORDINARY:
+            with self.subTest(text=text):
+                r, said = self.preview(gd, repro_steps=text)
+                self.assertNotIn("isError", r, said)
 
     def test_a_missing_check_keeps_the_preview_not_ready_and_refuses_the_creation(self):
         gd = self.project_guard()

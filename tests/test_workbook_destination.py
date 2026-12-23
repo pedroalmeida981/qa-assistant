@@ -30,6 +30,8 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.join(ROOT, "tests")
 from build_fixture import build
 
 from adapters.excel import add_cases as ac
+from adapters.excel import add_columns as co
+from adapters.excel import annotate as an
 from adapters.excel import apply as ap
 from adapters.excel import reconcile as rec
 from adapters.excel.base import ExcelAdapter
@@ -233,7 +235,9 @@ class ExplicitDestination(Base):
         self.assertEqual((ids.count("TC-SHOP-050"), ids.count("TC-SHOP-051")), (1, 1))
         self.assertNotIn("TC-SHOP-050", self.shop_ids(DEFAULT))
         code, out = self.run_(ac, "cases/cases_20261113_01.json", "--dry-run", "--workbook", EXPLICIT, "--no-recalc")
-        self.assertEqual(code, 4)                                                  # already there: no token for a repeat
+        self.assertEqual(code, 0, out)                                             # section 1.2: it says «already added»
+        self.assertIn("already added", out)
+        self.assertIsNone(self.token(out))                                         # already there: no token for a repeat
         self.assertEqual(self.shop_ids(EXPLICIT), ids)
         self.assertEqual(self.state()[DEFAULT], default_before)
 
@@ -298,6 +302,50 @@ class PlatformDestination(Base):
         self.assertEqual(code, 4)
         self.assertIn("belongs to", out)
         self.assertEqual(self.state(), before)
+
+
+class NotesAndColumns(Base):
+    """annotate and add_columns resolve their destination as the others do (section 1.2)."""
+    multi = True
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.ws, "notes.json"), "w", encoding="utf-8") as f:
+            json.dump({"annotations": [{"case": "TC-SHOP-001", "note": "under review"}]}, f)
+        with open(os.path.join(self.ws, "columns.json"), "w", encoding="utf-8") as f:
+            json.dump({"columns": [{"header": "PBI", "field": "pbi_id"}]}, f)
+        self.tools = ((an, "notes.json"), (co, "columns.json"))
+
+    def test_a_variable_outside_the_workspace_or_against_the_platform_is_refused(self):
+        outside = os.path.join(self.outside.name, "copy.xlsx")
+        shutil.copy2(os.path.join(self.ws, DEFAULT), outside)
+        before = self.state()
+        for mod, file in self.tools:
+            for value, extra in ((outside, ()), (EXPLICIT, ("--platform", "ios"))):
+                with self.subTest(mod=mod.__name__, value=value):
+                    code, out = self.run_(mod, file, "--dry-run", "--no-recalc", *extra, env={"QA_WORKBOOK": value})
+                    self.assertEqual(code, 4, out)
+                    self.assertIsNone(self.token(out))
+        self.assertEqual(self.state(), before)
+
+    def test_the_platform_or_the_path_chooses_the_workbook(self):
+        for mod, file in self.tools:
+            for target, extra in ((IOS, ("--platform", "ios")), (EXPLICIT, ("--workbook", EXPLICIT))):
+                with self.subTest(mod=mod.__name__, target=target):
+                    before = self.state()
+                    code, out = self.run_(mod, file, "--dry-run", "--no-recalc", *extra)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn(os.path.join(self.ws, target), out)
+                    self.assertIn(" ".join(extra), out)
+                    code, out = self.run_(mod, file, "--no-recalc", *extra, "--expect", self.token(out))
+                    self.assertEqual(code, 0, out)
+                    after = self.state()
+                    self.assertEqual({f for f in after if after[f] != before[f]}, {target})
+
+    def test_a_note_goes_to_one_workbook_and_the_default_is_said(self):
+        self.assertEqual(self.run_(an, "notes.json", "--dry-run", "--platform", "both")[0], 4)
+        for mod, file in self.tools:
+            self.assertIn("the project has several workbooks", self.run_(mod, file, "--dry-run", "--no-recalc")[1])
 
 
 if __name__ == "__main__":

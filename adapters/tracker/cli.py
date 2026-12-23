@@ -12,10 +12,11 @@ tracker comes from project.yaml's `tracker:`.
 Writing commands (apply, export-cases) are a dry run without --yes: they validate, resolve against the tracker
 (reads only) and print the plan. Exit codes (section 2.4):
   0  sent and read back; or nothing to send (already sent with the same content, every item not sent)
-  1  dry run with something to send: not approved yet, repeat with --yes after the user approves
+  1  dry run with something to send (or a record to finish): not approved yet, repeat with --yes after the user approves
   2  conflict with the tracker (a case, bug or test plan not found...): nothing written
-  3  network, authentication, rate limit or server error: with --yes the send may be partial; the record has
-     exactly what was confirmed, and running the same command again continues from there
+  3  network, authentication, rate limit or server error, a refusal after confirmed writes ("PARTIAL"), or another
+     process writing the workspace: with --yes the send may be partial; the record has exactly what was confirmed, and
+     running the same command again continues from there
   4  invalid batch, input or configuration (incl. Question, a status outside the map, a batch already sent with
      another content, a back-end not built yet): nothing resolved nor sent
   5  sent, but the read back differs: show the differences, never send again blindly
@@ -24,6 +25,7 @@ Writing commands (apply, export-cases) are a dry run without --yes: they validat
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
@@ -33,16 +35,19 @@ from datetime import datetime
 from . import config as tconfig
 from .base import Context, prepare_batch, prepare_cases, resolve_input
 from .errors import (
+    CONFLICT,
     INVALID,
     NOT_APPROVED,
     OK,
     READ_BACK,
     InvalidInput,
     NotImplementedYet,
+    PartialSend,
     TrackerError,
+    Unavailable,
 )
 from .http import Recorder, SecretRedactor, urllib_transport
-from .record import SentRecord, safe_path
+from .record import SentRecord, safe_path, writer_lock
 
 BACKENDS = {"jira": ("adapters.jira", "JiraAdapter"),
             "azure-devops": ("adapters.azure_devops", "AzureDevOpsAdapter")}
@@ -69,34 +74,34 @@ def _print_plan(ctx: Context, plan, yes: bool, what: str, resumed: bool) -> None
         ctx.out(line)
 
 
-def run_apply(ctx: Context, cls, path: str, yes: bool) -> int:
-    batch = prepare_batch(resolve_input(ctx.workspace, path), ctx.config)
-    record = SentRecord(ctx.workspace, batch.batch_id, batch.hash, ctx.config.tracker, ctx.redactor, ctx.now)
-    state = record.state()
-    ctx.out(f"Batch: {batch.path} ({len(batch.items)} items, {len(batch.to_send)} to send, "
-            f"{len(batch.not_sent)} not sent) · environment {batch.run['environment']} · build {batch.run['build']}")
-    if state == "complete":
-        ctx.out(f"Already sent with the same content (record {record.path}): nothing to do, no request made.")
-        return OK
-    adapter = cls(ctx)
-    plan = adapter.plan_apply(batch, record)
-    plan.not_sent[:0] = [f"{i.tc} ({i.status}): "
-                         f"{'mapped to skip' if ctx.config.status_map.get(i.status) else 'unmapped'} in "
-                         f"{ctx.config.status_map_name} — stays only in the run log" for i in batch.not_sent]
-    _print_plan(ctx, plan, yes, f"batch {batch.batch_id}", state == "incomplete")
-    if not plan.writes:
-        if yes:
-            record.finish(not_sent=plan.not_sent)
-        ctx.out("Nothing to send.")
-        return OK
-    if not yes:
-        ctx.out("Show this list to the user; after the approval, run the same command with --yes (methodology 9.4).")
-        return NOT_APPROVED
-    record.start(run=batch.run, not_sent=plan.not_sent)
-    adapter.send_apply(batch, plan, record)
-    record.finish()
-    ctx.out(f"Sent: {len(record.writes)} write(s) confirmed, recorded in {record.path}.")
-    differences = adapter.read_back(batch, plan, record)
+@contextlib.contextmanager
+def _sending(record: SentRecord):
+    """The writes of a send. A refusal after a confirmed write (this run's or an earlier one's) is a partial send
+    (exit 3), never the "nothing written" of exits 2 and 4."""
+    try:
+        yield
+    except (TrackerError, OSError) as e:
+        done = len(record.writes)
+        if isinstance(e, TrackerError) and (e.code not in (CONFLICT, INVALID) or not done):
+            raise
+        raise PartialSend(f"PARTIAL: {done} write(s) confirmed in the tracker (record {record.path}), then it stopped: "
+                          f"{e}\nFix the cause and run the same command again: it continues from the record.",
+                          getattr(e, "problems", None)) from None
+
+
+def _writing_lock(ctx: Context, yes: bool):
+    """A dry run never holds the workspace's lock."""
+    return writer_lock(ctx.workspace) if yes else contextlib.nullcontext()
+
+
+def _read_back(ctx: Context, adapter, batch, plan, record: SentRecord, save: bool) -> int:
+    try:
+        differences = adapter.read_back(batch, plan, record)
+    except TrackerError as e:
+        raise Unavailable(f"everything was sent, but it could not be read back: {e}\nRun the same command again: it "
+                          "only reads.", e.problems) from None
+    if save:
+        record.read_back("differs" if differences else "ok")
     if differences:
         ctx.out(f"\nRead back: {len(differences)} difference(s) — do NOT send again blindly:")
         for d in differences:
@@ -106,9 +111,59 @@ def run_apply(ctx: Context, cls, path: str, yes: bool) -> int:
     return OK
 
 
+CLOSE = ("Nothing left to send, but the workspace's record is still open: run the same command with --yes to finish it "
+         "(it sends nothing new).")
+
+
+def run_apply(ctx: Context, cls, path: str, yes: bool) -> int:
+    batch = prepare_batch(resolve_input(ctx.workspace, path), ctx.config)
+    with _writing_lock(ctx, yes):       # from reading the record to its last line
+        return _apply(ctx, cls, batch, yes)
+
+
+def _apply(ctx: Context, cls, batch, yes: bool) -> int:
+    record = SentRecord(ctx.workspace, batch.batch_id, batch.hash, ctx.config.tracker, ctx.redactor, ctx.now)
+    state = record.state()
+    ctx.out(f"Batch: {batch.path} ({len(batch.items)} items, {len(batch.to_send)} to send, "
+            f"{len(batch.not_sent)} not sent) · environment {batch.run['environment']} · build {batch.run['build']}")
+    if state == "complete" and not record.read_back_pending:
+        ctx.out(f"Already sent with the same content (record {record.path}): nothing to do, no request made.")
+        return OK
+    adapter = cls(ctx)
+    plan = adapter.plan_apply(batch, record)
+    if state == "complete":
+        ctx.out(f"Already sent with the same content (record {record.path}); the read back did not finish: only that is "
+                "done now, nothing is sent.")
+        return _read_back(ctx, adapter, batch, plan, record, save=yes)
+    plan.not_sent[:0] = [f"{i.tc} ({i.status}): "
+                         f"{'mapped to skip' if ctx.config.status_map.get(i.status) else 'unmapped'} in "
+                         f"{ctx.config.status_map_name} — stays only in the run log" for i in batch.not_sent]
+    _print_plan(ctx, plan, yes, f"batch {batch.batch_id}", state == "incomplete")
+    if not plan.writes and state == "new" and not batch.to_send:
+        if yes:
+            record.finish(not_sent=plan.not_sent)
+        ctx.out("Nothing to send.")
+        return OK
+    if not yes:
+        ctx.out("Show this list to the user; after the approval, run the same command with --yes (methodology 9.4)."
+                if plan.writes else CLOSE)
+        return NOT_APPROVED
+    record.start(run=batch.run, not_sent=plan.not_sent)
+    with _sending(record):
+        adapter.send_apply(batch, plan, record)
+        record.finish(read_back="pending")
+    ctx.out(f"Sent: {len(record.writes)} write(s) confirmed, recorded in {record.path}.")
+    return _read_back(ctx, adapter, batch, plan, record, save=True)
+
+
 def run_export(ctx: Context, cls, path: str, yes: bool) -> int:
     path = resolve_input(ctx.workspace, path)
     doc, digest = prepare_cases(path, ctx.config)
+    with _writing_lock(ctx, yes):
+        return _export(ctx, cls, path, doc, digest, yes)
+
+
+def _export(ctx: Context, cls, path: str, doc: dict, digest: str, yes: bool) -> int:
     name = os.path.splitext(os.path.basename(path))[0]
     record = SentRecord(ctx.workspace, name, digest, ctx.config.tracker, ctx.redactor, ctx.now)
     state = record.state()
@@ -118,17 +173,14 @@ def run_export(ctx: Context, cls, path: str, yes: bool) -> int:
     adapter = cls(ctx)
     plan = adapter.plan_export(doc, record)
     _print_plan(ctx, plan, yes, f"cases file {name}", state == "incomplete")
-    if not plan.writes:
-        if yes:
-            record.finish(not_sent=plan.not_sent)
-        ctx.out("Nothing to create.")
-        return OK
     if not yes:
-        ctx.out("Show this list to the user; after the approval, run the same command with --yes.")
+        ctx.out("Show this list to the user; after the approval, run the same command with --yes."
+                if plan.writes else CLOSE)
         return NOT_APPROVED
     record.start(not_sent=plan.not_sent)
-    adapter.send_export(doc, plan, record)
-    record.finish()
+    with _sending(record):
+        adapter.send_export(doc, plan, record)
+        record.finish()
     ctx.out(f"Created: {len(record.writes)} write(s) confirmed, recorded in {record.path}.")
     return OK
 

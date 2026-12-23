@@ -3,9 +3,12 @@
 The list lives in ~/.qa-denylist.txt (one entry per line), outside the repository;
 QA_DENYLIST points to another list (used in the tests).
 
-Checks the path of each file and its text. Office files (.xlsx, .docx, .pptx,
-...) are compressed ZIPs: the text is read from inside the ZIP, otherwise a
-client workbook would pass unseen.
+Checks the path of each file and its text. Office and OpenDocument files (.xlsx,
+.docx, .docm, .ods, ...) are compressed ZIPs: the text is read from inside, otherwise
+a client workbook would pass unseen. Any other ZIP, gzip or tar is opened too,
+recognised by its content and not by its name, and so is a file inside another.
+Accents match in both Unicode forms; UTF-16 and cp1252 text is read; a term that
+Office splits over several runs, or writes with entities, is put together again.
 
 Two kinds of entry, both case-insensitive; lines starting with # are comments:
 - `acme corp`       a plain entry matches anywhere, also inside a longer word (the original behaviour, unchanged).
@@ -26,28 +29,60 @@ term's line in the list ("term at line 3 of the list"), so the log of a hook or 
 - A list that cannot be read or decoded is a failure (exit 4), required or not: the owner has a list and it did
   not work.
 - A file that should be inspected and cannot be (unreadable, a corrupt or encrypted Office file) is a failure
-  (exit 4). A file whose format this check cannot read (PDF, legacy .doc/.xls/.ppt) has its name checked and is
-  listed as "content NOT inspected" in the summary. A path that is not a regular file is listed as skipped.
+  (exit 4). So is one that passes a limit (MAX_BYTES once decompressed, MAX_NESTING archives inside each other,
+  MAX_MEMBERS): "NOT INSPECTED".
+- A file whose format this check cannot read (PDF, legacy .doc/.xls/.ppt, 7z, rar, xz, bz2, zstd), alone or inside an
+  archive, has its name checked and is listed as "content NOT inspected" in the summary. A path that is not a regular
+  file is listed as skipped.
 
     python scripts/check_denylist.py [--require] <file> ...
 Exit codes: 0 clean (or not configured, not required) - 1 a term was found - 3 not configured and required -
             4 the list or a file could not be inspected
 """
+import gzip
+import html
+import io
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import unicodedata
 import zipfile
+import zlib
+from collections.abc import Iterator
 from pathlib import Path
 
 DENYLIST_PATH = Path(os.environ.get("QA_DENYLIST") or Path.home() / ".qa-denylist.txt")
-OFFICE_ZIP = {".xlsx", ".xlsm", ".xltx", ".docx", ".dotx", ".pptx", ".potx"}
+# must be a ZIP: anything else under these names is a corrupt or encrypted file. Any other ZIP is recognised by its content
+OFFICE_ZIP = {".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm", ".xlam", ".docx", ".docm", ".dotx", ".dotm", ".pptx", ".pptm",
+              ".potx", ".potm", ".ppsx", ".ppsm", ".ods", ".odt", ".odp", ".odg", ".zip"}
 NOT_READABLE_FORMATS = {".pdf", ".doc", ".xls", ".ppt"}     # the name is checked; the content is not inspected
+NOT_READABLE_START = (b"%PDF", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"\xfd7zXZ\x00",
+                      b"BZh", b"\x28\xb5\x2f\xfd")
+ZIP_START = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+MAX_BYTES = 100 * 1024 * 1024       # decompressed, per file given to the check
+MAX_NESTING = 5                     # archives inside archives
+MAX_MEMBERS = 20_000
+# markup inside one paragraph or cell: removed. Any other tag separates, so two cells never make a term together
+INLINE_TAGS = {"r", "t", "span", "prooferr", "bookmarkstart", "bookmarkend", "hyperlink", "ins", "del", "deltext",
+               "smarttag", "lastrenderedpagebreak", "commentrangestart", "commentrangeend", "s"}
+# the name has a limit and an end: a long run of letters after a "<" is read once, not once per letter
+TAG = re.compile(r"<(/?)(?:[\w.-]{1,64}:)?([\w.-]{1,64})(?![\w.-])[^<>]*?(/?)>")
 TRUTHY = {"1", "true", "yes", "on"}
 
 
 class DenylistUnreadable(Exception):
     """The list exists and could not be read or decoded."""
+
+
+class LimitReached(Exception):
+    """The file is larger, once decompressed, or more nested than this check inspects."""
+
+
+def folded(text: str) -> str:
+    """The form in which the terms and the text are compared: lower case, accents composed (macOS writes them apart)."""
+    return unicodedata.normalize("NFC", text.lower())
 
 
 WORD_PREFIX = "word:"
@@ -72,7 +107,7 @@ class Term:
 
 
 def parse_entry(line: str) -> Term:
-    entry = line.strip().lower()
+    entry = folded(line.strip())
     if entry.startswith(WORD_PREFIX):
         word = entry[len(WORD_PREFIX):].strip()
         if not word:
@@ -111,19 +146,102 @@ def required(args) -> bool:
     return out.strip().lower() in TRUTHY
 
 
-def file_text(path: Path) -> str:
-    """The text of a file; Office files from inside their ZIP. Raises OSError / BadZipFile when it cannot be read."""
-    suffix = path.suffix.lower()
-    if suffix in OFFICE_ZIP:
-        if not zipfile.is_zipfile(path):
-            raise zipfile.BadZipFile("not a ZIP: corrupt or encrypted Office file")
-        with zipfile.ZipFile(path) as z:
-            return "\n".join(z.read(n).decode("utf-8", errors="ignore") for n in z.namelist())
-    return path.read_text(encoding="utf-8", errors="ignore")
+def decoded(data: bytes) -> Iterator[str]:
+    """The text of some bytes, in every encoding it may have: a term must be found in one of them."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        yield data.decode("utf-16", errors="ignore")
+        yield data.decode("utf-8", errors="ignore")         # the two bytes alone do not make it UTF-16
+        return
+    try:
+        text = data.decode("utf-8-sig")
+        if "\0" not in text:
+            yield text
+            return
+    except UnicodeDecodeError:
+        yield data.decode("cp1252", errors="replace")
+    yield data.decode("utf-8", errors="ignore")
+    if b"\0" in data:           # UTF-16 with no mark, or strings inside a binary record (.xlsb): they start anywhere
+        yield data.decode("utf-16-le", errors="ignore")
+        yield data[1:].decode("utf-16-le", errors="ignore")
+
+
+def without_markup(text: str) -> str:
+    """The text of an XML part as a person reads it: the runs of a paragraph joined, everything else apart."""
+    in_properties = False           # <w:rPr>...</w:rPr>: the format of a run, between the pieces of a word
+
+    def replaced(m: re.Match) -> str:
+        nonlocal in_properties
+        closes, name, empty = m.group(1), m.group(2).lower(), m.group(3)
+        if name == "rpr":
+            in_properties = not closes and not empty
+            return ""
+        return "" if in_properties or name in INLINE_TAGS else "\n"
+
+    return html.unescape(TAG.sub(replaced, text))
+
+
+def texts(name: str, data: bytes, not_read: list[str], budget: list[int], nesting: int = 0) -> Iterator[str]:
+    """Every text in a file's bytes, archives opened. `not_read` gets the names of the parts in a format this check
+    cannot read. Raises LimitReached, or the error of a broken archive."""
+    suffix = os.path.splitext(name)[1].lower()
+    if suffix in NOT_READABLE_FORMATS or data.startswith(NOT_READABLE_START):
+        not_read.append(name)
+        if b"\0" not in data:       # a text that only starts like one of them is still a text
+            yield from decoded(data)
+        return
+    is_zip = data.startswith(ZIP_START) or suffix in OFFICE_ZIP
+    is_gzip = data.startswith(b"\x1f\x8b")
+    is_tar = data[257:262] == b"ustar"
+    if not (is_zip or is_gzip or is_tar):
+        for text in decoded(data):
+            yield text
+            if text.lstrip("\ufeff \t\r\n").startswith("<"):
+                yield html.unescape(text)
+                yield without_markup(text)
+        return
+    if nesting >= MAX_NESTING:
+        raise LimitReached(f"more than {MAX_NESTING} archives inside each other")
+
+    def read(stream) -> bytes:
+        content = stream.read(budget[0] + 1)
+        budget[0] -= len(content)
+        if budget[0] < 0:
+            raise LimitReached(f"more than {MAX_BYTES // 1024 // 1024} MB once decompressed")
+        return content
+
+    def count() -> None:
+        budget[1] -= 1
+        if budget[1] < 0:
+            raise LimitReached(f"more than {MAX_MEMBERS} files inside")
+
+    if is_zip:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            yield from decoded(z.comment)
+            for info in z.infolist():
+                count()
+                yield info.filename
+                yield from decoded(info.comment)
+                if not info.is_dir():
+                    with z.open(info) as stream:
+                        content = read(stream)
+                    yield from texts(info.filename, content, not_read, budget, nesting + 1)
+    elif is_gzip:
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+            content = read(stream)
+        yield from texts(name.removesuffix(".gz"), content, not_read, budget, nesting + 1)
+    else:
+        with tarfile.open(fileobj=io.BytesIO(data)) as t:
+            for info in t:
+                count()
+                yield info.name
+                stream = t.extractfile(info) if info.isfile() else None
+                if stream:
+                    yield from texts(info.name, read(stream), not_read, budget, nesting + 1)
 
 
 def masked(filename: str, denylist) -> str:
     """The path as it may be shown: a term inside a file name is replaced, so the log never carries it."""
+    filename = unicodedata.normalize("NFC", filename)
     for lineno, term in denylist:
         filename = term.mask(filename, f"<term {lineno}>")
     return filename
@@ -151,31 +269,37 @@ def main(argv=None):
         if not path.is_file():
             skipped.append(filename)
             continue
-        name = filename.replace("\\", "/").lower()
+        name = folded(filename.replace("\\", "/"))
         for lineno, term in denylist:
             if term.found_in(name):
                 print(f"BLOCKED: a term (line {lineno} of the list) is in the name/path {masked(filename, denylist)}")
                 found = True
-        if path.suffix.lower() in NOT_READABLE_FORMATS:
-            name_only.append(filename)
-            continue
+        parts, matches = [], set()
         try:
-            text = file_text(path).lower()
-        except (OSError, zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError) as exc:
+            for text in texts(path.name, path.read_bytes(), parts, [MAX_BYTES, MAX_MEMBERS]):
+                lower = folded(text)
+                matches.update(lineno for lineno, term in denylist if lineno not in matches and term.found_in(lower))
+        except LimitReached as exc:
+            unverified.append((filename, f"NOT INSPECTED to the end: {exc}"))
+        except (OSError, zipfile.BadZipFile, tarfile.TarError, zlib.error, EOFError, RuntimeError, NotImplementedError,
+                ValueError) as exc:
             # not read, not clean: said apart from a match, and it fails the check
             unverified.append((filename, type(exc).__name__))
-            continue
-        checked += 1
-        for lineno, term in denylist:
-            if term.found_in(text):
-                print(f"BLOCKED: a term (line {lineno} of the list) found in {masked(filename, denylist)}")
-                found = True
+        else:
+            if parts:
+                inside = [p for p in parts if p != path.name]
+                name_only.append((filename, inside))
+            checked += parts != [path.name]
+        for lineno in sorted(matches):
+            print(f"BLOCKED: a term (line {lineno} of the list) found in {masked(filename, denylist)}")
+            found = True
 
     for filename, why in unverified:
         print(f"NOT VERIFIED: {masked(filename, denylist)} could not be read ({why}); its content was NOT checked", file=sys.stderr)
-    for filename in name_only:
-        print(f"content NOT inspected: {masked(filename, denylist)} (format this check cannot read; its name was checked)",
-              file=sys.stderr)
+    for filename, inside in name_only:
+        what = f"{masked(filename, denylist)}{' > ' + masked(', '.join(inside[:5]), denylist) if inside else ''}"
+        more = f" and {len(inside) - 5} more" if len(inside) > 5 else ""
+        print(f"content NOT inspected: {what}{more} (format this check cannot read; its name was checked)", file=sys.stderr)
     for filename in skipped:
         print(f"skipped: {masked(filename, denylist)} is not a regular file (deleted, a link or a folder)", file=sys.stderr)
 

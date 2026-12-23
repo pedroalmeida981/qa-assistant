@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 import re
+import traceback
 import types
 from urllib.parse import urlsplit
 
@@ -30,6 +31,10 @@ class CheckUsageError(ValueError):
 
 class CheckUnreachable(RuntimeError):
     """Exit 3: the CDP endpoint cannot be reached or no tab matches."""
+
+
+class CheckFailed(RuntimeError):
+    """Exit 4: the check started and could not be completed."""
 
 
 def validate_cdp(url: str) -> str:
@@ -67,7 +72,7 @@ def run_check(cdp: str, page_url: str, label: str, checks: list[str], output: st
               redact_env: list[str] | None = None, connect=None) -> dict:
     """Audit the matching page; returns the result dict (also written as check.json / check.md)."""
     from ..modules.accessibility.module import MODULE as ACCESSIBILITY
-    from .runner import RunContext, _logger, _redact
+    from .runner import RunContext, _logger, _redact, close_log
 
     validate_cdp(cdp)
     try:
@@ -81,7 +86,8 @@ def run_check(cdp: str, page_url: str, label: str, checks: list[str], output: st
     acc["keyboard"] = {**(acc.get("keyboard") or {}), "enabled": "keyboard" in checks}
     acc["reflow"] = {**(acc.get("reflow") or {}), "enabled": "reflow" in checks}
     env = os.environ
-    secrets = {name: env[name] for name in (redact_env or []) if env.get(name)}
+    redactor = Redactor({name: env[name] for name in (redact_env or []) if env.get(name)})
+    unset = [name for name in (redact_env or []) if not env.get(name)]
 
     from playwright.sync_api import Error as PWError
     from playwright.sync_api import sync_playwright
@@ -98,26 +104,34 @@ def run_check(cdp: str, page_url: str, label: str, checks: list[str], output: st
             open_urls = [p.url for c in browser.contexts for p in c.pages]
             raise CheckUnreachable(f"no open tab matches {page_url!r} (open: {len(open_urls)} tab(s))")
         run = RunFolder(output, now=started, name=f"check_{_slug(label, 40)}_{started:%Y-%m-%d_%H%M%S}")
-        log = _logger(run)
+        run.redact = redactor.text
+        log = _logger(run, redactor)
         ctx = RunContext(cfg, run, log)
         url = page.url
-        frames = max(0, len(page.frames) - 1)
-        info = types.SimpleNamespace(url=url, final_url=url, iframes=frames)
-        ACCESSIBILITY.on_page(page, info, ctx)
+        try:
+            frames = max(0, len(page.frames) - 1)
+            info = types.SimpleNamespace(url=url, final_url=url, iframes=frames)
+            ACCESSIBILITY.on_page(page, info, ctx)
+        except Exception as e:
+            log.error("the check stopped:\n%s", traceback.format_exc())
+            first = str(e).splitlines()[0] if str(e) else ""
+            raise CheckFailed(redactor.text(f"could not be completed: {type(e).__name__}: {first}")
+                              + f" (details: {os.path.join(run.path, 'logs', 'run.log')})") from e
+        finally:
+            close_log(log)
+        if unset:
+            ctx.notes.append(f"--redact-env: {', '.join(unset)} not set, so nothing was redacted for it")
         if "keyboard" in checks:
             ctx.notes.append("keyboard: the check pressed Tab on the page, then put the focus and the scroll back "
                              "where the test left them")
-        for h in list(log.handlers):
-            h.close()
-            log.removeHandler(h)
     finally:
         pw.stop()           # disconnects; the test's browser, contexts and pages stay as they were
-    if secrets:
-        _redact(ctx, None, Redactor(secrets))
+    if redactor.values:
+        _redact(ctx, None, redactor)
     findings = sorted(ctx.findings, key=sort_key)
     assign_ids(findings, {"accessibility": ACCESSIBILITY.id_prefix})
     result = {"tool": {"name": "qa-audit", "version": __version__, "command": "check"}, "label": label,
-              "url": Redactor(secrets).text(url), "checks": checks, "started_at": started.isoformat(timespec="seconds"),
+              "url": redactor.url(url), "checks": checks, "started_at": started.isoformat(timespec="seconds"),
               "summary": summarize(findings, ctx.tally), "findings": [f.to_dict() for f in findings],
               "notes": ctx.notes, "disclaimer": ACCESSIBILITY.disclaimer, "manual_checks": ACCESSIBILITY.manual_checks,
               "run_folder": run.path}
@@ -125,19 +139,24 @@ def run_check(cdp: str, page_url: str, label: str, checks: list[str], output: st
     return result
 
 
+def rules_not_run(result: dict) -> bool:
+    return any(f.get("check") == "axe-not-run" for f in result["findings"])
+
+
 def exit_code(result: dict, fail_on: str) -> int:
     if fail_on == "none":
         return 0
     from .findings import severity_rank
     limit = severity_rank(fail_on)
-    return 1 if any(f["status"] == "problem" and severity_rank(f["severity"]) <= limit
-                    for f in result["findings"]) else 0
+    if any(f["status"] == "problem" and severity_rank(f["severity"]) <= limit for f in result["findings"]):
+        return 1
+    return 4 if rules_not_run(result) else 0
 
 
 def _write(result: dict, folder: str) -> None:
+    from ..reports import write_text
     from ..reports.md_report import esc
-    with open(os.path.join(folder, "check.json"), "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2, default=str)
+    write_text(os.path.join(folder, "check.json"), json.dumps(result, ensure_ascii=False, indent=2, default=str))
     st = result["summary"]["by_status"]
     lines = [f"# QA audit check: {esc(result['label'])}", "", f"- **Page:** {esc(result['url'])}",
              f"- **Checks:** {', '.join(result['checks'])}", f"- **Date:** {esc(result['started_at'])}",
@@ -149,5 +168,4 @@ def _write(result: dict, folder: str) -> None:
                   f"- **Observed:** {esc(f['actual'])}", f"- **References:** {esc(', '.join(f['references']))}", ""]
     if result["notes"]:
         lines += ["## Notes", ""] + [f"- {esc(n)}" for n in result["notes"]]
-    with open(os.path.join(folder, "check.md"), "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
+    write_text(os.path.join(folder, "check.md"), "\n".join(lines) + "\n")

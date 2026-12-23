@@ -37,4 +37,5 @@ its exact value, the Parent, Assigned To empty, the checks and notices (a QA acc
 reviewed video only when the captures cannot show the occurrence) and the comment as separate operations, and
 payload_sha256 and patch_sha256. A preview with ready false is not proposed for approval. Create only with the hashes
 the QA approved; a field, its mapping or the parent that changed since gives other hashes: preview again and ask
-again. Attachments and the comment follow with their own approvals.
+again. Attachments and the comment follow with their own approvals; attach with the `sha256`
+the preview showed as `file_sha256`, so a file changed since the approval is refused.

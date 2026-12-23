@@ -6,6 +6,7 @@ import os
 import re
 import time
 
+from ...browser.discovery import NOT_A_PAGE
 from ...browser.session import origin
 from ...core.findings import Evidence, Finding
 from ...core.module import AuditModule
@@ -66,13 +67,16 @@ class Functional(AuditModule):
         for key in ("max_link_checks",):
             if not isinstance(cfg.get(key, 0), int) or cfg.get(key, 0) < 0:
                 problems.append(f"modules.functional.{key} must be an integer >= 0")
-        for i, form in enumerate(cfg.get("forms") or []):
+        forms = cfg.get("forms") or []
+        if not isinstance(forms, list):
+            return [*problems, "modules.functional.forms must be a list"]
+        for i, form in enumerate(forms):
             where = f"modules.functional.forms[{i}]"
             if not isinstance(form, dict) or not form.get("page") or not form.get("selector"):
                 problems.append(f"{where}: needs page (URL regular expression) and selector")
                 continue
             try:
-                re.compile(form["page"])
+                re.compile(str(form["page"]))
             except re.error as e:
                 problems.append(f"{where}.page: invalid regular expression: {e}")
             for key in ("fields", "fields_env"):
@@ -127,13 +131,17 @@ class Functional(AuditModule):
                     external.setdefault(link, []).append(src)
         visited = {p.url: p for p in crawl.pages}
         never = {s["url"] for s in crawl.skipped if NEVER_REQUEST.match(s["reason"])}
-        broken: dict[str, list] = {}
+
+        def broken(check: str, url: str, status, error: str, sources: list[str]) -> None:
+            what = f"HTTP {status}" if status else error
+            self._hit(st, check, sources[0], [f"{url}: {what}; linked from {', '.join(sources[:3])}"])
+            for page in sources[1:]:              # affected too, without repeating the link
+                self._hit(st, check, page, [])
 
         def judge(url: str, status, error: str = ""):
             check = checks.link_status_check(status) or ("broken-link" if error else None)
             if check:
-                what = f"HTTP {status}" if status else error
-                broken.setdefault(check, []).append(f"{url}: {what}; linked from {', '.join(referrers[url][:3])}")
+                broken(check, url, status, error, referrers[url])
             else:
                 ctx.passed(self.name)
 
@@ -146,7 +154,10 @@ class Functional(AuditModule):
                 continue                                    # reported above as error-status-served
             if url in visited:
                 p = visited[url]
-                judge(url, p.status, "" if p.status else p.error)
+                if p.status is None and p.error == NOT_A_PAGE:
+                    judge(url, *self._probe(url, ctx))       # the browser gave no status: ask for it
+                else:
+                    judge(url, p.status, "" if p.status else p.error)
                 if len(p.redirects) >= 3:
                     self._hit(st, "redirect-chain", url, [" -> ".join([*p.redirects, p.final_url])])
         # links the crawl did not visit (depth, max pages, non-HTML): HEAD, or GET when HEAD is refused
@@ -156,8 +167,7 @@ class Functional(AuditModule):
         for i, url in enumerate(pending[:limit]):
             if i and delay:
                 time.sleep(delay)
-            status, error = self._probe(url, ctx)
-            judge(url, status, error)
+            judge(url, *self._probe(url, ctx))
         if len(pending) > limit:
             ctx.notes.append(f"functional: {len(pending) - limit} same-origin link(s) not checked "
                              f"(max_link_checks {limit})")
@@ -165,20 +175,23 @@ class Functional(AuditModule):
             for i, url in enumerate(list(external)[:limit]):
                 if i and delay:
                     time.sleep(delay)
-                status, error = self._probe(url, ctx)
+                status, error = self._probe(url, ctx, external=True)
                 if (status and status >= 400) or error:
-                    broken.setdefault("broken-external-link", []).append(
-                        f"{url}: {f'HTTP {status}' if status else error}; linked from {', '.join(external[url][:3])}")
-        for check, items in broken.items():
-            first_ref = items[0].rsplit("linked from ", 1)[-1].split(",")[0]
-            self._hit(st, check, first_ref, items)
+                    broken("broken-external-link", url, status, error, external[url])
 
-    def _probe(self, url: str, ctx) -> tuple[int | None, str]:
-        req, timeout = ctx.session.request(), ctx.cfg["browser"]["timeout_ms"]
+    def _probe(self, url: str, ctx, external: bool = False) -> tuple[int | None, str]:
+        """(HTTP status, error) of a link. A link of the site is followed only inside its origin: one that redirects
+        elsewhere works, and the other site is not requested (§8)."""
+        def ask(method: str):
+            if external:
+                return ctx.session.request().fetch(url, method=method, max_redirects=5,
+                                                   timeout=ctx.cfg["browser"]["timeout_ms"])
+            return ctx.session.get_on_origin(url, method=method, max_redirects=5)[0]
+
         try:
-            resp = req.head(url, max_redirects=5, timeout=timeout)
-            if resp.status in (405, 501):
-                resp = req.get(url, max_redirects=5, timeout=timeout)
+            resp = ask("HEAD")
+            if resp.status >= 400:          # many servers refuse HEAD, with any of these codes: GET decides
+                resp = ask("GET")
             return resp.status, ""
         except Exception as e:  # noqa: BLE001 - a network error on a same-origin link is a finding
             return None, (str(e).splitlines()[0] if str(e) else type(e).__name__)[:200]

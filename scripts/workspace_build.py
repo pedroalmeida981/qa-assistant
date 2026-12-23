@@ -28,18 +28,28 @@ failed (not found, network)
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 
+import yaml
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import workspace_git as wg
 from apk_manifest import ManifestError, read_manifest
-from common import OutsideWorkspace, read_project, sha256_file, workspace_path
+from common import (
+    OutsideWorkspace,
+    ProjectError,
+    atomic_write,
+    read_project,
+    sha256_file,
+    workspace_path,
+)
 from common import gh as common_gh
 from setup_emulator import PROD
 
@@ -82,7 +92,7 @@ def gh_ok(*args: str) -> str:
 def mobile_of(workspace: str) -> dict:
     try:
         m = read_project(workspace).get("mobile") or {}
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ProjectError) as e:
         raise UsageError(str(e)) from None
     if not isinstance(m, dict) or not m.get("app_id"):
         raise UsageError("mobile.app_id missing in project.yaml (the app under test, e.g. com.demoshop.app)")
@@ -128,12 +138,24 @@ def release_sha(slug: str, tag: str) -> str | None | bool:
 
 # --- project.yaml: one line rewritten, the comments kept -----------------------------------------------------------
 
+def written_build(text: str) -> dict:
+    """mobile.build as a reader of this text sees it; {} when the text is not YAML or has none."""
+    try:
+        build = yaml.safe_load(text)["mobile"]["build"]
+    except (yaml.YAMLError, KeyError, TypeError):
+        return {}
+    return build if isinstance(build, dict) else {}
+
+
 def set_build(workspace: str, source: str, sha256: str, version: str) -> None:
-    """mobile.build becomes a one-line map; the rest of project.yaml is untouched. Checked by reading it back."""
+    """mobile.build becomes a one-line map; the rest of project.yaml is untouched, its line ends
+    and its byte order mark included. Parsed before it is written, so a layout this cannot edit leaves the file as it
+    was."""
     path = os.path.join(workspace, "project.yaml")
-    with open(path, encoding="utf-8-sig") as f:
-        original = f.read()
-    lines = original.split("\n")
+    with open(path, "rb") as f:
+        original = f.read().decode("utf-8")
+    eol = "\r\n" if "\r\n" in original else "\n"
+    lines = original.replace("\r\n", "\n").split("\n")
     start = next((i for i, ln in enumerate(lines) if re.match(r"^mobile:\s*(#.*)?$", ln)), None)
     if start is None:
         raise UsageError("project.yaml has no block `mobile:` (a map, one key per line) to record the build in")
@@ -141,7 +163,9 @@ def set_build(workspace: str, source: str, sha256: str, version: str) -> None:
                 and not lines[i].startswith("#")), len(lines))
     child = next((ln for ln in lines[start + 1:end] if ln.strip() and not ln.lstrip().startswith("#")), None)
     indent = (child[:len(child) - len(child.lstrip())] if child else "  ")
-    value = f'{indent}build: {{source: "{source}", sha256: "{sha256}", version: "{version}"}}'
+    build = {"source": source, "sha256": sha256, "version": version}
+    line = "build: {" + ", ".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in build.items()) + "}"
+    value = indent + line
     at = next((i for i in range(start + 1, end) if re.match(rf"^{indent}build:", lines[i])), None)
     if at is None:
         lines.insert(start + 1, value)
@@ -152,14 +176,11 @@ def set_build(workspace: str, source: str, sha256: str, version: str) -> None:
         while stop > at + 1 and not lines[stop - 1].strip():
             stop -= 1
         lines[at:stop] = [value]
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines))
-    build = (read_project(workspace).get("mobile") or {}).get("build") or {}
-    if (build.get("source"), build.get("sha256"), build.get("version")) != (source, sha256, version):
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(original)
-        raise UsageError("mobile.build could not be written safely (unusual layout of project.yaml): restored; set "
-                         f'it by hand: build: {{source: "{source}", sha256: "{sha256}", version: "{version}"}}')
+    text = eol.join(lines)
+    if written_build(text.removeprefix("\ufeff")) != build:
+        raise UsageError("mobile.build could not be written safely (unusual layout of project.yaml): nothing changed; "
+                         f"set it by hand: {line}")
+    atomic_write(path, text)
 
 
 # --- publish ----------------------------------------------------------------------------------------------------
@@ -192,11 +213,15 @@ def cmd_publish(workspace: str, a) -> int:
                       "(technique-mobile.md §3); --allow-prod only with the user's explicit approval")
     digest = sha256_file(a.apk)
     tag = tag_for(manifest)
-    version = f"{manifest['version_name']} ({manifest['version_code']})"
+    # the same form `workspace_ci.py build-check` gives the APK it installs: the two are compared as text
+    version = f"{manifest['version_name'] or '?'} ({manifest['version_code']})"
     slug = repository(workspace)
     print(f"apk: {manifest['package']} {version}, minSdk {manifest['min_sdk']}, targetSdk {manifest['target_sdk']}")
     print(f"sha256: {digest}")
     print(f"release: {tag} in {slug}")
+    if not manifest["version_name"]:
+        print("warning: the APK's manifest has no versionName: the build is recorded as "
+              f"{version}; ask the team for a build with a version when results must name it")
     check_private(workspace, slug, a.i_confirm_private)
     existing = release_sha(slug, tag)
     if existing is False:

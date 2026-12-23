@@ -79,9 +79,10 @@ marked as QA text, and every transcription is compared with its source before de
   that changed, was removed from its file or moved is named with the scenarios that cite it, and those scenarios are
   reviewed before the plan is reused (the text is shown word for word when short, by file, rule id and revision when
   long: rules.md §17). What could not be verified (a source that cannot be read, a file or rule that cannot be read,
-  a reference without the text or hash of the version the plan used) leaves those scenarios **pending review**, never
+  a reference without the text or hash of the version the plan used, an entry that is not a reference) leaves those scenarios **pending review**, never
   "unchanged", and the check ends "not concluded". A plan without `spec_refs` is read as before and says there is
-  nothing to compare; a workspace without `specs:` compares nothing. Another kind than `export` (`git`,
+  nothing to compare; a workspace without `specs:` compares nothing; a project.yaml that cannot be read is an error, not
+  a workspace without `specs:`. Another kind than `export` (`git`,
   `artifact`) is not read by the script: compare as above by hand, rule by rule.
 
 ## 6. Behaviour that depends on a background job

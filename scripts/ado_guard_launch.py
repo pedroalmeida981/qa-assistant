@@ -53,32 +53,52 @@ def keychain_read(service: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def read_conf(path: str) -> dict:
+    import common
+    try:
+        return common.read_env(path)
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refused(f"{path} cannot be read as UTF-8 text ({type(e).__name__}): save it again as UTF-8") from None
+
+
 def prepare(workspace: str, environ: dict, keychain=None) -> tuple[list[str], dict, dict]:
     """(argv, environment, facts). The facts say what is set, never a value of a secret."""
     import common
+    from ado_write_guard import ORG, UUID
     ws = os.path.abspath(workspace)
     tools = tools_dir(ws)
-    conf = common.read_env(os.path.join(tools, "ado_guard.conf"))
+    conf = read_conf(os.path.join(tools, "ado_guard.conf"))
     unknown = set(conf) - CONF_KEYS
     if unknown:
         raise Refused(f"ado_guard.conf: unknown key(s) {sorted(unknown)} (known: {sorted(CONF_KEYS)})")
     for key in ("ORG", "PROJECT", "READ_PAT_VAR"):
         if not conf.get(key):
             raise Refused(f"{os.path.join(tools, 'ado_guard.conf')} has no {key}")
+    if not ORG.match(conf["ORG"]):
+        raise Refused(f"{os.path.join(tools, 'ado_guard.conf')}: ORG must be the organisation's name, not an address or a path")
     identity_file = os.path.join(tools, "ado_guard_identity")
     if not os.path.isfile(identity_file):
         raise Refused(f"{identity_file} is missing (the GUID of the confirmed identity; without it the guard does not start)")
-    with open(identity_file, encoding="utf-8") as f:
+    # utf-8-sig: some editors save a mark at the start, which is not part of the GUID; an unreadable byte fails the match
+    with open(identity_file, encoding="utf-8-sig", errors="replace") as f:
         identity = "".join(f.read().split())
-    proj = common.read_project(ws)
-    ident = (proj.get("workspace") or {}).get("id") or os.path.basename(os.path.dirname(ws))
+    if not UUID.match(identity):
+        raise Refused(f"{identity_file} does not hold a GUID: write the stable id of the confirmed identity, not a name")
+    try:
+        proj = common.read_project(ws)
+    except (OSError, common.ProjectError) as e:
+        raise Refused(str(e)) from None
+    section = proj.get("workspace") or {}
+    if not isinstance(section, dict):
+        raise Refused(f"{os.path.join(ws, 'project.yaml')}: workspace must be a map of keys (id, kind, ...)")
+    ident = section.get("id") or os.path.basename(os.path.dirname(ws))
     service = conf.get("KEYCHAIN_SERVICE") or f"{ident}-ado-write-pat"
 
     env = {k: v for k, v in environ.items() if not k.startswith("ADO_GUARD_")}
-    read_pat = common.read_env(os.path.join(ws, ".env")).get(conf["READ_PAT_VAR"], "")
+    read_pat = read_conf(os.path.join(ws, ".env")).get(conf["READ_PAT_VAR"], "")
     if read_pat:
         env["ADO_GUARD_READ_PAT"] = read_pat
-    expiry = common.read_env(os.path.join(tools, "pat_validade.conf"))
+    expiry = read_conf(os.path.join(tools, "pat_validade.conf"))
     for key in ("ADO_GUARD_READ_PAT_EXPIRES", "ADO_GUARD_WRITE_PAT_EXPIRES"):
         if EXPIRY.match(expiry.get(key, "")):
             env[key] = expiry[key]

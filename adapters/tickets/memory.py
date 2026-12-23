@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import glob
+import hashlib
 import json
 import os
 import re
@@ -27,7 +28,15 @@ from adapters.tracker.errors import ConfigError, InvalidInput
 from . import analysis as analysis_mod
 from . import impact as impact_mod
 from . import render
-from .compare import _change, compare_ticket, suggested_situation
+from .collect import BUDGET_REASONS
+from .compare import (
+    READER,
+    _change,
+    compare_ticket,
+    own_key,
+    shared_key,
+    suggested_situation,
+)
 from .model import (
     COMPLETE,
     COMPONENTS,
@@ -82,12 +91,23 @@ def _text(text: str) -> bytes:
     return text.encode("utf-8")
 
 
+class BrokenMemory(InvalidInput, ValueError):
+    """A file of the memory exists and cannot be used (exit 4): what it held is never taken as nothing."""
+
+
 def read_json(path: str):
+    """A file of the memory (always a map), or None when it does not exist."""
     try:
         with open(path, encoding="utf-8-sig") as f:
-            return json.load(f)
+            doc = json.load(f)
     except FileNotFoundError:
         return None
+    except ValueError as e:         # not JSON, or not UTF-8
+        raise BrokenMemory(f"{path} is not valid JSON ({e}), often a git conflict left in it: restore the file from git, "
+                           "or move it out of memory/ to start that reference again") from None
+    if not isinstance(doc, dict):
+        raise BrokenMemory(f"{path} does not hold a map: restore the file from git, or move it out of memory/")
+    return doc
 
 
 def _remove_leftovers(workspace: str) -> None:
@@ -121,7 +141,8 @@ def update_ticket(previous: dict | None, snap: dict, result: dict, check_id: str
         status = snap["coverage"][name]["status"]
         if status == COMPLETE:
             doc["components"][name] = {"status": COMPLETE, "read_at": at, "check": check_id,
-                                       "source_revision": snap.get("source_revision"), "data": snap["components"][name]}
+                                       "source_revision": snap.get("source_revision"), "reader": READER,
+                                       "data": snap["components"][name]}
             doc["partial"].pop(name, None)
         else:
             if name in doc["components"] or status != "unsupported":
@@ -132,9 +153,12 @@ def update_ticket(previous: dict | None, snap: dict, result: dict, check_id: str
     doc["stale"] = stale
     seen = doc["seen_partial_changes"]
     for change in result["changes"]:
-        if change["key"] in seen:
+        # a memory of before 23.12.2026 holds the keys without the ticket
+        known = next((k for k in (change["key"], shared_key(change["component"], change["kind"], change["item"],
+                                                            change["after"])) if k in seen), None)
+        if known:
             change["previously_detected"] = True
-            change["detected_at"] = seen[change["key"]]
+            change["detected_at"] = seen[known]
         elif change["from_partial"]:
             seen[change["key"]] = at
     return doc
@@ -150,7 +174,15 @@ def _new_check_id(workspace: str, at: datetime) -> str:
 
 
 def _scope_path(workspace: str, source_id: str, name: str) -> str:
-    return safe_path(workspace, "memory", "scopes", f"{slug(source_id)}__{slug(name)}.json")
+    """The scope's own file. Names that slugify alike ("QA A" and "qa-a", or two without any ASCII letter) share the
+    plain file name: the second one gets a hash, so neither is compared with the members of the other."""
+    stem = f"{slug(source_id)}__{slug(name)}"
+    path = safe_path(workspace, "memory", "scopes", f"{stem}.json")
+    stored = read_json(path)
+    if stored is None or (stored.get("source", source_id), stored.get("name", name)) == (source_id, name):
+        return path
+    digest = hashlib.sha256(f"{source_id}|{name}".encode()).hexdigest()[:8]
+    return safe_path(workspace, "memory", "scopes", f"{stem}__{digest}.json")
 
 
 def compare_scope(workspace: str, scope: dict, at: str) -> dict:
@@ -168,13 +200,29 @@ def compare_scope(workspace: str, scope: dict, at: str) -> dict:
         out["comparison"] = "compared"
         members, before = set(scope["ids"]), set(previous["members"])
         out["entered"] = sorted(members - before)
-        out["left"] = sorted(before - members)
+        out["left"] = sorted((before | set(previous.get("left_unread") or [])) - members)
     return out
 
 
-def previous_members(workspace: str, source_id: str, name: str) -> list[str]:
+_ANY_QUERY = object()
+
+
+def _previous(workspace: str, source_id: str, name: str, query, key: str) -> list[str]:
     previous = read_json(_scope_path(workspace, source_id, name)) or {}
-    return list(previous.get("members") or [])
+    if query is not _ANY_QUERY and previous.get("query") != query:
+        return []
+    return list(previous.get(key) or [])
+
+
+def previous_members(workspace: str, source_id: str, name: str, query=_ANY_QUERY) -> list[str]:
+    """The last complete listing. With `query`, only of that same query: who was in another sprint did not leave this
+    one."""
+    return _previous(workspace, source_id, name, query, "members")
+
+
+def left_unread(workspace: str, source_id: str, name: str, query=_ANY_QUERY) -> list[str]:
+    """Who left and was not read then, for lack of budget: still to be reported."""
+    return _previous(workspace, source_id, name, query, "left_unread")
 
 
 def _scope_changes(ticket: dict, scope: dict, at: str) -> None:
@@ -188,7 +236,8 @@ def _scope_changes(ticket: dict, scope: dict, at: str) -> None:
         after, kind = f"entered {scope['name']}", "entered-scope"
     else:
         return
-    ticket["changes"].append(_change("scope", kind, scope["name"], None, after, "scope", at, ticket["url"]))
+    change = _change("scope", kind, scope["name"], None, after, "scope", at, ticket["url"])
+    ticket["changes"].append({**change, "key": own_key(ticket["key"], change)})
     if ticket["conclusion"] in ("no-changes", "not-concluded"):
         ticket["conclusion"] = "changes"
 
@@ -212,6 +261,7 @@ def record_check(workspace: str, request: dict, entries: list[dict], omitted: li
     safe_path(workspace, "memory", "tickets", "x")
     safe_path(workspace, "memory", "scopes", "x")
     safe_path(workspace, "context.md")
+    _read_context(workspace)
     _remove_leftovers(workspace)
     stamp = at.isoformat(timespec="seconds")
     entries_by_id = {e["snapshot"]["ref"]["id"]: e for e in entries}
@@ -237,10 +287,11 @@ def record_check(workspace: str, request: dict, entries: list[dict], omitted: li
             _scope_changes(ticket, scope_view, stamp)
             key = f"{scope_view['source']}/{scope_view['name']}"
             if scope_view["comparison"] != "not_compared":
-                member = ticket["ref"]["id"] not in scope_view["left"]
-                prior = doc["scopes"].get(key) or {}
-                doc["scopes"][key] = ({"member": True, "since": prior.get("since") if prior.get("member") else stamp}
-                                      if member else {"member": False, "left_at": prior.get("left_at") or stamp})
+                tid, prior = ticket["ref"]["id"], doc["scopes"].get(key) or {}
+                if tid in scope["ids"]:
+                    doc["scopes"][key] = {"member": True, "since": prior.get("since") if prior.get("member") else stamp}
+                elif prior or tid in scope_view["left"]:       # brought by the expansion alone: it was never a member
+                    doc["scopes"][key] = {"member": False, "left_at": prior.get("left_at") or stamp}
         relevant = {c["impact"] for c in ticket["changes"]} & set(SEARCH_IMPACTS)
         if relevant:
             references = impact_mod.find_references(workspace, ticket["ref"]["id"], snap["url"])
@@ -253,7 +304,7 @@ def record_check(workspace: str, request: dict, entries: list[dict], omitted: li
     def incomplete(t):
         return any(v["status"] != COMPLETE for k, v in t["coverage"].items() if k in COMPONENTS)
 
-    budget = [o for o in omitted if o["reason"] in ("max-items", "not-provided")]
+    budget = [o for o in omitted if o["reason"] in BUDGET_REASONS]
     # a source can answer the fields in part (Linear: data with errors): something was read, the check is partial
     any_read = any(t["coverage"]["fields"]["status"] in (COMPLETE, PARTIAL) for t in tickets)
     if not any_read:
@@ -300,7 +351,9 @@ def record_check(workspace: str, request: dict, entries: list[dict], omitted: li
     if scope and scope["status"] == COMPLETE:
         write_atomic(_scope_path(workspace, scope["source"], scope["name"]),
                      _dump({"name": scope["name"], "source": scope["source"], "query": scope.get("query"),
-                            "members": sorted(scope["ids"]), "at": stamp, "check": check_id}))
+                            "members": sorted(scope["ids"]), "at": stamp, "check": check_id,
+                            "left_unread": sorted(set(scope_view["left"]) & {
+                                o["id"] for o in omitted if o["reason"] == "max-items"})}))
     update_context(workspace)
     return check, path, _code(outcome)
 
@@ -413,7 +466,10 @@ def current_state(workspace: str) -> dict:
         for t in (with_tickets.get(key) or {}).get("tickets", []):
             if t.get("role") != "root" or t["key"] in tickets:
                 continue
-            doc = read_json(ticket_path(workspace, t["ref"])) or {}
+            try:
+                doc = read_json(ticket_path(workspace, t["ref"])) or {}
+            except BrokenMemory:        # one broken file does not stop the block of the others, and is said there
+                doc = {"stale": ["memory file not readable"]}
             analysis = doc.get("analysis") or {}
             situation = analysis.get("qa_situation") or {}
             rid = t["ref"]["id"]
@@ -443,22 +499,42 @@ def current_state(workspace: str) -> dict:
             "actions": actions}
 
 
+def _read_context(workspace: str) -> str:
+    """context.md as text ("" when there is none). Checked before the first write: its other bytes are the user's."""
+    path = safe_path(workspace, "context.md")
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8")
+    except FileNotFoundError:
+        return ""
+    except UnicodeDecodeError as e:
+        raise InvalidInput(f"{path} is not UTF-8 text (byte {e.start}): save it as UTF-8 and repeat; nothing was "
+                           "recorded") from None
+
+
+def _block_span(text: str) -> tuple[int, int] | None:
+    """Where the managed block is: an end marker and the nearest start marker before it. A marker without its pair is
+    ordinary text of the user's."""
+    end = text.find(BLOCK_END)
+    while end >= 0:
+        start = text.rfind(BLOCK_START, 0, end)
+        if start >= 0:
+            return start, end + len(BLOCK_END)
+        end = text.find(BLOCK_END, end + 1)
+    return None
+
+
 def update_context(workspace: str) -> str:
     """Only the block between the markers changes: every other byte of context.md stays, line endings included. The
     block comes from the memory, never from the check at hand, so an old analysis cannot rewind it."""
     path = safe_path(workspace, "context.md")
-    try:
-        with open(path, "rb") as f:
-            raw = f.read()
-    except FileNotFoundError:
-        raw = b""
-    text = raw.decode("utf-8")
+    text = _read_context(workspace)
     newline = "\r\n" if "\r\n" in text else "\n"
     body = render.context_block(current_state(workspace)).replace("\n", newline)
     block = f"{BLOCK_START}{newline}{BLOCK_TITLE}{newline}{newline}{body}{newline}{BLOCK_END}"
-    if BLOCK_START in text and BLOCK_END in text:
-        start, end = text.index(BLOCK_START), text.index(BLOCK_END) + len(BLOCK_END)
-        new = text[:start] + block + text[end:]
+    span = _block_span(text)
+    if span:
+        new = text[:span[0]] + block + text[span[1]:]
     elif not text:
         new = f"# Session context{newline}{newline}{block}{newline}"
     else:
@@ -498,6 +574,7 @@ def record_analysis(workspace: str, check_id: str, doc: dict, now: datetime | No
     check = read_json(safe_path(workspace, "memory", "checks", f"{check_id}.json"))
     if check is None:
         raise InvalidInput(f"check {check_id} not found in memory/checks/")
+    _read_context(workspace)
     by_key = {t["key"]: t for t in check["tickets"]}
     bare: dict[str, list] = {}
     for t in check["tickets"]:
@@ -509,6 +586,14 @@ def record_analysis(workspace: str, check_id: str, doc: dict, now: datetime | No
     prompt = doc.get("verification_prompt")
     if prompt:
         doc = {**doc, "verification_prompt": {**prompt, "readiness": analysis_mod.readiness(prompt)}}
+    ticket_docs = {}
+    for tid in doc["tickets"]:          # before the first write
+        ticket = by_key.get(tid) or bare[tid][0]
+        ref = ticket["ref"]
+        ticket_docs[ticket["key"]] = read_json(ticket_path(workspace, ref))
+        if ticket_docs[ticket["key"]] is None:
+            raise InvalidInput(f"{ticket_path(workspace, ref)} is missing, so the analysis of {tid} has nowhere to go: "
+                               "restore it from git, or run collect again and record the analysis of the new check")
     path, md_path, new = _analysis_files(workspace, check_id, doc)
     if new:
         analyzed_at = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
@@ -520,7 +605,7 @@ def record_analysis(workspace: str, check_id: str, doc: dict, now: datetime | No
     ref = {"id": check_id, "at": check["at"]}
     for tid, entry in doc["tickets"].items():
         ticket = by_key.get(tid) or bare[tid][0]
-        ticket_doc = read_json(ticket_path(workspace, ticket["ref"]))
+        ticket_doc = ticket_docs[ticket["key"]]
         merged = analysis_mod.merge(ticket_doc.get("analysis"), entry, ref, os.path.basename(path), meta["analyzed_at"],
                                     lambda r: check_order(r["at"], r["id"]))
         if merged != ticket_doc.get("analysis"):

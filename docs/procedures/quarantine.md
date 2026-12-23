@@ -55,7 +55,8 @@ bug and its link, the reason, the scope and the exit condition. The plan's revie
 
 `scope --plan` checks the plan file: a covered case in `cases:` without `retest:`, or an `excluded:` case not covered by an
 active quarantine of that context, is a problem to fix before running (exit 1). Every other case is planned as usual: the
-quarantine never reduces the coverage of what it does not cover.
+quarantine never reduces the coverage of what it does not cover. A case under two active quarantines (two bugs) is decided
+once: the plan names either of them.
 
 ## 4. Running (`/run-tests`)
 
@@ -68,7 +69,8 @@ quarantine never reduces the coverage of what it does not cover.
   in the plan (`retest:`), and for a case of an `excluded:` list whose quarantine no longer holds there (the plan is out
   of date: another build, platform, environment, or the quarantine was lifted). `run_log.py progress` names a plan to
   revalidate before the next case. It also refuses the first result of a batch whose own plan (`batches/<name>.yaml`) has
-  `excluded:`, `retest:` or `approval:` while the run log does not record that plan (`run_log.py plan` first), so the
+  `excluded:`, `retest:` or `approval:` while the run log does not record that plan (`run_log.py plan` first), or whose own
+  plan cannot be read (not UTF-8, not valid YAML), so the
   cases left out show from the first `progress`; `batches/<name>.yaml` and `batches/batch_<name>.yaml` that both carry
   decisions are refused as ambiguous (by `add`, `plan` and the CI) until the QA keeps one. In the CI, the step
   «Resolve the batch» (`workspace_ci.py batch`) checks the plan with the run's platform, build and environment before

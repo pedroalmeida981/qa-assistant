@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "scripts"), os.path.dirname(os.path.abspath(__file__))]
 
 from jira_fake import FakeJiraXray, jql_match, parse_multipart
-from tracker_kit import ENV, PROJECT, Workspace
+from tracker_kit import ENV, PROJECT, Workspace, every_fault
 
 from adapters.jira import fields as F
 from adapters.jira.adf import from_adf, to_adf
@@ -357,6 +357,121 @@ class Apply(Base):
         self.assertNotIn("xray-token", self.out)
 
 
+    def configure(self, **results):
+        jira = copy.deepcopy(JIRA)
+        jira["results"].update(results)
+        self.ws.project({**PROJECT, "jira": jira})
+
+    def test_only_text_and_images_are_ever_uploaded(self):
+        """A .har, a .zip or a .pdf has cookies and tokens nobody can redact: it never goes, whatever the policy."""
+        names = ("network.har", "trace.zip", "report.pdf", "notes", "page.HTML", "steps.csv", "cart.PNG", "run.webm")
+        for name in names:
+            self.ws.file(f"evidence/20260928/{name}", f"token {ENV['DS_JIRA_TOKEN']}")
+        for policy, wanted in (("text", ["page.HTML", "steps.csv"]),
+                               ("text+screenshot", ["page.HTML", "steps.csv", "cart.PNG", "run.webm"])):
+            with self.subTest(policy=policy):
+                jira = copy.deepcopy(JIRA)
+                jira["results"]["attach_evidence"] = True
+                self.ws.project({**PROJECT, "evidence": policy, "jira": jira})
+                path = self.batch([item("DS-2", "Fail", evidence=[f"evidence/20260928/{n}" for n in names])],
+                                  name=f"batch_{len(wanted)}")
+                self.assertEqual(self.run_cli("apply", path), 1, self.out)
+                self.assertIn("network.har: not sent (attach it by hand)", self.out)
+                for name in wanted:                                 # what leaves the computer is shown for approval
+                    self.assertIn(f"attaches evidence/20260928/{name}", self.out)
+                self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+                sent = next(r for r in self.made if r.path.endswith("/multipart"))
+                (test,) = parse_multipart(sent)["results"]["tests"]
+                files = {e["filename"]: base64.b64decode(e["data"]).decode() for e in test["evidence"]}
+                self.assertEqual(list(files), wanted)
+                self.assertEqual({files[n] for n in ("page.HTML", "steps.csv")}, {"token «DS_JIRA_TOKEN»"})
+
+    def test_two_evidence_files_with_one_name_stay_two(self):
+        self.configure(attach_evidence=True)
+        self.ws.file("evidence/20260928/web/console.txt", "web")
+        self.ws.file("evidence/20260928/app/console.txt", "app")
+        path = self.batch([item("DS-2", "Fail", evidence=["evidence/20260928/web/console.txt",
+                                                          "evidence/20260928/app/console.txt",
+                                                          "evidence/20260928/web/console.txt"])])
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        sent = next(r for r in self.made if r.path.endswith("/multipart"))
+        (test,) = parse_multipart(sent)["results"]["tests"]
+        self.assertEqual({e["filename"]: base64.b64decode(e["data"]).decode() for e in test["evidence"]},
+                         {"20260928_web_console.txt": "web", "20260928_app_console.txt": "app"})
+
+    def test_one_transition_per_bug(self):
+        path = self.batch([item("DS-3", "Pass", bug="DS-50", bug_status="Done"),
+                           item("DS-4", "Pass", bug=" DS-50 ", bug_status="Done")])
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        self.assertEqual(len([r for r in self.writes() if r.path.endswith("/transitions")]), 1)
+        rec = self.ws.read_json("tracker/sent/batch_20260928_01.json")
+        self.assertEqual([(w["case"], w["bug"]) for w in rec["writes"] if w["kind"] == "transition"],
+                         [("DS-3", "DS-50"), ("DS-4", "DS-50")])
+        jira = copy.deepcopy(JIRA)
+        jira["bugs"]["statuses"] = ["Done", "In Progress"]
+        self.ws.project({**PROJECT, "jira": jira})
+        path = self.batch([item("DS-3", "Pass", bug="DS-50", bug_status="Done"),
+                           item("DS-4", "Pass", bug="DS-50", bug_status="In Progress")], name="two")
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 2)
+        self.assertIn("DS-50: two different bug_status", self.out)
+        self.assertEqual(self.writes(), [])
+
+    def test_the_comment_of_a_longer_id_is_not_taken_for_this_one(self):
+        path = self.batch([item("DS-1", "Fail", bug="DS-50"), item("DS-12", "Fail", bug="DS-50")])
+        self.fake.new_issue("Test", test_fields(summary="Coupon case 12"), key="DS-12")
+        self.fake.comments["DS-50"] = [{"id": "1", "body": to_adf("qa-batch-batch_20260928_01 · DS-12: Fail · x")}]
+        self.ws.file("tracker/sent/batch_20260928_01.json", self.open_record(path))
+        self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+        self.assertEqual(sorted(from_adf(c["body"])[0].split(" · ")[1] for c in self.fake.comments["DS-50"]),
+                         ["DS-12: Fail", "DS-1: Fail"])
+
+    def open_record(self, path):
+        from adapters.excel.base import batch_hash
+        with open(path, encoding="utf-8") as f:
+            return {"batch_id": "batch_20260928_01", "hash": batch_hash(json.load(f)["results"]), "tracker": "jira",
+                    "complete": False, "writes": []}
+
+    def test_a_create_whose_answer_has_no_key_is_uncertain(self):
+        for route in ("/rest/api/3/issue", "/api/v2/import/execution/multipart"):
+            with self.subTest(route=route):
+                self.fake = seed(FakeJiraXray())
+                name = f"batch_{len(route)}"
+                path = self.batch([item("DS-2", "Fail", new_defect=NEW_DEFECT)], name=name)
+
+                def no_key(req, real=self.fake, route=route):
+                    resp = real(req)
+                    if req.path == route:
+                        resp.body = b"{}"
+                    return resp
+                code = cli.main([self.ws.path, "apply", path, "--yes"], transport=no_key, printer=self.lines.append)
+                self.assertEqual(code, 3, self.lines)
+                rec = self.ws.read_json(f"tracker/sent/{name}.json")
+                self.assertNotIn("None", json.dumps(rec["writes"]))
+                self.assertEqual(self.run_cli("apply", path, "--yes"), 0, self.out)
+                self.assertEqual((len(self.fake.of_type("Bug")), len(self.fake.of_type("Test Execution"))), (2, 1))
+
+    def test_whatever_fails_the_same_command_finishes_it(self):
+        def build():
+            ws = Workspace({**PROJECT, "jira": copy.deepcopy(JIRA)})
+            self.addCleanup(ws.cleanup)
+            ws.batch("batch_f", [item("DS-1", "Pass"), item("DS-2", "Fail", new_defect=NEW_DEFECT),
+                                 item("DS-3", "Fail", bug="DS-50"), item("DS-4", "Pass", bug="DS-50",
+                                                                         bug_status="Done")])
+            return ws, seed(FakeJiraXray())
+
+        def state(ws, fake):
+            rec = ws.read_json("tracker/sent/batch_f.json")
+            return {"bugs": sorted(b["fields"]["summary"] for b in fake.of_type("Bug")),
+                    "bug": fake.by_key("DS-50")["fields"]["status"]["name"],
+                    "executions": [sorted((fake.issues[k]["key"], r["status"]["name"], len(r["defects"]))
+                                          for k, r in e.items()) for e in fake.executions.values()],
+                    "comments": sorted(from_adf(c["body"])[0] for c in fake.comments["DS-50"]),
+                    "links": fake.links, "record": (rec["complete"], rec["read_back"]),
+                    "kinds": sorted({w["kind"] for w in rec["writes"]} - {"transition"}),
+                    "ids": sorted(IdCache(ws.path, "jira").cases)}
+        every_fault(self, build, lambda ws: ["apply", "runs/batch_f.json"], state)
+
+
 class BugSearch(Base):
     def setUp(self):
         super().setUp()
@@ -420,6 +535,29 @@ class ImportExport(Base):
         self.assertIn(("DS-3", "no steps"), flags)
         self.assertIn(("DS-4", "test type Cucumber"), flags)
         self.assertEqual(IdCache(self.ws.path, "jira").get("DS-252")["key"], "DS-252")
+
+    def test_an_import_waits_for_the_other_writer(self):
+        import threading
+        from unittest import mock
+
+        from common import workspace_lock
+        held, release = threading.Event(), threading.Event()
+
+        def other():
+            with workspace_lock(self.ws.path):
+                held.set()
+                release.wait(20)
+        t = threading.Thread(target=other)
+        t.start()
+        try:
+            self.assertTrue(held.wait(10))
+            with mock.patch.dict(os.environ, {"QA_LOCK_WAIT": "0.1"}):
+                self.assertEqual(self.run_cli("import-cases"), 3)
+            self.assertFalse(self.ws.exists("tracker/cases.json"))
+        finally:
+            release.set()
+            t.join()
+        self.assertEqual(self.run_cli("import-cases"), 0)
 
     def test_too_many_is_a_usage_error(self):
         fake = seed(FakeJiraXray(), n_tests=5)
@@ -500,6 +638,34 @@ class ImportExport(Base):
                               i["fields"]["labels"]]), 1)
         self.assertIn("reused, not created again", self.out)
 
+    def test_whatever_fails_the_same_export_finishes_it(self):
+        def build():
+            ws = Workspace({**PROJECT, "jira": copy.deepcopy(JIRA)})
+            self.addCleanup(ws.cleanup)
+            ws.file("new.json", {"cases": [{"id": f"NEW-{n}", "title": f"New case {n}", "preconditions": f"Cart {n}",
+                                            "steps": [{"action": "Open"}]} for n in (1, 2)]})
+            return ws, seed(FakeJiraXray())
+
+        def state(ws, fake):
+            new = [i for i in fake.of_type("Test") if "qa-batch-new" in i["fields"]["labels"]]
+            return {"cases": [(i["fields"]["summary"], from_adf(i["fields"].get("description"))[0]) for i in new],
+                    "plan": sorted(fake.issues[i]["fields"]["summary"] for i in fake.plan_status),
+                    "ids": sorted(IdCache(ws.path, "jira").cases),
+                    "complete": ws.read_json("tracker/sent/new.json")["complete"]}
+        every_fault(self, build, lambda ws: ["export-cases", "new.json"], state)
+
+    def test_a_search_follows_the_token_even_without_is_last(self):
+        def no_flag(req, real=self.fake):
+            resp = real(req)
+            if req.path.startswith("/rest/api/3/search/jql"):
+                doc = resp.json()
+                doc.pop("isLast")
+                resp.body = json.dumps(doc).encode()
+            return resp
+        self.fake.page = 2
+        self.assertEqual(cli.main([self.ws.path, "import-cases"], transport=no_flag, printer=self.lines.append), 0)
+        self.assertEqual(len(self.ws.read_json("tracker/cases.json")["cases"]), 4)
+
     def test_round_trip(self):
         """technique 10.2: import -> export to an empty tracker -> import; the cases are the same (IDs apart)."""
         source = seed(FakeJiraXray(), n_tests=3)
@@ -534,6 +700,25 @@ class Formatting(unittest.TestCase):
             {"type": "paragraph", "content": [{"type": "text", "text": "Ask "},
                                               {"type": "mention", "attrs": {"text": "@QA Demo"}}]}]}
         self.assertEqual(from_adf(doc), ("Setup\n\nAsk @QA Demo", True))
+
+    def test_adf_keeps_what_people_wrote_in_every_node(self):
+        doc = {"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Due "}, {"type": "date", "attrs": {"timestamp": "1790553600000"}},
+                {"type": "text", "text": " "}, {"type": "status", "attrs": {"text": "IN REVIEW", "color": "blue"}},
+                {"type": "text", "text": " see "}, {"type": "inlineCard", "attrs": {"url": "https://example.com/a"}}]},
+            {"type": "blockCard", "attrs": {"url": "https://example.com/b"}},
+            {"type": "embedCard", "attrs": {"url": "https://example.com/c", "layout": "center"}},
+            {"type": "expand", "attrs": {"title": "Details"}, "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Inside"}]}]},
+            {"type": "taskList", "content": [{"type": "taskItem", "content": [
+                {"type": "status", "attrs": {"text": "DONE"}}, {"type": "text", "text": " Pay"}]}]}]}
+        blocks = ["Due 2026-09-28 IN REVIEW see https://example.com/a", "https://example.com/b", "https://example.com/c",
+                  "Details\nInside", "DONE Pay"]
+        self.assertEqual(from_adf(doc), ("\n\n".join(blocks), True))
+        odd = {"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "date", "attrs": {"timestamp": "soon"}}, {"type": "status"}, {"type": "date"}]}]}
+        self.assertEqual(from_adf(odd), ("soon", True))
 
     def test_values_from_the_schema(self):
         self.assertEqual(F.format_value("components", {"type": "array", "items": "component"}, "Checkout, Cart"),

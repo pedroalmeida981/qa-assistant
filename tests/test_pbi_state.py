@@ -187,6 +187,53 @@ class PbiState(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), "{broken")
 
+    def test_a_file_of_another_shape_is_said_never_a_traceback(self):
+        self.run_("start", "1234", "--platform", "android")
+        self.run_("baseline", "1234", "--ticket", "1234=12")
+        good = self.record()
+        path = os.path.join(self.ws, "memory", "pbi", "1234.json")
+        for key, value in (("platforms", None), ("platforms", "android"), ("steps", None), ("steps", ["context"]),
+                           ("steps", {"context": "done"}), ("baseline", ["x"]), ("published", ["x"]), ("open", ["x"]),
+                           ("history", {"a": 1})):
+            doc = {k: v for k, v in {**good, key: value}.items() if v is not None}
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(doc, f)
+            for args in (("show", "1234"), ("mark", "1234", "context", "done", "--ref", "x")):
+                with self.subTest(key=key, value=value, args=args):
+                    code, out = self.run_(*args)
+                    self.assertEqual(code, 2, out)
+                    self.assertIn(key, out)
+                    self.assertIn("nothing was changed", out)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), doc)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(good, f)
+        checks = os.path.join(self.ws, "memory", "checks")
+        os.makedirs(checks)
+        with open(os.path.join(checks, "20261106-214613.json"), "w", encoding="utf-8") as f:
+            f.write("[]")
+        code, out = self.run_("check", "1234", "--ticket", "1234=12", "--check", "20261106-214613")
+        self.assertEqual(code, 2, out)
+        self.assertIn("20261106-214613.json", out)
+
+    def test_a_project_file_that_cannot_be_used_is_a_usage_error(self):
+        self.run_("start", "1234", "--platform", "android")
+        before = self.record()
+        for text in ("a: [b\nc: d", "- a\n"):
+            with open(os.path.join(self.ws, "project.yaml"), "w", encoding="utf-8") as f:
+                f.write(text)
+            for args in (("show", "1234"), ("start", "1234", "--platform", "ios")):
+                code, out = self.run_(*args)
+                self.assertEqual(code, 2, out)
+                self.assertIn("project.yaml", out)
+        self.assertEqual(self.record(), before)
+
+    def test_a_link_that_cannot_be_read_is_a_usage_error(self):
+        self.assertEqual(self.run_("start", "https://[shop/browse/DS-1")[0], 2)
+        with open(os.path.join(self.ws, "project.yaml"), "a", encoding="utf-8") as f:
+            f.write("tickets: {sources: {a: text, b: {url: 'https://[shop'}, c: {url: 'https://shop.example'}}}\n")
+        self.assertEqual(self.run_("start", "https://shop.example/browse/DS-1")[0], 0)
+
     def test_not_a_workspace_is_refused(self):
         with tempfile.TemporaryDirectory() as other:
             out = io.StringIO()
@@ -419,6 +466,32 @@ class OpenItems(unittest.TestCase):
         self.ok("mark", self.PBI, "checkpoint", "pending", "--note", "Android device connected")
         self.assertNotIn("closure", self.record())
         self.assertIn("no longer holds", self.record()["history"][-1]["event"])
+
+    def closed_with_work_open(self):
+        self.test_no_runnable_work_but_real_pending_items_stay_visible()
+        self.ok("baseline", self.PBI, "--ticket", f"{self.PBI}=1")
+        self.ok("mark", self.PBI, "checkpoint", "done", "--ref", "context.md", "--close-with-open", "--decided-by", "QA")
+        self.assertIn("closure", self.record())
+
+    def test_a_step_that_goes_back_opens_a_closed_flow_again(self):
+        for args, code in ((("check", self.PBI, "--ticket", f"{self.PBI}=2", "--reopen"), 1),
+                           (("mark", self.PBI, "report", "pending"), 0),
+                           (("start", self.PBI, "--platform", "web"), 0)):
+            with self.subTest(args=args):
+                if os.path.exists(self.path):
+                    os.remove(self.path)
+                self.closed_with_work_open()
+                self.assertEqual(self.run_(*args)[0], code)
+                doc = self.record()
+                self.assertEqual(doc["steps"]["checkpoint"]["status"], "pending")
+                self.assertNotIn("closure", doc)
+                self.assertTrue(any("no longer holds" in h["event"] for h in doc["history"]))
+                self.assertNotIn("the flow was closed", self.ok("show", self.PBI))
+
+    def test_changing_the_reason_of_a_blocked_step_leaves_the_closing_as_it_is(self):
+        self.closed_with_work_open()
+        self.ok("mark", self.PBI, "run:android", "blocked", "--note", "still no device")
+        self.assertIn("closure", self.record())
 
     def test_nothing_pending_only_when_nothing_is(self):
         self.ios_done()
