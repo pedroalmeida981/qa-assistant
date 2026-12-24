@@ -1,7 +1,7 @@
 # QA Assistant
 
-[![CI](https://github.com/palmeida98/qa-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/palmeida98/qa-assistant/actions/workflows/ci.yml)
-[![qa-audit](https://github.com/palmeida98/qa-assistant/actions/workflows/qa-audit.yml/badge.svg)](https://github.com/palmeida98/qa-assistant/actions/workflows/qa-audit.yml)
+[![CI](https://github.com/pedroalmeida981/qa-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/pedroalmeida981/qa-assistant/actions/workflows/ci.yml)
+[![qa-audit](https://github.com/pedroalmeida981/qa-assistant/actions/workflows/qa-audit.yml/badge.svg)](https://github.com/pedroalmeida981/qa-assistant/actions/workflows/qa-audit.yml)
 
 **An AI-assisted QA workflow where the agent does the repetitive work and a person approves every write.**
 
