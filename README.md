@@ -73,7 +73,7 @@ You need `git` and Python 3.12 or later. Nothing here touches a real system: it 
 temporary copy of a fictional workspace ([`examples/demo`](examples/demo), a shop on public practice sites).
 
 ```bash
-git clone https://github.com/palmeida98/qa-assistant.git && cd qa-assistant
+git clone https://github.com/pedroalmeida981/qa-assistant.git && cd qa-assistant
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 
