@@ -265,7 +265,7 @@ python -m unittest discover -s tests
 
 ## Author and licence
 
-Designed and built by [Pedro Almeida](https://github.com/palmeida98), with Claude Code as the coding agent.
+Designed and built by [Pedro Almeida](https://github.com/pedroalmeida981), with Claude Code as the coding agent.
 
 Proprietary: publicly viewable for demonstration, not open source ([LICENSE](LICENSE)). Real projects, credentials,
 evidence and results live in private workspaces, never in this repository.
