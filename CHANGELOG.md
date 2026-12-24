@@ -5,6 +5,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions of th
 
 ## Unreleased
 
+### Changed (documentation, 2026-12-24)
+- The repository is public again, at `pedroalmeida981/qa-assistant`: the texts that called it private are corrected.
+- The `qa-apply` template takes the framework from `pedroalmeida981/qa-assistant` when the `QA_ASSISTANT_REPOSITORY` variable is
+  not set. Copies already installed in a workspace do not change; `workspace_ci.py check` reports them as different from the
+  template until the next `install`. `qa-mobile` still needs the `QA_ASSISTANT_TOKEN` secret.
+
 ### Changed (documentation, 2026-12-23)
 - `README.md` rewritten as a showcase of the whole project: the problem and its rules, diagrams, a demo with its real output, the
   nine skills, `qa-audit` with a report image (`docs/assets/`), and what is and is not verified.

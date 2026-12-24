@@ -1,7 +1,7 @@
 # The framework's CI (docs/ci.md), sized for its real use: one person, on macOS, with this repository as a backup and a
 # proof of concept. The local pre-commit (denylist, ruff, golden, unit tests) is the first barrier; this is the copy that
 # runs off the machine, so a commit made with the hooks skipped, or on a machine without LibreOffice, is still checked.
-# - lint-secrets: ruff and detect-secrets (a leaked secret is the worst outcome, in a private repository too)
+# - lint-secrets: ruff and detect-secrets (the repository is public: a leaked secret is the worst outcome)
 # - tests: the whole unit suite on Linux WITH LibreOffice, so the golden and the recalculation tests run here and no
 #   skip is allowed except the tests that exist only for Windows
 # - install: a clean clone installs, audits the fixture site and syncs and preflights every skill; only on main and on
