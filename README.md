@@ -69,7 +69,7 @@ flowchart TB
 
 ## Try it in five minutes
 
-You need access to this repository, `git` and Python 3.12 or later. Nothing here touches a real system: it works on a
+You need `git` and Python 3.12 or later. Nothing here touches a real system: it works on a
 temporary copy of a fictional workspace ([`examples/demo`](examples/demo), a shop on public practice sites).
 
 ```bash
@@ -227,7 +227,7 @@ REST APIs, unittest, ruff, pre-commit, detect-secrets, GitHub Actions.
 | Azure DevOps: the other writes; Jira + Xray | Tested against fakes only, not on a real instance |
 | Linear | Read only |
 | Web | The Playwright CLI route was piloted in a real workspace |
-| Mobile | Maestro validated on an Android emulator and in a real project's batch. No iOS result is claimed: it failed to start on the simulator used |
+| Mobile | Maestro validated on an Android emulator. No iOS result is claimed: it failed to start on the simulator used |
 | CI | Lint, secret scan, Excel golden and the unit suite on Linux; `qa-audit` on Chromium. macOS is checked locally; Windows is not |
 | Agent behaviour | Barely evaluated: whether an agent follows a skill in a real session has three minimal rounds recorded |
 
@@ -267,5 +267,5 @@ python -m unittest discover -s tests
 
 Designed and built by [Pedro Almeida](https://github.com/palmeida98), with Claude Code as the coding agent.
 
-Private and proprietary, all rights reserved ([LICENSE](LICENSE)). Real projects, credentials,
+Proprietary: publicly viewable for demonstration, not open source ([LICENSE](LICENSE)). Real projects, credentials,
 evidence and results live in private workspaces, never in this repository.
